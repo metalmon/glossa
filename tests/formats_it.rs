@@ -78,10 +78,23 @@ fn collects_odf_chart_chunks() {
         "no ods chart chunks collected"
     );
 
+    // Scoped to the fixture that owns this shape, NOT "the first nested chart in the tree".
+    // `sample_chart_multi_sheet.ods` also produces nested charts ("Sheet1 > First sheet chart"),
+    // so an unscoped `find` picks whichever fixture the directory walk reached first — and that
+    // order is the filesystem's, not ours. It made this test fail on two branches whose changes
+    // cannot reach ODF at all, while their base was green.
+    //
+    // This is the same flaw `6a0b0ad` removed one level up: a census of which fixtures happen to
+    // be committed is not a statement about the extractor. Dropping the COUNT left the `find`
+    // behind.
     let anchored_chart = ods_chart_chunks
         .iter()
-        .find(|c| c.location.is_nested())
-        .unwrap_or_else(|| panic!("no nested (anchored) chart chunk: {ods_chart_chunks:?}"));
+        .find(|c| {
+            c.doc_path.ends_with("sample_chart_anchored.ods") && c.location.is_nested()
+        })
+        .unwrap_or_else(|| {
+            panic!("no nested (anchored) chart chunk for sample_chart_anchored.ods: {ods_chart_chunks:?}")
+        });
     assert_eq!(
         anchored_chart.location.display(),
         "Sheet1 > Sales by quarter",
