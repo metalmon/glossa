@@ -35,12 +35,17 @@ fn ooxml_format_from_package(bytes: &[u8]) -> Option<DocumentFormat> {
         return None;
     }
     let zip = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-    let names: Vec<&str> = zip.file_names().filter_map(Result::ok).collect();
+    // `file_names` yields `ZipResult<Cow<str>>`, so the names are owned here rather than borrowed.
+    let names: Vec<String> = zip
+        .file_names()
+        .filter_map(Result::ok)
+        .map(|n| n.to_string())
+        .collect();
     // The package says which it is; the extension is not consulted. Order is irrelevant — a
     // package carries exactly one of these three.
     names
         .iter()
-        .find_map(|n| match *n {
+        .find_map(|n| match n.as_str() {
             "word/document.xml" => Some(DocumentFormat::Docx),
             "xl/workbook.xml" => Some(DocumentFormat::Xlsx),
             "ppt/presentation.xml" => Some(DocumentFormat::Pptx),
@@ -48,7 +53,7 @@ fn ooxml_format_from_package(bytes: &[u8]) -> Option<DocumentFormat> {
         })
         // Require the OOXML content-type part too, so a hand-built archive that merely happens to
         // hold a file at one of those paths is not read as a Word document.
-        .filter(|_| names.contains(&"[Content_Types].xml"))
+        .filter(|_| names.iter().any(|n| n == "[Content_Types].xml"))
 }
 
 /// The format to parse with, preferring what the BYTES say over what the extension claims — but
