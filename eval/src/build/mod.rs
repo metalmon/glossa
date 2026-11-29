@@ -155,6 +155,21 @@ pub(crate) fn enumerate_docs(g: &GraphStore) -> Result<Vec<String>> {
     Ok(docs)
 }
 
+/// The document part of a `MENTIONS` edge target: a raw `<path>#<ord>` string with the ordinal
+/// peeled off the RIGHT, falling back to the whole string when there is no `#` at all.
+///
+/// One function because three modules used to carry this line each (`candidates`, `chunks`,
+/// `incremental`) and they had DRIFTED: two peeled from the right, one from the left, which
+/// truncates any path containing a `#`. The split also hid a behaviour difference — `candidates`
+/// read only a node's first `MENTIONS` edge while `incremental` read them all — so keep the
+/// peeling in one place and the differing per-caller shape (set vs list) at the call site.
+pub(crate) fn mention_doc(target: &str) -> String {
+    target
+        .rsplit_once('#')
+        .map(|(path, _)| path.to_string())
+        .unwrap_or_else(|| target.to_string())
+}
+
 /// Per-doc progress weight for the extract bar: `doc`'s indexed chunk count from `chunk_counts`
 /// (built via `DocIndex::iter_chunks`, keyed by the same corpus-relative path `enumerate_docs`
 /// uses for Document node ids — both derive from the same `Chunk::doc_path`, so a doc present in
@@ -549,6 +564,17 @@ mod tests {
     use super::*;
     use glossa::graph::store::{Edge, Node, Provenance};
     use glossa::graph::MENTIONS;
+
+    /// The `#` that matters is the LAST one. A path containing its own `#` was truncated by the
+    /// left-split copy this function replaced, which silently made two mentions of one document
+    /// look like mentions of two.
+    #[test]
+    fn mention_doc_peels_the_ordinal_from_the_right() {
+        assert_eq!(mention_doc("docs/spec.md#12"), "docs/spec.md");
+        assert_eq!(mention_doc("docs/C#/notes.md#3"), "docs/C#/notes.md");
+        // No ordinal at all: the whole string is the document.
+        assert_eq!(mention_doc("docs/spec.md"), "docs/spec.md");
+    }
 
     /// A tiny indexed corpus with one grounded `Fact` node — deliberately WITHOUT scaffolding
     /// `.glossa/kbx/` (no lab.toml, no builder/bridge prompts). Since the lazy-load fix,

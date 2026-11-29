@@ -27,8 +27,14 @@ pub fn chunk_text(_root: &Path, idx: &DocIndex, node_id: &str, g: &GraphStore) -
         return String::new();
     };
     // MENTIONS targets are raw `<path>#n` strings — rsplit on `#` to split the ordinal off the
-    // path (the path itself may legitimately contain no other `#`, so a plain rsplit_once is
-    // exact and matches how candidates.rs's grounding_doc peels the same targets).
+    // path (the path itself may legitimately contain a `#`, so peeling from the RIGHT is what is
+    // exact). This keeps its own rsplit rather than calling `super::mention_doc`, which returns
+    // only the path: here BOTH halves are needed, the ordinal included.
+    //
+    // Taking the FIRST MENTIONS edge is deliberate and enough: this supplies ONE representative
+    // passage of the fact for the judge's prompt, not the fact's full grounding. A node merged
+    // across documents has further mentions (see `candidates::grounding_docs`) and they are not
+    // shown here; the group's other members carry the other documents' text.
     let Some((path, n_str)) = target.rsplit_once('#') else {
         return String::new();
     };

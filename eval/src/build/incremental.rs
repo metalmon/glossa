@@ -29,20 +29,16 @@ pub struct Delta {
     pub gone: Vec<String>,
 }
 
-/// Doc paths of every `MENTIONS` edge on `node_id` — the part before the `#ord` suffix, peeled
-/// the same way `candidates::grounding_doc`/`chunks::chunk_text` do. Empty for an ungrounded
-/// node. A node may carry more than one live `MENTIONS` (a cross-doc judged pair), so this
-/// returns all of them rather than just the first.
+/// Doc paths of every `MENTIONS` edge on `node_id`, peeled by the shared
+/// [`super::mention_doc`]. Empty for an ungrounded node. A node may carry more than one live
+/// `MENTIONS` (a cross-doc judged pair, or one label merged across documents), so this returns
+/// all of them rather than just the first.
 fn grounding_docs(g: &GraphStore, node_id: &str) -> Result<Vec<String>> {
     let edges = g.outgoing(node_id)?;
     Ok(edges
         .iter()
         .filter(|e| e.edge_type == MENTIONS)
-        .map(|e| {
-            e.to.rsplit_once('#')
-                .map(|(path, _)| path.to_string())
-                .unwrap_or_else(|| e.to.clone())
-        })
+        .map(|e| super::mention_doc(&e.to))
         .collect())
 }
 

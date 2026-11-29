@@ -6,8 +6,10 @@
 //! reference; `apply_upsert` already globally dedups nodes by normalized (label, node_type) at
 //! write time, so folding the label into this key would only additionally catch accidental
 //! cross-node-TYPE label collisions, widening the candidate set beyond the validated scope) and
-//! keeps only entities whose nodes are grounded (via their first `MENTIONS` edge) in ≥2 DISTINCT
-//! documents — a same-doc match is not a cross-doc candidate.
+//! keeps only entities whose nodes are grounded (over ALL their `MENTIONS` edges — see
+//! [`grounding_docs`], and note that the same global dedup named above is exactly why one node
+//! can carry mentions in several documents) in ≥2 DISTINCT documents — a same-doc match is not a
+//! cross-doc candidate.
 //!
 //! Unlike the retired pairwise design (which exploded each such entity into C(n,2) cross-doc node
 //! PAIRS for a separate model call each), this stage emits ONE GROUP per cross-doc entity holding
@@ -22,7 +24,7 @@
 use anyhow::Result;
 use glossa::graph::store::{normalize_label, GraphStore};
 use glossa::graph::{MENTIONS, STRUCTURAL_NODES};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A mechanically-proposed cross-document candidate GROUP: every node id sharing a normalized
 /// alias/label, grounded across ≥2 distinct documents. `entity` is the normalized shared key;
@@ -33,17 +35,30 @@ pub struct CandidateGroup {
     pub members: Vec<String>,
 }
 
-/// The document a node is grounded in: the path part (before `#`) of its first `MENTIONS` edge
-/// target, in the order `GraphStore::outgoing` returns edges. Any live `MENTIONS` edge gives the
-/// same doc for a given node in practice, so the "first" pick is just a cheap way to grab one —
-/// it doesn't matter which. `None` when the node has no `MENTIONS` edge — an ungrounded node
-/// can't anchor a cross-doc candidate.
-fn grounding_doc(g: &GraphStore, node_id: &str) -> Result<Option<String>> {
-    let edges = g.outgoing(node_id)?;
-    Ok(edges
+/// EVERY document a node is grounded in: the path part (before `#`) of each of its `MENTIONS`
+/// edge targets. Empty when the node has no `MENTIONS` edge — an ungrounded node can't anchor a
+/// cross-doc candidate.
+///
+/// One node routinely has mentions in SEVERAL documents, so taking only the first edge loses
+/// documents. `apply_upsert` merges nodes by normalized (label, node_type) — within the write
+/// batch and then against the persistent graph via `find_by_label_type`, which is keyed on
+/// `(label_norm, node_type)` with no document scoping at all — while `extract_doc` runs once per
+/// document. So the same label harvested from documents A and B is ONE node carrying two
+/// `MENTIONS` edges (both survive: the edges primary key is `(efrom, edge_type, eto)` and the
+/// targets differ). Reducing that node to one arbitrary document, as this used to, hid a group's
+/// real cross-document span and dropped it at the `< 2` test below.
+///
+/// That merge is NOT a defect to be undone. It is the graph's other way of saying "one entity,
+/// two documents" — by node IDENTITY rather than by an edge. Note what it does and does not buy:
+/// the fact is in the graph, but there is no edge, so there is no edge TYPE and no model
+/// judgment, and such a relation can never be shown as a reasoned link between A and B. That is
+/// a product question about what the link graph is for, not a licence to change the dedup here.
+fn grounding_docs(g: &GraphStore, node_id: &str) -> Result<BTreeSet<String>> {
+    Ok(g.outgoing(node_id)?
         .iter()
-        .find(|e| e.edge_type == MENTIONS)
-        .map(|e| e.to.split('#').next().unwrap_or(&e.to).to_string()))
+        .filter(|e| e.edge_type == MENTIONS)
+        .map(|e| super::mention_doc(&e.to))
+        .collect())
 }
 
 /// Mechanically group non-structural nodes by shared normalized ALIAS (label is intentionally
@@ -53,40 +68,46 @@ fn grounding_doc(g: &GraphStore, node_id: &str) -> Result<Option<String>> {
 /// yields exactly one group and one model call — the group judge decides what (if anything) links,
 /// so there is no C(n,2) explosion left to bound here.
 pub fn candidate_groups(g: &GraphStore) -> Result<Vec<CandidateGroup>> {
-    // key -> [(node_id, doc)], in a BTreeMap so iteration (and emission) order is deterministic
-    // regardless of sqlite row order.
-    let mut by_key: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    // key -> node_id -> its grounding documents. Nested BTrees so both the emission order and the
+    // member order are deterministic regardless of sqlite row order, and so a node reached twice
+    // (two aliases normalizing alike) dedups without a separate pass.
+    let mut by_key: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
 
     for node in g.all_nodes()? {
         if STRUCTURAL_NODES.contains(&node.node_type.as_str()) {
             continue;
         }
-        let Some(doc) = grounding_doc(g, &node.id)? else {
+        let docs = grounding_docs(g, &node.id)?;
+        if docs.is_empty() {
             continue;
-        };
-        let mut keys: Vec<String> = node.aliases.iter().map(|a| normalize_label(a)).collect();
-        keys.sort();
-        keys.dedup();
-        for key in keys {
+        }
+        for alias in &node.aliases {
             by_key
-                .entry(key)
+                .entry(normalize_label(alias))
                 .or_default()
-                .push((node.id.clone(), doc.clone()));
+                .entry(node.id.clone())
+                .or_default()
+                .extend(docs.iter().cloned());
         }
     }
 
     let mut out = Vec::new();
-    for (entity, mut members) in by_key {
-        members.sort();
-        members.dedup();
-        let distinct_docs: std::collections::HashSet<&str> =
-            members.iter().map(|(_, d)| d.as_str()).collect();
+    for (entity, members) in by_key {
+        // Union over every member's every grounding document — a single merged node spanning two
+        // documents counts as spanning two.
+        let distinct_docs: BTreeSet<&str> =
+            members.values().flatten().map(|d| d.as_str()).collect();
         if distinct_docs.len() < 2 {
             continue;
         }
+        // A group of ONE member can now reach this point (one merged node, two documents). That
+        // is deliberate and costs nothing: `judge::judge_group` skips a group with fewer than two
+        // surviving facts as `no-members` before any model call, because links are directed edges
+        // BETWEEN members and a lone member has no partner. Do not "optimize" that guard away —
+        // it is what keeps this case free.
         out.push(CandidateGroup {
             entity,
-            members: members.into_iter().map(|(id, _)| id).collect(),
+            members: members.into_keys().collect(),
         });
     }
     Ok(out)
@@ -138,6 +159,73 @@ mod tests {
             prov,
         })
         .unwrap();
+    }
+
+    /// Ground an already-inserted node at one more place, i.e. give it a second `MENTIONS` edge.
+    /// This is the shape `apply_upsert`'s label merge produces when `extract_doc` harvests the
+    /// same label from two documents.
+    fn add_mention(g: &GraphStore, id: &str, mention: &str) {
+        let doc = mention.split('#').next().unwrap_or(mention);
+        g.put_edge(&Edge {
+            from: id.into(),
+            to: mention.into(),
+            edge_type: MENTIONS.into(),
+            prov: Provenance {
+                source_path: doc.to_string(),
+                range: None,
+                file_sig: None,
+                origin: "agent".into(),
+                confidence: 0.9,
+                created_at: 1,
+            },
+        })
+        .unwrap();
+    }
+
+    /// The defect this stage had: a MERGED node — one node, mentions in two documents — plus a
+    /// second node sharing its alias in only one of them is a real cross-document candidate, and
+    /// reading just the merged node's FIRST `MENTIONS` edge hid that. Whether the first edge
+    /// happens to name `a.md` or `b.md` is sqlite row order, so the old code dropped this group
+    /// on the `a.md` draw and kept it on the `b.md` draw — the recall this fix restores.
+    #[test]
+    fn a_merged_node_contributes_every_document_it_mentions() {
+        let g = mem_graph();
+        put_fact(&g, "merged", "Pump A", ["pump"], "a.md#1");
+        add_mention(&g, "merged", "b.md#7");
+        put_fact(&g, "other", "Pumping unit A", ["pump"], "a.md#3");
+        let groups = candidate_groups(&g).unwrap();
+        assert_eq!(
+            groups.len(),
+            1,
+            "'pump' spans a.md and b.md once the merged node's second mention counts: {groups:?}"
+        );
+        assert_eq!(groups[0].entity, "pump");
+        let members: HashSet<&str> = groups[0].members.iter().map(|s| s.as_str()).collect();
+        assert_eq!(members, ["merged", "other"].into_iter().collect());
+    }
+
+    /// A lone merged node reaches the output with a single member. The judge skips it for free
+    /// (`facts.len() < 2` → `no-members`, no model call), so admitting it costs nothing — but the
+    /// `< 2` document test must not silently swallow it either, because the same union is what
+    /// makes the two-member case above work.
+    #[test]
+    fn a_lone_merged_node_spans_its_own_two_documents() {
+        let g = mem_graph();
+        put_fact(&g, "merged", "Pump A", ["pump"], "a.md#1");
+        add_mention(&g, "merged", "b.md#7");
+        let groups = candidate_groups(&g).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, vec!["merged".to_string()]);
+    }
+
+    /// Two mentions of one node in the SAME document are still one document: no group.
+    #[test]
+    fn two_mentions_in_one_document_are_not_a_span() {
+        let g = mem_graph();
+        put_fact(&g, "merged", "Pump A", ["pump"], "a.md#1");
+        add_mention(&g, "merged", "a.md#9");
+        put_fact(&g, "other", "Pumping unit A", ["pump"], "a.md#3");
+        assert!(candidate_groups(&g).unwrap().is_empty());
     }
 
     #[test]
