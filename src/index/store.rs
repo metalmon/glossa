@@ -951,9 +951,17 @@ pub struct ChunkRead {
 impl DocIndex {
     /// Fetch a chunk's stored body by exact (path, ord). Reports the nearest preceding and
     /// following ords that exist for the same document, so the caller can offer "next/previous
-    /// chunk" navigation even when pages are non-contiguous (e.g. blank PDF pages produce no
-    /// chunk). Scans up to 50 steps in each direction. None if no chunk with that (path, ord)
-    /// is indexed.
+    /// chunk" navigation. None if no chunk with that (path, ord) is indexed.
+    ///
+    /// It scans up to 50 steps in each direction, which today can only ever hit the immediate
+    /// neighbour: `write_chunks` deletes the whole path and renumbers its chunks `1..n` by
+    /// POSITION in the chunk vector (`:491`, `:500-502`), and every delete in this module is by
+    /// the `path` term, i.e. whole-document — so the ordinal space of a path has no holes. (A
+    /// blank PDF page produces no chunk, and the next chunk simply takes the next ordinal; page
+    /// numbers are a separate address space, see the module docs on `location`.) The scan is kept
+    /// as a cheap margin against that invariant changing, not because a hole exists: each step is
+    /// an `ord_exists` posting-list probe, so the 49 steps that cannot match cost no document
+    /// fetch.
     pub fn read_chunk_by_ord(&self, path: &str, n: u64) -> anyhow::Result<Option<ChunkRead>> {
         let body = match self.ord_body(path, n)? {
             Some(b) => b,
@@ -967,7 +975,7 @@ impl DocIndex {
                 if k == 0 {
                     break;
                 }
-                if self.ord_body(path, k)?.is_some() {
+                if self.ord_exists(path, k)? {
                     found = Some(k);
                     break;
                 }
@@ -978,7 +986,7 @@ impl DocIndex {
         let next = {
             let mut found = None;
             for k in (n + 1)..=(n + 50) {
-                if self.ord_body(path, k)?.is_some() {
+                if self.ord_exists(path, k)? {
                     found = Some(k);
                     break;
                 }
@@ -988,9 +996,9 @@ impl DocIndex {
         Ok(Some(ChunkRead { body, prev, next }))
     }
 
-    fn ord_body(&self, path: &str, n: u64) -> anyhow::Result<Option<String>> {
+    /// The exact-(path, ord) query both `ord_body` and `ord_exists` run.
+    fn ord_query(&self, path: &str, n: u64) -> tantivy::query::BooleanQuery {
         use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
-        let searcher = self.reader.searcher();
         let clauses: Vec<(Occur, Box<dyn Query>)> = vec![
             (
                 Occur::Must,
@@ -1007,8 +1015,25 @@ impl DocIndex {
                 )),
             ),
         ];
+        BooleanQuery::new(clauses)
+    }
+
+    /// Whether a chunk with this exact (path, ord) is indexed, WITHOUT fetching its document.
+    ///
+    /// The neighbour scan in `read_chunk_by_ord` asks this question up to 100 times per read, and
+    /// asking it through `ord_body` meant a `searcher.doc()` store fetch plus a body `String`
+    /// allocation for each — every one of them discarded by an `.is_some()`. The posting list
+    /// answers existence on its own.
+    fn ord_exists(&self, path: &str, n: u64) -> anyhow::Result<bool> {
+        let searcher = self.reader.searcher();
+        let top = searcher.search(&self.ord_query(path, n), &TopDocs::with_limit(1))?;
+        Ok(!top.is_empty())
+    }
+
+    fn ord_body(&self, path: &str, n: u64) -> anyhow::Result<Option<String>> {
+        let searcher = self.reader.searcher();
         let top = searcher.search(
-            &BooleanQuery::new(clauses),
+            &self.ord_query(path, n),
             &TopDocs::with_limit(1).order_by_score(),
         )?;
         match top.first() {
