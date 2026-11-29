@@ -47,8 +47,12 @@ jobs:
       #   cpu               — the same bundled ONNX Runtime, no GPU provider.
       #   cuda13            — ONNX Runtime `load-dynamic`; the GPU libraries are fetched and
       #                       bundled beside the binary (steps below), pinned by digest and matched
-      #                       to ort 2.0.0-rc.13 (ORT 1.28.2). Still needs CUDA 13 + cuDNN 9 on the
-      #                       target, plus `ORT_DYLIB_PATH` pointing at the bundled runtime.
+      #                       to ort 2.0.0-rc.13 (ORT 1.28.0). Sourced from the `onnxruntime-gpu`
+      #                       PyPI wheel, not upstream's GitHub releases — Microsoft deleted that
+      #                       repository (and its release assets) in November 2026 with no
+      #                       redirect; the PyPI package is unaffected and still publishes a
+      #                       per-file SHA-256 to verify against. Still needs CUDA 13 + cuDNN 9 on
+      #                       the target, plus `ORT_DYLIB_PATH` pointing at the bundled runtime.
       #   rocm              — ONNX Runtime `load-dynamic` with NOTHING bundled: Microsoft publishes
       #                       no ROCm build of ONNX Runtime, so the operator supplies one.
       #   vulkan            — not ONNX Runtime at all: the pure-Rust burn engine on Vulkan/SPIR-V.
@@ -95,7 +99,8 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: cuda13, kb_flags: "--features nli-cuda,tls", kbx_flags: "--features nli-cuda", build_server: true }
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: cuda13, kb_flags: "--features nli-cuda,tls", kbx_flags: "--features nli-cuda", build_server: true }
           # ROCm ships no runtime of its own: Microsoft publishes NO ROCm build of ONNX Runtime for
-          # any platform (the 1.28.2 release carries linux/win CUDA 12 and 13 and nothing else), so
+          # any platform (the `onnxruntime-gpu` PyPI line builds against CUDA alone — 13 as of the
+          # 1.27.x/1.28.x versions pinned below — and no ROCm package is published anywhere), so
           # this row is the binary only and the operator points `ORT_DYLIB_PATH` at a ROCm-enabled
           # ONNX Runtime they built. Linux only — AMD on Windows is DirectML's job, above.
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: rocm,   kb_flags: "--features nli-rocm,tls", kbx_flags: "--features nli-rocm", build_server: true }
@@ -135,22 +140,34 @@ jobs:
 
       - name: Fetch ONNX Runtime CUDA-13 DLLs (Windows cuda13)
         # nli-cuda uses ort's `load-dynamic`: nothing is linked/downloaded at build time, so the
-        # GPU-capable ONNX Runtime must be supplied at RUNTIME. Fetch the ORT 1.28 CUDA-13 build
-        # (matches ort 2.0.0-rc.13's ORT 1.28 target) and drop its DLLs beside the binary — the
-        # Windows package step below copies `onnxruntime*.dll` from the release dir into the zip.
+        # GPU-capable ONNX Runtime must be supplied at RUNTIME. Microsoft deleted the upstream
+        # `onnxruntime` GitHub repository (release assets included) in November 2026 with no
+        # redirect, so this no longer fetches a GitHub release asset — it fetches the `onnxruntime-gpu`
+        # PyPI wheel instead. A wheel is just a zip; the Windows libraries sit under
+        # `onnxruntime/capi/`. PyPI's JSON API (`pypi.org/pypi/onnxruntime-gpu/<ver>/json`) publishes
+        # a per-file SHA-256 from the same host that serves the bytes, so the pin stays verifiable.
+        # 1.28.0 is pinned (not the newest release) because its wheel's CUDA extra
+        # (`nvidia-cuda-runtime~=13.0`) targets CUDA 13 like every 1.27.0+ release, AND it is the
+        # newest version whose Linux wheel (see the Linux step below) still carries the dual
+        # manylinux_2_27/manylinux_2_28 tag — 1.29.0 onward raised that floor to glibc 2.28, which a
+        # couple of this project's Linux deployment targets may not clear. Pinning one version for
+        # both platforms keeps that constraint visible instead of silently drifting the Windows side
+        # ahead of the Linux side. Drop the DLLs beside the binary — the Windows package step below
+        # copies `onnxruntime*.dll` from the release dir into the zip.
         if: matrix.engine == 'cuda13' && runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ver = "1.28.2"
-          # Pinned SHA-256 of onnxruntime-win-x64-gpu_cuda13-1.28.2.zip (GitHub release asset
-          # digest). Verified after download so a tampered/substituted archive fails the build
-          # instead of shipping an unverified GPU dll (supply-chain integrity).
-          $sha = "4B7A2D01A3CC96B12D06C8266AF2C8F42C96365C4A0100D45FD874C71B4A2E19"
-          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-win-x64-gpu_cuda13-$ver.zip"
+          $ver = "1.28.0"
+          # Pinned SHA-256 of onnxruntime_gpu-1.28.0-cp311-cp311-win_amd64.whl, from PyPI's JSON API
+          # (`releases."$ver"[].digests.sha256`), re-verified here against the actually downloaded
+          # bytes. Verified after download so a tampered/substituted archive fails the build instead
+          # of shipping an unverified GPU dll (supply-chain integrity).
+          $sha = "D5004C1D38DA77970D4534E2E20E34ADE9C4FB167BFC685A9843D2863A58122A"
+          $url = "https://files.pythonhosted.org/packages/d1/1b/a634783c2455cca7c66261dc4e3e16f4058047b79679925737a30dd4c76e/onnxruntime_gpu-$ver-cp311-cp311-win_amd64.whl"
           Invoke-WebRequest -Uri $url -OutFile ort-gpu.zip
           $got = (Get-FileHash ort-gpu.zip -Algorithm SHA256).Hash
-          if ($got -ne $sha) { Write-Error "ORT GPU zip SHA256 mismatch: expected $sha, got $got"; exit 1 }
-          Write-Host "ORT GPU zip SHA256 verified"
+          if ($got -ne $sha) { Write-Error "ORT GPU wheel SHA256 mismatch: expected $sha, got $got"; exit 1 }
+          Write-Host "ORT GPU wheel SHA256 verified"
           Expand-Archive -Path ort-gpu.zip -DestinationPath ort-gpu -Force
           $dst = "target/${{ matrix.target }}/release"
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
@@ -160,26 +177,49 @@ jobs:
           Get-ChildItem "$dst/onnxruntime*.dll" | ForEach-Object { Write-Host "bundled: $($_.Name)" }
 
       - name: Fetch ONNX Runtime CUDA-13 shared libraries (Linux cuda13)
-        # Same reasoning as the Windows step above, different archive shape: the Linux asset is a
-        # .tgz of `lib/libonnxruntime*.so*`. Dropped beside the binary, where the Unix package step
-        # below already copies `libonnxruntime*.so*` into the tarball. The digest is the GitHub
-        # release asset digest, verified after download so a substituted archive fails the build
-        # instead of shipping an unverified GPU library.
+        # Same reasoning as the Windows step above (upstream's GitHub repo and release assets are
+        # gone, so this fetches the `onnxruntime-gpu` PyPI wheel instead), different archive shape:
+        # the wheel's Linux libraries sit under `onnxruntime/capi/lib*.so*`. Dropped beside the
+        # binary, where the Unix package step below already copies `libonnxruntime*.so*` into the
+        # tarball. The digest is PyPI's own per-file SHA-256, verified after download so a
+        # substituted archive fails the build instead of shipping an unverified GPU library.
+        #
+        # Version pinned to 1.28.0, not the newest `onnxruntime-gpu` release: it is the newest
+        # whose Linux wheel is dual-tagged `manylinux_2_27_x86_64.manylinux_2_28_x86_64` — meaning
+        # its actual glibc floor is 2.27 (confirmed by scanning the extracted .so for the highest
+        # GLIBC_2.NN symbol version it references: 2.27 on libonnxruntime, the CUDA provider, and
+        # the shared provider). That matches what Microsoft's own (now-deleted) release gave this
+        # row, and the comment above the matrix explains why that floor matters: this build runs on
+        # ubuntu-22.04 because the deployment targets (Astra Linux 1.8, Debian 12) do not clear
+        # glibc 2.38/2.39. 1.29.0 onward drops the dual tag and raises the floor to glibc 2.28,
+        # which would build green here and could fail to load at runtime on a target whose glibc
+        # sits between 2.27 and 2.28 — a failure this CI cannot see. Do not bump past 1.28.0 without
+        # re-checking that floor.
+        #
+        # This Linux cuda13 archive is also the only Linux NLI deployment path at all, GPU or not:
+        # there is no separate Linux `cpu` row (removed for an unrelated glibc reason, see the NOTE
+        # above matrix.include), so with no CUDA card the provider fails to initialise and falls
+        # back to the CPU execution provider using these same bundled libraries.
         if: matrix.engine == 'cuda13' && runner.os == 'Linux'
         run: |
           set -euo pipefail
-          ver="1.28.2"
-          sha="118ca8dbc4e4bb9b3b7fea137d796a89d957c9aa70e1dc3a5199a302cdd5bb32"
-          url="https://github.com/microsoft/onnxruntime/releases/download/v${ver}/onnxruntime-linux-x64-gpu_cuda13-${ver}.tgz"
-          curl -fsSL -o ort-gpu.tgz "$url"
-          echo "${sha}  ort-gpu.tgz" | sha256sum -c -
-          echo "ORT GPU tgz SHA256 verified"
-          mkdir -p ort-gpu && tar -xzf ort-gpu.tgz -C ort-gpu --strip-components=1
+          ver="1.28.0"
+          sha="774d4c307317f7a0fefc33930820b7ac2a62be2c595e6a1e63e318555f7176b8"
+          url="https://files.pythonhosted.org/packages/7b/51/fe4fbdb7a11beaebdad752973efd8dad3600f50d56e681fa861f65d6cb17/onnxruntime_gpu-${ver}-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+          curl -fsSL -o ort-gpu.zip "$url"
+          echo "${sha}  ort-gpu.zip" | sha256sum -c -
+          echo "ORT GPU wheel SHA256 verified"
+          mkdir -p ort-gpu && unzip -q ort-gpu.zip -d ort-gpu
           dst="target/${{ matrix.target }}/release"
           mkdir -p "$dst"
           # Only the ONNX Runtime libraries. CUDA/cuDNN runtime libs are NOT bundled (licensing) —
           # they come from the target's CUDA 13 + cuDNN 9, exactly as on Windows.
           find ort-gpu -name 'libonnxruntime*.so*' -exec cp -P {} "$dst/" \;
+          # The wheel ships only the versioned soname (libonnxruntime.so.$ver) — pip's loader
+          # resolves it by explicit path, so it carries no unversioned `libonnxruntime.so` symlink
+          # the way Microsoft's own release archive did. Add it back: the ENGINE-NOTES/README
+          # ORT_DYLIB_PATH examples point at the bare name.
+          ln -sf "libonnxruntime.so.$ver" "$dst/libonnxruntime.so"
           ls -1 "$dst"/libonnxruntime*.so* | sed 's/^/bundled: /'
 
       - name: Note the runtime ROCm needs (rocm only)
