@@ -1020,14 +1020,18 @@ impl DocIndex {
 
     /// Whether a chunk with this exact (path, ord) is indexed, WITHOUT fetching its document.
     ///
-    /// The neighbour scan in `read_chunk_by_ord` asks this question up to 100 times per read, and
-    /// asking it through `ord_body` meant a `searcher.doc()` store fetch plus a body `String`
-    /// allocation for each — every one of them discarded by an `.is_some()`. The posting list
-    /// answers existence on its own.
+    /// The neighbour scan in `read_chunk_by_ord` asks this question — twice per read in the body
+    /// of a document, up to 100 times if a hole ever appeared in the ordinal space — and asking
+    /// it through `ord_body` meant a `searcher.doc()` store fetch plus a body `String` allocation
+    /// for each, every one of them discarded by an `.is_some()`. The posting list answers
+    /// existence on its own.
     fn ord_exists(&self, path: &str, n: u64) -> anyhow::Result<bool> {
+        use tantivy::collector::Count;
         let searcher = self.reader.searcher();
-        let top = searcher.search(&self.ord_query(path, n), &TopDocs::with_limit(1))?;
-        Ok(!top.is_empty())
+        // `Count`, not `TopDocs`: it needs no ordering (a bare `TopDocs::with_limit` is not a
+        // `Collector` until one is chosen) and it scores nothing. At most one document carries a
+        // given (path, ord), so counting all matches costs no more than stopping at the first.
+        Ok(searcher.search(&self.ord_query(path, n), &Count)? > 0)
     }
 
     fn ord_body(&self, path: &str, n: u64) -> anyhow::Result<Option<String>> {
