@@ -162,3 +162,22 @@ filetime = "0.2"
 
 [workspace]
 members = ["eval", "constraint", "glossa-nli"]
+
+# TEMPORARY, remove when upstream releases the fix (yfedoseev/pdf_oxide#3345).
+#
+# `pdf_oxide` 0.3.78 drops every continuation line of a `/ToUnicode` `beginbfrange` whose
+# destination array is split across lines — which is how any producer writes a long one, 16 values
+# per line. The lost codes then reach its "Direct Unicode" fallback, which emits the raw code AS a
+# character, so a document comes out with the right NUMBER of characters and the wrong characters:
+# confidently wrong text that nothing downstream can tell from real text. Measured on two real
+# documents: 0 Cyrillic characters extracted where the reference extractor reads 24 813 and 15 946.
+#
+# `metalmon/pdf_oxide-patched` is the published 0.3.78 tarball — NOT upstream's 319 MB git history,
+# so this clone costs ~9 MB and `Swatinem/rust-cache` keeps it after the first job — plus one patch
+# to `src/fonts/cmap.rs` that joins continuation lines until the brackets balance. Apache-2.0
+# notices are unchanged and the change is stated there, as the licence requires.
+#
+# Pinned by `rev`, never a branch: a moving patch source would make `--locked` builds
+# irreproducible.
+[patch.crates-io]
+pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "504047dcc8e78e3ad143f08022322124ca3d9c23" }
