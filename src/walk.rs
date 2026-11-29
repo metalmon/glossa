@@ -64,6 +64,17 @@ pub fn walk_files(
     let mut wb = WalkBuilder::new(root);
     configure_ignore(&mut wb, respect_ignore);
     wb.filter_entry(|e| e.file_name() != ".glossa" && !is_junk_file(e.file_name()));
+    // `WalkBuilder` does not promise an order: it hands back `read_dir` order, which is the
+    // filesystem's. On ext4 that is a hash layout that depends on the order the files were
+    // CREATED, so two fresh checkouts of the same tree can enumerate one directory differently —
+    // and a CI job starts with a fresh clone. That cost two runs on a test that took "the first
+    // nested chart in the fixture tree" and got a different fixture than its base had.
+    //
+    // Sorting by file name makes a run's output reproducible, which is worth more than the sort
+    // costs: the `+ file` lines come out in a comparable order, and nothing downstream has to
+    // treat cross-file order as meaningful. Ordinals are unaffected either way — they are
+    // assigned per document (`seq_by_path`), not across the walk.
+    wb.sort_by_file_name(std::ffi::OsStr::cmp);
     for result in wb.build() {
         let entry = match result {
             Ok(e) => e,
