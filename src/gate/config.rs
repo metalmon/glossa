@@ -310,6 +310,19 @@ impl VerifyConfig {
             && self.combined_single.is_some()
             && self.combined_multi.is_some()
     }
+
+    /// True when this config's mode asks for NLI (`nli`/`combined`) through the in-process scorer
+    /// and the ONNX Runtime dylib it needs is, cheaply, known to be absent
+    /// (`gate::ort_dylib_unavailable`). `mode = "ac"` never needs a scorer and is never affected;
+    /// `scorer = "http"` doesn't touch `ort` either. Used by `src/mcp.rs` to withhold `verify` from
+    /// `tools/list` for exactly this case — the gate would otherwise silently run ac-only while
+    /// still reporting the configured mode (see
+    /// `docs/superpowers/specs/2026-11-29-nli-dylib-failure-is-not-an-abort-design.md`).
+    pub fn nli_scorer_known_unavailable(&self) -> bool {
+        self.mode != VerifyMode::Ac
+            && self.scorer.as_deref() == Some("in_process")
+            && crate::gate::ort_dylib_unavailable().is_some()
+    }
 }
 
 #[cfg(test)]
@@ -805,5 +818,118 @@ mod tests {
             c.execution_providers,
             vec!["cuda".to_string(), "cpu".to_string()]
         );
+    }
+
+    // `ORT_DYLIB_PATH` is process-global; same discipline as every other env-touching test here —
+    // `TEST_ENV_LOCK` held for the body, previous value restored on the way out.
+    fn with_ort_dylib_path<T>(val: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let prev = std::env::var("ORT_DYLIB_PATH").ok();
+        match val {
+            Some(v) => std::env::set_var("ORT_DYLIB_PATH", v),
+            None => std::env::remove_var("ORT_DYLIB_PATH"),
+        }
+        let out = f();
+        match prev {
+            Some(v) => std::env::set_var("ORT_DYLIB_PATH", v),
+            None => std::env::remove_var("ORT_DYLIB_PATH"),
+        }
+        out
+    }
+
+    fn defaults_test_cfg() -> VerifyConfig {
+        VerifyConfig {
+            enabled: true,
+            rare_df_frac: 0.03,
+            min_answer_tokens: 10,
+            threshold_single: None,
+            threshold_multi: None,
+            mode: VerifyMode::Ac,
+            nli_threshold_single: None,
+            nli_threshold_multi: None,
+            nli_thresholds_defaulted: false,
+            combined_single: None,
+            combined_multi: None,
+            scorer: None,
+            model_dir: None,
+            entail_index: 0,
+            execution_providers: vec!["cpu".into()],
+            execution_provider_device: None,
+            execution_provider_mem_limit_mb: None,
+            batch_tokens: None,
+            intra_threads: None,
+            endpoint: None,
+            timeout_ms: 5000,
+            api_key: None,
+        }
+    }
+
+    fn in_process_cfg(mode: VerifyMode) -> VerifyConfig {
+        let mut c = defaults_test_cfg();
+        c.mode = mode;
+        c.scorer = Some("in_process".to_string());
+        c
+    }
+
+    /// The owner's withholding decision must never reach `mode = "ac"` — it needs no scorer at all,
+    /// so a bad `ORT_DYLIB_PATH` lying around (e.g. left over from another corpus) must not cost it
+    /// `verify`.
+    #[test]
+    fn nli_scorer_known_unavailable_false_for_ac_mode_even_with_bad_dylib() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-dir").join("onnxruntime.dll");
+        with_ort_dylib_path(Some(missing.to_str().unwrap()), || {
+            let cfg = in_process_cfg(VerifyMode::Ac);
+            assert!(!cfg.nli_scorer_known_unavailable());
+        });
+    }
+
+    #[test]
+    fn nli_scorer_known_unavailable_true_for_combined_mode_with_named_missing_dylib() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-dir").join("onnxruntime.dll");
+        with_ort_dylib_path(Some(missing.to_str().unwrap()), || {
+            let cfg = in_process_cfg(VerifyMode::Combined);
+            assert!(cfg.nli_scorer_known_unavailable());
+        });
+    }
+
+    /// The regression guard: an unset or bare-name `ORT_DYLIB_PATH` — the configuration this
+    /// machine runs NLI on today — must never withhold `verify` for a mode that asks for NLI.
+    #[test]
+    fn nli_scorer_known_unavailable_false_when_dylib_unset_or_bare() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        with_ort_dylib_path(None, || {
+            assert!(!in_process_cfg(VerifyMode::Nli).nli_scorer_known_unavailable());
+        });
+        with_ort_dylib_path(Some("onnxruntime.dll"), || {
+            assert!(!in_process_cfg(VerifyMode::Combined).nli_scorer_known_unavailable());
+        });
+    }
+
+    /// `scorer = "http"` (or unset) never touches `ort`, so a bad `ORT_DYLIB_PATH` is irrelevant to
+    /// it — only `in_process` is gated by this check.
+    #[test]
+    fn nli_scorer_known_unavailable_false_without_in_process_scorer() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-dir").join("onnxruntime.dll");
+        with_ort_dylib_path(Some(missing.to_str().unwrap()), || {
+            let mut cfg = defaults_test_cfg();
+            cfg.mode = VerifyMode::Combined;
+            cfg.scorer = Some("http".to_string());
+            assert!(!cfg.nli_scorer_known_unavailable());
+            cfg.scorer = None;
+            assert!(!cfg.nli_scorer_known_unavailable());
+        });
     }
 }

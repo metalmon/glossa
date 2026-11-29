@@ -68,6 +68,31 @@ fn warn_if_compute_knobs_inert(cfg: &VerifyConfig) {
     }
 }
 
+/// Detect a configured-but-absent ONNX Runtime dylib WITHOUT letting `ort` touch it. `ort`'s lazy
+/// init panics on a bad path, which poisons its internal mutex for the life of the process (the
+/// next touch panics again, this time where unwinding is forbidden, which aborts) — so this must
+/// run BEFORE any call into `ort`, never after.
+///
+/// Deliberately narrow (see `docs/superpowers/specs/2026-11-29-nli-dylib-failure-is-not-an-abort-
+/// design.md`): only rejects a value that looks like a path (contains a path separator) and names a
+/// file that does not exist. An unset/empty var, or a bare name like `"onnxruntime.dll"`, is left
+/// alone — `ort` resolves that through `LoadLibraryExW`'s standard search order (starting with the
+/// executable's own directory), which is a legitimate, working configuration (verified on the
+/// machine that hit this bug: `scorer = loaded`, `ep_active = cuda`). A naive `is_file()` on a bare
+/// name would resolve it against the current directory and wrongly reject that install.
+pub fn ort_dylib_unavailable() -> Option<std::path::PathBuf> {
+    let val = std::env::var("ORT_DYLIB_PATH").ok()?;
+    if !val.contains('/') && !val.contains('\\') {
+        return None; // bare name: ort's own search order handles it, don't second-guess it
+    }
+    let path = std::path::PathBuf::from(val);
+    if path.is_file() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 /// Build the runtime NLI scorer from `[verify.nli]`, or `None` (=> AC-only, fail-open — spec 4).
 /// `scorer = "in_process"` + feature `nli` compiled in + `model_dir` set => a real `InProcessNli`;
 /// any load error (bad path, corrupt export, missing ort runtime) is logged and downgraded to
@@ -97,6 +122,17 @@ pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
         return None;
     }
     let dir = cfg.model_dir.as_ref()?;
+    // Must run before anything touches `ort` — see `ort_dylib_unavailable`'s doc comment for why
+    // there is no catching this after the fact.
+    if let Some(path) = ort_dylib_unavailable() {
+        eprintln!(
+            "[verify.nli] ORT_DYLIB_PATH names a file that does not exist ({}); refusing to load \
+             the ONNX Runtime (a bad path panics inside its lazy init and poisons it for the life \
+             of the process) — falling back to AC-only",
+            path.display()
+        );
+        return None;
+    }
     match glossa_nli::InProcessNli::load(
         dir,
         cfg.entail_index,
@@ -386,6 +422,84 @@ mod resolve_scorer_tests {
         let mut cfg = base_cfg();
         cfg.scorer = Some("in_process".to_string());
         assert!(resolve_scorer(&cfg).is_none());
+    }
+
+    // `ORT_DYLIB_PATH` is process-global, so every test touching it takes `TEST_ENV_LOCK` (same
+    // discipline as `gate::config`'s tests) and restores whatever was there before it ran.
+    fn with_ort_dylib_path<T>(val: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ORT_DYLIB_PATH").ok();
+        match val {
+            Some(v) => std::env::set_var("ORT_DYLIB_PATH", v),
+            None => std::env::remove_var("ORT_DYLIB_PATH"),
+        }
+        let out = f();
+        match prev {
+            Some(v) => std::env::set_var("ORT_DYLIB_PATH", v),
+            None => std::env::remove_var("ORT_DYLIB_PATH"),
+        }
+        out
+    }
+
+    /// The regression guard that matters most: this machine's WORKING configuration (unset, or the
+    /// bare default name `ort` resolves when unset) must never be rejected. `ort` hands a bare name
+    /// to `LoadLibraryExW`, which uses Windows' standard search order (starting with the exe's own
+    /// directory) — a naive `is_file()` check against the current directory would wrongly reject it.
+    #[test]
+    fn ort_dylib_unavailable_allows_unset_and_bare_name() {
+        with_ort_dylib_path(None, || {
+            assert_eq!(
+                ort_dylib_unavailable(),
+                None,
+                "unset must never be rejected"
+            );
+        });
+        with_ort_dylib_path(Some("onnxruntime.dll"), || {
+            assert_eq!(
+                ort_dylib_unavailable(),
+                None,
+                "a bare name is ort's own search order, not ours to second-guess"
+            );
+        });
+    }
+
+    #[test]
+    fn ort_dylib_unavailable_rejects_a_named_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-dir").join("onnxruntime.dll");
+        with_ort_dylib_path(Some(missing.to_str().unwrap()), || {
+            assert_eq!(ort_dylib_unavailable(), Some(missing.clone()));
+        });
+    }
+
+    #[test]
+    fn ort_dylib_unavailable_accepts_an_existing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("onnxruntime.dll");
+        std::fs::write(&real, b"not a real dylib, just needs to exist").unwrap();
+        with_ort_dylib_path(Some(real.to_str().unwrap()), || {
+            assert_eq!(ort_dylib_unavailable(), None);
+        });
+    }
+
+    /// The headline test: a configured-but-unloadable dylib must make `resolve_scorer` fail open
+    /// (`None`) rather than ever touching `ort` — which is what aborts the process (see
+    /// `ort_dylib_unavailable`'s doc comment). Runs identically regardless of which NLI engine
+    /// feature (if any) is compiled in: the ort-backed arm takes the new pre-check branch; the
+    /// burn/no-feature arms were already `None` here by construction (no model files in an empty
+    /// tempdir), so every build config proves the same "no panic" claim.
+    #[test]
+    fn resolve_scorer_none_and_no_panic_when_dylib_names_a_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base_cfg();
+        cfg.scorer = Some("in_process".to_string());
+        cfg.model_dir = Some(dir.path().to_path_buf());
+        let missing = dir.path().join("deleted-dir").join("onnxruntime.dll");
+        with_ort_dylib_path(Some(missing.to_str().unwrap()), || {
+            assert!(resolve_scorer(&cfg).is_none());
+        });
     }
 }
 

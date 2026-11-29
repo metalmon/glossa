@@ -189,25 +189,32 @@ impl GlossaServer {
         // shaped. This replaces the per-site profile / no_graph / no_source_file / no_image / verify /
         // notebook-cfg / constraint-cfg disable blocks and the tool-set constants that used to live
         // here — every gate below is now encoded in the catalog's `Gate`/`Shape` metadata.
-        let ctx = {
+        let (ctx, nli_dylib_missing) = {
             use crate::tools::registry::{FeatureSet, Tier, ToolContext};
             let glossa_dir = state_base.join(".glossa");
             let cfg = crate::gate::VerifyConfig::resolve(&glossa_dir);
-            ToolContext {
+            let nli_dylib_missing = cfg.nli_scorer_known_unavailable();
+            let ctx = ToolContext {
                 profile: match profile {
                     Profile::Reader => Tier::Reader,
                     Profile::Editor => Tier::Editor,
                     Profile::Full => Tier::Full,
                 },
                 graph_on: !flags.no_graph,
-                verify_available: cfg.enabled && cfg.is_calibrated(),
+                // `mode = "ac"` needs no scorer and is unaffected (`nli_scorer_known_unavailable`
+                // is false for it). A corpus asking for nli/combined whose in-process scorer can't
+                // load — the dylib-missing case this fix is for — must not advertise `verify`: the
+                // gate would silently run ac-only while reporting the configured mode (owner's call,
+                // 2026-11-29 — see docs/superpowers/specs/2026-11-29-nli-dylib-failure-is-not-an-abort-design.md).
+                verify_available: cfg.enabled && cfg.is_calibrated() && !nli_dylib_missing,
                 no_source_file: flags.no_source_file,
                 no_image: flags.no_image,
                 features: FeatureSet {
                     notebook: cfg!(feature = "notebook"),
                     constraint: cfg!(feature = "constraint"),
                 },
-            }
+            };
+            (ctx, nli_dylib_missing)
         };
         // Fail-closed exposure for the answer-grounding gate: `verify` is in the catalog (advertised
         // in every profile) but the catalog's Verify gate WITHHOLDS it until the corpus both enables
@@ -215,10 +222,26 @@ impl GlossaServer {
         // `abstain` (`gate::decide` fails closed), so serving the route would be misleading — keep
         // the operator-facing warning here so the reason is still logged.
         if !ctx.verify_available {
-            tracing::warn!(
-                "[verify] disabled: enable it (`[verify].enabled`) and calibrate a threshold \
-                 (`[verify.threshold]`) first"
-            );
+            if nli_dylib_missing {
+                tracing::warn!(
+                    "[verify] disabled: {}",
+                    crate::gate::ort_dylib_unavailable()
+                        .map(|p| format!(
+                            "ORT_DYLIB_PATH names a file that does not exist ({}) — fix the path \
+                             or unset it; the gate runs ac-only until then (see `kbx nli check`)",
+                            p.display()
+                        ))
+                        .unwrap_or_else(|| {
+                            "the configured NLI scorer's ONNX Runtime dylib is unavailable"
+                                .to_string()
+                        })
+                );
+            } else {
+                tracing::warn!(
+                    "[verify] disabled: enable it (`[verify].enabled`) and calibrate a threshold \
+                     (`[verify.threshold]`) first"
+                );
+            }
         }
         // Disable every compiled route the catalog does not keep for this context …
         let keep = crate::tools::registry::available_names(&ctx);
@@ -2914,6 +2937,106 @@ mod tests {
         assert!(!corpus.path().join(".glossa").exists());
         assert_eq!(srv.state_dir(), state.path());
         assert_eq!(srv.primary_root(), corpus.path());
+    }
+
+    /// Integration-level proof of the dylib-safety fix (2026-11-29): a corpus configured for
+    /// `combined` mode with an in-process scorer whose `ORT_DYLIB_PATH` names a file that does not
+    /// exist must not advertise `verify` — and building the server must not panic/abort, which is
+    /// the whole point (touching `ort` with that path is what aborts the process). Flipping the var
+    /// to unset — today's actual working configuration — must bring `verify` back, given the AC
+    /// thresholds are calibrated.
+    #[test]
+    fn verify_withheld_when_nli_dylib_missing_and_restored_when_unset() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let glossa_dir = state.path().join(".glossa");
+        std::fs::create_dir_all(&glossa_dir).unwrap();
+        let model_dir = corpus.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            glossa_dir.join("ontology.toml"),
+            format!(
+                "[verify]\nenabled=true\nmode=\"combined\"\n\
+                 [verify.threshold]\nsingle=0.8\nmulti=0.9\n\
+                 [verify.nli]\nscorer=\"in_process\"\nmodel_dir=\"{}\"\n",
+                model_dir.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let prev_dylib = std::env::var("ORT_DYLIB_PATH").ok();
+        let missing = corpus.path().join("deleted-dir").join("onnxruntime.dll");
+        std::env::set_var("ORT_DYLIB_PATH", missing.to_str().unwrap());
+        let srv = GlossaServer::new(
+            roots.clone(),
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        assert!(
+            !srv.tool_specs().iter().any(|t| t.name == "verify"),
+            "verify must be withheld while the configured dylib is unreachable"
+        );
+        std::env::remove_var("ORT_DYLIB_PATH");
+        let srv2 = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        assert!(
+            srv2.tool_specs().iter().any(|t| t.name == "verify"),
+            "unset ORT_DYLIB_PATH is today's working configuration and must not withhold verify"
+        );
+        match prev_dylib {
+            Some(v) => std::env::set_var("ORT_DYLIB_PATH", v),
+            None => std::env::remove_var("ORT_DYLIB_PATH"),
+        }
+    }
+
+    /// `mode = "ac"` needs no scorer at all, so it must keep advertising `verify` even with a
+    /// hopelessly broken `ORT_DYLIB_PATH` lying around in the environment.
+    #[test]
+    fn verify_available_for_ac_mode_regardless_of_dylib() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let glossa_dir = state.path().join(".glossa");
+        std::fs::create_dir_all(&glossa_dir).unwrap();
+        std::fs::write(
+            glossa_dir.join("ontology.toml"),
+            "[verify]\nenabled=true\n[verify.threshold]\nsingle=0.8\nmulti=0.9\n",
+        )
+        .unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let prev_dylib = std::env::var("ORT_DYLIB_PATH").ok();
+        let missing = corpus.path().join("deleted-dir").join("onnxruntime.dll");
+        std::env::set_var("ORT_DYLIB_PATH", missing.to_str().unwrap());
+        let srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        assert!(srv.tool_specs().iter().any(|t| t.name == "verify"));
+        match prev_dylib {
+            Some(v) => std::env::set_var("ORT_DYLIB_PATH", v),
+            None => std::env::remove_var("ORT_DYLIB_PATH"),
+        }
     }
 
     /// Carry-forward (Task 5 left this for Task 7): a live server's `freshen_now` must drive the
