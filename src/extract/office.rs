@@ -25,6 +25,76 @@ fn format_for(ext: &str) -> Option<DocumentFormat> {
     }
 }
 
+/// The OOXML format a ZIP package declares about itself, read from the part names every OOXML
+/// document must carry. `None` when the bytes are not a ZIP, or are a ZIP of some other kind (an
+/// ODF package, a plain archive) — this guesses nothing.
+fn ooxml_format_from_package(bytes: &[u8]) -> Option<DocumentFormat> {
+    // `PK\x03\x04` — cheap enough to check before paying for a zip open, and it is also what
+    // keeps every non-ZIP legacy file on its own path untouched.
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let zip = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let names: Vec<&str> = zip.file_names().filter_map(Result::ok).collect();
+    // The package says which it is; the extension is not consulted. Order is irrelevant — a
+    // package carries exactly one of these three.
+    names
+        .iter()
+        .find_map(|n| match *n {
+            "word/document.xml" => Some(DocumentFormat::Docx),
+            "xl/workbook.xml" => Some(DocumentFormat::Xlsx),
+            "ppt/presentation.xml" => Some(DocumentFormat::Pptx),
+            _ => None,
+        })
+        // Require the OOXML content-type part too, so a hand-built archive that merely happens to
+        // hold a file at one of those paths is not read as a Word document.
+        .filter(|_| names.contains(&"[Content_Types].xml"))
+}
+
+/// The format to parse with, preferring what the BYTES say over what the extension claims — but
+/// only for the three legacy extensions, and only when the body is an OOXML package.
+///
+/// The failure this fixes, measured on a real corpus of 221 files: a document-management system
+/// exported modern Word documents under the old `.doc` extension, and all 114 of them were lost.
+/// Every one was `PK\x03\x04` with `[Content_Types].xml` and `word/document.xml` — not one was a
+/// real OLE2 file — so the reader that owns `.doc` refused each on the CFB magic and each became a
+/// permanent skip. **52% of the corpus, silently absent from the index**, with the only trace a
+/// `bad magic signature` line per file.
+///
+/// Narrow on purpose. `docx`/`xlsx`/`pptx`/`xlsb` keep their extension's format even if the body
+/// disagrees, because a mislabelled MODERN extension has not been seen and inventing a reroute for
+/// it would be guessing. A legacy extension holding a ZIP that is NOT an OOXML package (an ODF
+/// package, say) also keeps its format, so the original error still names the real problem rather
+/// than a second one introduced here. This is the same shape as the RTF-in-`.doc` sniff in
+/// `extract::extract_file`, for the other container the same producers emit.
+fn format_for_bytes(ext: &str, bytes: &[u8]) -> Option<DocumentFormat> {
+    let claimed = format_for(ext)?;
+    if matches!(ext, "doc" | "xls" | "ppt") {
+        if let Some(actual) = ooxml_format_from_package(bytes) {
+            return Some(actual);
+        }
+    }
+    Some(claimed)
+}
+
+/// The extension that names `fmt`, for the passes that decide what to do by extension rather than
+/// by format — the OOXML chart pass (`chart_names_for`) and the synthetic-xlsx-section check.
+/// Without this a `.doc` holding a Word package would parse its text and silently lose its charts,
+/// since `chart_names_for("doc")` is false.
+///
+/// This is deliberately NOT used for a chunk's `file_type`: that stays the extension the file
+/// actually has on disk, so `--file-type doc` still finds what the user sees in the folder.
+fn format_ext(fmt: DocumentFormat) -> &'static str {
+    match fmt {
+        DocumentFormat::Docx => "docx",
+        DocumentFormat::Doc => "doc",
+        DocumentFormat::Xlsx => "xlsx",
+        DocumentFormat::Xls => "xls",
+        DocumentFormat::Pptx => "pptx",
+        DocumentFormat::Ppt => "ppt",
+    }
+}
+
 /// Does this IR's last section match the synthetic chart section `office_oxide` appends for
 /// xlsx (`convert_xlsx.rs`, around line 380) whenever its own `doc.chart_text` is non-empty?
 /// Detected structurally, not by title alone — a user may legitimately name a real worksheet
@@ -618,14 +688,18 @@ impl Extractor for OfficeExtractor {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_lowercase();
-        let fmt = format_for(&ext).ok_or_else(|| anyhow!("unsupported office extension: {ext}"))?;
+        let fmt = format_for_bytes(&ext, bytes)
+            .ok_or_else(|| anyhow!("unsupported office extension: {ext}"))?;
+        // What the file IS, for the passes that key on format. Equal to `ext` for every correctly
+        // named file; different only for a legacy extension holding an OOXML package.
+        let fmt_ext = format_ext(fmt);
         let doc = Document::from_reader(Cursor::new(bytes.to_vec()), fmt)
             .map_err(|e| anyhow!("office parse failed for {}: {e}", path.display()))?;
         let mut ir = doc.to_ir();
         expand_merged_tables(&mut ir);
         let (chart_chunks, covered_chart_parts) =
-            crate::extract::ooxml_chart::extract_charts_with_coverage(path, bytes, &ext);
-        if ext == "xlsx" {
+            crate::extract::ooxml_chart::extract_charts_with_coverage(path, bytes, fmt_ext);
+        if fmt_ext == "xlsx" {
             if let Some(synthetic_chart_count) = synthetic_xlsx_chart_section_chart_count(&ir) {
                 let present_parts = xlsx_chart_part_names(bytes);
                 let covered: HashSet<&str> =
@@ -806,6 +880,85 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("no chunks"), "{e}");
+    }
+
+    /// The reported failure, end to end. A document-management system exported modern Word files
+    /// under the old `.doc` extension; on a real corpus of 221 files, ALL 114 of them were
+    /// `PK\x03\x04` with `[Content_Types].xml` and `word/document.xml`, not one was a real OLE2
+    /// file, and every one became a permanent skip on `bad magic signature`. Half the corpus,
+    /// absent from the index, with nothing but a per-file warning to say so.
+    ///
+    /// The bytes say what the file is. The extension does not get the last word — the same rule
+    /// `extract::extract_file` already applies to RTF saved as `.doc`.
+    #[test]
+    fn a_doc_that_is_really_a_word_package_is_extracted() {
+        let bytes = include_bytes!("../../tests/fixtures/sample.docx");
+        let chunks = OfficeExtractor
+            .extract(Path::new("mislabelled.doc"), bytes)
+            .expect("a .doc holding a Word package must parse, not fail on CFB magic");
+        assert!(!chunks.is_empty());
+        // `file_type` stays the extension the file has ON DISK, so `--file-type doc` still finds
+        // what the user sees in the folder; only the parse was rerouted.
+        assert!(
+            chunks.iter().all(|c| c.file_type == "doc"),
+            "file_type must follow the real extension, not the detected format"
+        );
+        let same = OfficeExtractor
+            .extract(Path::new("sample.docx"), bytes)
+            .unwrap();
+        let text = |cs: &[Chunk]| cs.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            text(&chunks),
+            text(&same),
+            "the mislabelled file must yield the same text as the correctly named one"
+        );
+    }
+
+    /// The narrowness is the point: a legacy extension holding a ZIP that is NOT an OOXML package
+    /// must keep its own format, so the error still names the real problem instead of a second one
+    /// invented here. A bare ZIP is also what a hand-built archive looks like.
+    #[test]
+    fn a_doc_holding_a_non_ooxml_zip_is_not_rerouted() {
+        // A minimal ZIP with one entry at an OOXML-looking path but no `[Content_Types].xml`.
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            zw.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            use std::io::Write as _;
+            zw.write_all(b"<w:document/>").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(ooxml_format_from_package(&buf), None);
+        assert!(matches!(
+            format_for_bytes("doc", &buf),
+            Some(DocumentFormat::Doc)
+        ));
+    }
+
+    /// A correctly named file is never rerouted, whatever its body — and a modern extension is
+    /// left alone even when the body disagrees, because that case has not been seen and a reroute
+    /// for it would be a guess.
+    #[test]
+    fn a_correctly_named_file_keeps_its_format() {
+        let docx = include_bytes!("../../tests/fixtures/sample.docx");
+        assert!(matches!(
+            format_for_bytes("docx", docx),
+            Some(DocumentFormat::Docx)
+        ));
+        // A legacy extension with legacy bytes: not a ZIP, so nothing happens.
+        assert!(matches!(
+            format_for_bytes("doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest"),
+            Some(DocumentFormat::Doc)
+        ));
+        // The package decides WHICH OOXML format, not the extension's family.
+        assert!(matches!(
+            format_for_bytes("doc", docx),
+            Some(DocumentFormat::Docx)
+        ));
     }
 
     #[test]
