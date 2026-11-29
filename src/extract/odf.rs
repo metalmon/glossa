@@ -216,7 +216,14 @@ fn row_is_empty(cells: &[TableCell]) -> bool {
 fn parse_to_ir(xml: &str, ext: &str) -> anyhow::Result<DocumentIR> {
     let mut object_containers = HashMap::new();
     let mut object_anchors = HashMap::new();
-    parse_to_ir_with_objects(xml, ext, &mut object_containers, &mut object_anchors)
+    let mut unplaceable = 0;
+    parse_to_ir_with_objects(
+        xml,
+        ext,
+        &mut object_containers,
+        &mut object_anchors,
+        &mut unplaceable,
+    )
 }
 
 /// Parse `content.xml` into the shared IR, and fill `object_containers` with
@@ -235,6 +242,7 @@ fn parse_to_ir_with_objects(
     ext: &str,
     object_containers: &mut HashMap<String, String>,
     object_anchors: &mut HashMap<String, ChartAnchor>,
+    objects_before_any_block: &mut usize,
 ) -> anyhow::Result<DocumentIR> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -283,11 +291,6 @@ fn parse_to_ir_with_objects(
     let mut pending_objects: Vec<String> = Vec::new();
     // One warning per file when `MAX_ANCHORED_OBJECTS` is reached.
     let mut anchor_budget_warned = false;
-    // Objects that preceded every block of their section, totalled for ONE line after the walk.
-    // Warning per occurrence would be a per-section cost, and the number of sections is the
-    // document's to choose: a file of many such slides would buy a log-write storm. The count is
-    // also the more useful half — how widespread it is, rather than where it first happened.
-    let mut objects_before_any_block: usize = 0;
     let mut ev = Vec::new();
 
     // Bind every object key held for the block that just closed to the index that block ended up
@@ -310,7 +313,7 @@ fn parse_to_ir_with_objects(
                     object_anchors.insert(key, (section, at));
                 }
             } else {
-                objects_before_any_block += pending_objects.len();
+                *objects_before_any_block += pending_objects.len();
                 pending_objects.clear();
             }
         };
@@ -709,14 +712,6 @@ fn parse_to_ir_with_objects(
             ..Default::default()
         });
     }
-    // One line per file, however many sections did it — see `objects_before_any_block`.
-    if objects_before_any_block > 0 {
-        tracing::warn!(
-            "odf .{ext}: {objects_before_any_block} embedded object(s) precede every block of \
-             their section (frames are in Z-order, not reading order) — appending those charts \
-             at the end rather than guessing a position"
-        );
-    }
     Ok(DocumentIR {
         sections,
         ..Default::default()
@@ -737,8 +732,27 @@ impl Extractor for OdfExtractor {
         let xml = read_content_xml(bytes, path)?;
         let mut object_containers = HashMap::new();
         let mut object_anchors = HashMap::new();
-        let mut ir =
-            parse_to_ir_with_objects(&xml, &ext, &mut object_containers, &mut object_anchors)?;
+        let mut objects_before_any_block = 0usize;
+        let mut ir = parse_to_ir_with_objects(
+            &xml,
+            &ext,
+            &mut object_containers,
+            &mut object_anchors,
+            &mut objects_before_any_block,
+        )?;
+        // ONE line per FILE, however many sections did it. Warning per occurrence would be a
+        // per-section cost and the number of sections is the document's to choose, so a file of
+        // many such slides could buy a log-write storm; the total is also the more useful half —
+        // how widespread it is, rather than where it first happened. Emitted HERE, at the only
+        // per-file caller, which is what makes "per file" structural rather than a convention the
+        // parser has to remember.
+        if objects_before_any_block > 0 {
+            tracing::warn!(
+                "odf .{ext}: {objects_before_any_block} embedded object(s) precede every block of \
+                 their section (frames are in Z-order, not reading order) — appending those charts \
+                 at the end rather than guessing a position"
+            );
+        }
         // Expansion rewrites tables in place and never adds or drops an element, so the anchors
         // recorded during the walk still address the same elements afterwards.
         expand_merged_tables(&mut ir);
@@ -1588,7 +1602,14 @@ mod tests {
 </office:document-content>"#;
 
         let mut object_containers = HashMap::new();
-        parse_to_ir_with_objects(xml, "ods", &mut object_containers, &mut HashMap::new()).unwrap();
+        parse_to_ir_with_objects(
+            xml,
+            "ods",
+            &mut object_containers,
+            &mut HashMap::new(),
+            &mut 0,
+        )
+        .unwrap();
 
         assert_eq!(
             object_containers.get("Object 1").map(String::as_str),
@@ -1621,6 +1642,7 @@ mod tests {
             "odp",
             &mut odp_object_containers,
             &mut HashMap::new(),
+            &mut 0,
         )
         .unwrap();
 
@@ -1937,51 +1959,30 @@ mod tests {
         }
     }
 
-    /// A `tracing` writer that keeps formatted log lines, so a warning can be counted rather than
-    /// taken on trust. Same shape as `rtf.rs`'s.
-    #[derive(Clone, Default)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// A slide's `<draw:frame>` children are in Z-ORDER, not reading order, so a chart frame
     /// authored behind its text frames is walked BEFORE them, with the slide's element list still
-    /// empty. There is no block for it to sit after, so it appends — and says so.
+    /// empty. There is no block for it to sit after, so it appends — and the walk says how often
+    /// that happened.
     ///
     /// This pins the honest outcome against the plausible wrong one: reading `elements.len()` as
     /// an insert index instead of `len() - 1` would resolve to 0 here and place the chart after
     /// the slide-one text it actually precedes, so the first assertion is what rejects that.
     ///
-    /// It also pins the warning's BOUND. Both slides are shaped this way, and the number of
-    /// slides is the document's to choose, so a line per occurrence would let a file buy a
-    /// log-write storm. One line per file carrying the total is what passes here; the per-section
-    /// version emits two and fails.
+    /// It also pins the TOTAL, which is the number the one warning line carries. Both slides are
+    /// shaped this way, so a per-section count would be 1-and-1 and this is 2 — read from the
+    /// walk's own out-parameter, not from a log.
+    ///
+    /// It used to read the count out of a captured `tracing` subscriber and assert exactly one
+    /// matching line, which made it a FLAKE: `set_default` installs the subscriber
+    /// THREAD-LOCALLY while the harness runs tests in parallel, so what the capture held depended
+    /// on scheduling. That assertion also measured a side effect in global state rather than the
+    /// function's own answer, which is why the fix is a returned value and not a looser count —
+    /// `>= 1` would have gone green while measuring nothing. "One line per FILE" is now
+    /// structural instead of asserted: the only emission site is `OdfExtractor::extract`, which
+    /// runs once per file.
     #[test]
     fn an_odp_chart_frame_written_before_its_text_is_appended() {
-        let captured = CapturedLogs::default();
-        let make_writer = {
-            let captured = captured.clone();
-            move || captured.clone()
-        };
-        let _log_guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(make_writer)
-                .with_max_level(tracing::Level::WARN)
-                .without_time()
-                .with_target(false)
-                .finish(),
-        );
-
-        let odp = make_odf_zip_with_chart(
-            r#"<?xml version='1.0' encoding='UTF-8'?>
+        const CONTENT: &str = r#"<?xml version='1.0' encoding='UTF-8'?>
 <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
 <office:body><office:presentation>
 <draw:page draw:name="Slide1">
@@ -1992,8 +1993,9 @@ mod tests {
 <draw:frame><draw:object xlink:href="./Object 1"/></draw:frame>
 <draw:frame><draw:text-box><text:h text:outline-level="1">Second Slide</text:h><text:p>glossa sample tail text.</text:p></draw:text-box></draw:frame>
 </draw:page>
-</office:presentation></office:body></office:document-content>"#,
-        );
+</office:presentation></office:body></office:document-content>"#;
+
+        let odp = make_odf_zip_with_chart(CONTENT);
         let chunks = extract(&odp, "zorder.odp");
         let chart = only_chunk_with(&chunks, "Placed chart");
         assert_eq!(
@@ -2006,21 +2008,19 @@ mod tests {
             "the chart must not be placed after text it is authored in front of"
         );
 
-        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        let warned: Vec<&str> = logs
-            .lines()
-            .filter(|l| l.contains("precede every block"))
-            .collect();
+        let mut objects_before_any_block = 0usize;
+        parse_to_ir_with_objects(
+            CONTENT,
+            "odp",
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut objects_before_any_block,
+        )
+        .unwrap();
         assert_eq!(
-            warned.len(),
-            1,
-            "one line per FILE, not per section — losing a chart's position must be neither \
-             silent nor unbounded. Got:\n{logs}"
-        );
-        assert!(
-            warned[0].contains("2 embedded object(s)"),
-            "the one line must carry the total across both slides: {}",
-            warned[0]
+            objects_before_any_block, 2,
+            "the walk must total both slides' displaced objects, so the one warning line per file \
+             carries 2 — losing a chart's position must be neither silent nor counted per section"
         );
     }
 
