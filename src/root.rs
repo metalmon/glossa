@@ -112,13 +112,36 @@ fn ancestor_glossa_above(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// `dir` as an absolute path against `cwd`, with `.` components dropped — pure, so root resolution
+/// stays testable without touching `current_dir`.
+///
+/// The nested-corpus check walks PARENTS, and a relative root makes that walk lie. `kb index .`
+/// gave `Path::new(".").parent() == Some("")`, and `"".join(".glossa")` resolves against the
+/// current directory — which is the corpus itself — so the corpus was reported as its own nested
+/// ancestor, printed as `exists above the chosen root at ` with nothing after `at`. Joining `cwd`
+/// is not enough on its own: `cwd.join(".")` keeps the `.`, whose parent is the corpus root, which
+/// is the same false positive with a path in it. Both go away once the `.` is gone.
+fn absolutised(dir: &Path, cwd: &Path) -> PathBuf {
+    let joined = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        cwd.join(dir)
+    };
+    // Collecting components rebuilds the path without `CurDir`. `..` is left alone: resolving it
+    // would need the filesystem, and it was never handled here before either.
+    joined
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
+}
+
 /// Pure core of root resolution (injectable `cwd`, so it is unit-testable without `current_dir`):
 /// - explicit `Some(p)` → use it verbatim (`Explicit`), still flagging a nested ancestor;
 /// - `None` → discover from `cwd` (walk up to a `.glossa/`), classifying `Cwd` vs `DiscoveredUp`,
 ///   or `Fallback` to `cwd` when there is no `.glossa/` anywhere.
 pub fn resolve_root_from(explicit: Option<PathBuf>, cwd: &Path) -> ResolvedRoot {
     if let Some(p) = explicit {
-        let nested_ancestor = ancestor_glossa_above(&p);
+        let nested_ancestor = ancestor_glossa_above(&absolutised(&p, cwd));
         let roots = vec![Root {
             label: String::new(),
             path: p.clone(),
@@ -139,7 +162,7 @@ pub fn resolve_root_from(explicit: Option<PathBuf>, cwd: &Path) -> ResolvedRoot 
             } else {
                 RootOrigin::DiscoveredUp
             };
-            let nested_ancestor = ancestor_glossa_above(&root);
+            let nested_ancestor = ancestor_glossa_above(&absolutised(&root, cwd));
             let roots = vec![Root {
                 label: String::new(),
                 path: root.clone(),
@@ -251,7 +274,7 @@ pub fn resolve_roots_from(inputs: RootInputs, cwd: &Path) -> anyhow::Result<Reso
         return Ok(ResolvedRoot {
             root: primary,
             origin: RootOrigin::Explicit,
-            nested_ancestor: ancestor_glossa_above(&roots[0].path),
+            nested_ancestor: ancestor_glossa_above(&absolutised(&roots[0].path, cwd)),
             roots,
             state_base,
         });
@@ -415,6 +438,52 @@ mod tests {
     fn resolve_root_keeps_explicit_path() {
         let p = PathBuf::from("some/explicit/path");
         assert_eq!(resolve_root(Some(p.clone())), p);
+    }
+
+    /// The reported symptom: `kb index .` printed
+    /// `another .glossa exists above the chosen root at  — nested corpora` with NOTHING after
+    /// `at`, on a corpus with no ancestor corpus at all. `Path::new(".").parent()` is `Some("")`,
+    /// and `"".join(".glossa")` resolves against the current directory — the corpus itself — so
+    /// the corpus was flagged as its own nested ancestor, and the empty path printed as nothing.
+    ///
+    /// A false warning about split-brain corpora is worse than no warning: it tells the operator
+    /// to go looking for a second corpus that does not exist.
+    #[test]
+    fn a_relative_root_is_not_its_own_nested_ancestor() {
+        let base = tempfile::tempdir().unwrap();
+        mk_glossa(base.path());
+        for rel in [".", "./"] {
+            let r = resolve_root_from(Some(PathBuf::from(rel)), base.path());
+            assert_eq!(
+                r.nested_ancestor, None,
+                "`{rel}` must not report the corpus as its own ancestor"
+            );
+            assert!(
+                r.advisories().is_empty(),
+                "`{rel}` warned about nothing: {:?}",
+                r.advisories()
+            );
+        }
+    }
+
+    /// And the detection must still WORK for a relative root — silencing it would have been the
+    /// easy wrong fix. A corpus inside a corpus, named relatively, still warns and names the real
+    /// ancestor.
+    #[test]
+    fn a_relative_root_still_finds_a_real_nested_ancestor() {
+        let outer = tempfile::tempdir().unwrap();
+        mk_glossa(outer.path());
+        let inner = outer.path().join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        mk_glossa(&inner);
+        // cwd is the outer corpus; the root is given as a relative child of it.
+        let r = resolve_root_from(Some(PathBuf::from("inner")), outer.path());
+        assert_eq!(r.nested_ancestor.as_deref(), Some(outer.path()));
+        assert!(
+            r.advisories().iter().any(|a| a.contains("nested corpora")),
+            "the real nesting must still be reported: {:?}",
+            r.advisories()
+        );
     }
 
     #[test]
