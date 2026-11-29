@@ -2,6 +2,47 @@ use crate::extract::Extractor;
 use crate::model::Chunk;
 use std::path::Path;
 
+/// Share of a page's letters that must sit in U+0100–U+02FF before the page's text is refused.
+///
+/// No script indexes words there. Latin Extended-A/B and the spacing modifiers hold the diacritic
+/// forms of Latin scripts, and in every real one of those the MAJORITY of letters are still plain
+/// ASCII — a Czech line measures around a quarter, and even the heavily-accented languages keep
+/// their consonant skeletons in ASCII or in Latin-1. A page where four letters in five live in that
+/// range is not a page in some language we failed to anticipate; it is a decoder that emitted
+/// numbers as characters.
+const LATIN_EXT_LETTER_SHARE_REFUSED: f32 = 0.8;
+
+/// Letters a page needs before its text is judged at all. A heading, a page number and a stamp
+/// caption can legitimately be a handful of accented characters, and refusing those would be the
+/// same silent text loss this guard exists to prevent — in our own code this time.
+const MIN_LETTERS_TO_JUDGE: usize = 64;
+
+/// Whether a page's text is numbers wearing characters rather than text.
+///
+/// The failure this catches, measured on two real documents: a decoder that could not resolve a
+/// code to a character emitted the raw value as a code point instead. The character COUNT was
+/// right — 24 849 and 15 946, matching a reference extractor exactly — and every character was
+/// wrong, all of them in U+0100–U+02FF with no Cyrillic at all. Indexed, such a page is
+/// unfindable by its own words AND pollutes document frequencies, de-duplication and the graph
+/// with tokens no query will ever contain; and because the Latin text and digits on the page
+/// survive, the document still answers to some searches and looks like it works.
+///
+/// Returns false for a page too short to judge, and for any page whose letters are mostly
+/// elsewhere. It measures LETTERS only: digits, punctuation and whitespace say nothing about
+/// whether a decoding succeeded, and a table of figures is mostly those.
+fn text_is_glyph_soup(text: &str) -> bool {
+    let mut letters = 0usize;
+    let mut latin_ext = 0usize;
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        letters += 1;
+        if matches!(c, '\u{0100}'..='\u{02FF}') {
+            latin_ext += 1;
+        }
+    }
+    letters >= MIN_LETTERS_TO_JUDGE
+        && latin_ext as f32 > LATIN_EXT_LETTER_SHARE_REFUSED * letters as f32
+}
+
 pub struct PdfExtractor;
 
 impl Extractor for PdfExtractor {
@@ -27,14 +68,35 @@ impl Extractor for PdfExtractor {
                 }
 
                 let mut out = Vec::with_capacity(page_count as usize);
+                let mut refused = 0usize;
                 for i in 0..page_count as usize {
-                    let text = doc.extract_text(i).unwrap_or_default();
+                    let mut text = doc.extract_text(i).unwrap_or_default();
+                    // A page whose text is numbers wearing characters is dropped to empty rather
+                    // than indexed: it keeps its chunk, so the page's position (ord) still
+                    // addresses it and the file reads exactly like one with no text layer. Better
+                    // a page that is honestly empty than one that answers to no query and poisons
+                    // every corpus-wide count. See `text_is_glyph_soup`.
+                    if text_is_glyph_soup(&text) {
+                        text.clear();
+                        refused += 1;
+                    }
                     out.push(Chunk::labelled(
                         path_buf.clone(),
                         "pdf".into(),
                         String::new(),
                         text,
                     ));
+                }
+                // ONE line per FILE carrying the total, not one per page: the page count is the
+                // document's to choose, so a per-page line would let one file buy a log-write
+                // storm, and the total is the more useful half anyway — how much of the document
+                // went dark, rather than where it first did.
+                if refused > 0 {
+                    tracing::warn!(
+                        "pdf: {refused} of {page_count} page(s) of {} extracted as undecoded \
+                         glyph values, not text — indexed empty rather than as garbage",
+                        path_buf.display()
+                    );
                 }
 
                 out
@@ -66,6 +128,59 @@ impl Extractor for PdfExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shape measured on two real documents: every letter a value in U+0100–U+02FF, the count
+    /// right and the characters wrong. Built from escapes so the fixture carries no corpus text.
+    #[test]
+    fn a_page_of_glyph_values_is_refused() {
+        // 70 letters, all Latin Extended — above MIN_LETTERS_TO_JUDGE and far above the share.
+        let soup = "\u{0135}".repeat(70);
+        assert!(text_is_glyph_soup(&soup));
+        // Interleaving digits and punctuation changes nothing: only letters are counted, and a
+        // page of figures is mostly non-letters.
+        let with_digits: String = soup.chars().flat_map(|c| [c, '1', ' ', '.']).collect();
+        assert!(text_is_glyph_soup(&with_digits));
+    }
+
+    /// Real text in those scripts must survive, because refusing it would be exactly the silent
+    /// loss this guard exists to stop — ours instead of the decoder's.
+    #[test]
+    fn real_text_is_not_refused() {
+        // Diacritic-heavy Latin: the accented letters are a minority, as in every real one.
+        let czech = "P\u{0159}\u{00ed}\u{0161}ern\u{011b} \u{017e}lu\u{0165}ou\u{010d}k\u{00fd} \
+                     k\u{016f}\u{0148} \u{00fa}p\u{011b}l \u{010f}\u{00e1}belsk\u{00e9} \u{00f3}dy, \
+                     a ten k\u{016f}\u{0148} op\u{011b}t \u{00fa}p\u{011b}l velmi stra\u{0161}n\u{011b}";
+        assert!(!text_is_glyph_soup(czech));
+        // Cyrillic: not in the range at all.
+        let cyrillic = "\u{0410}".repeat(200);
+        assert!(!text_is_glyph_soup(&cyrillic));
+        // Plain ASCII prose.
+        assert!(!text_is_glyph_soup(
+            "The quick brown fox jumps over the lazy dog, and then does it again for good measure."
+        ));
+    }
+
+    /// Too few letters to judge: a stamp caption or a page number may legitimately be a handful of
+    /// accented characters, and a verdict on that is a guess.
+    #[test]
+    fn a_short_page_is_never_refused() {
+        let short = "\u{0135}".repeat(MIN_LETTERS_TO_JUDGE - 1);
+        assert!(!text_is_glyph_soup(&short));
+        assert!(!text_is_glyph_soup(""));
+        // One more letter and the same page is refused — the floor is a floor, not a slope.
+        let long = "\u{0135}".repeat(MIN_LETTERS_TO_JUDGE);
+        assert!(text_is_glyph_soup(&long));
+    }
+
+    /// Just under the share must pass, just over must fail — otherwise the threshold is decoration.
+    #[test]
+    fn the_share_threshold_is_the_boundary_it_claims() {
+        // 100 letters: 80 Latin Extended is NOT above 0.8, 81 is.
+        let at = format!("{}{}", "\u{0135}".repeat(80), "a".repeat(20));
+        assert!(!text_is_glyph_soup(&at));
+        let over = format!("{}{}", "\u{0135}".repeat(81), "a".repeat(19));
+        assert!(text_is_glyph_soup(&over));
+    }
 
     fn blank_pdf(page_count: usize) -> Vec<u8> {
         let mut objects = vec![
