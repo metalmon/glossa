@@ -737,7 +737,6 @@ dependencies = [
  "serde",
  "serde_json",
  "spin",
- "thiserror 2.0.19",
  "uuid",
 ]
 
@@ -986,9 +985,7 @@ dependencies = [
  "regex",
  "safetensors 0.7.0",
  "serde",
- "tar",
  "textdistance",
- "zip 8.6.0",
 ]
 
 [[package]]

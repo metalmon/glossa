@@ -76,7 +76,24 @@ tokenizers = { version = "=0.23.2", optional = true, default-features = false, f
 # + `std`: backends are added à la carte via the `nli-burn-vulkan`/`nli-burn-cpu` features
 # (`burn/vulkan` / `burn/ndarray`). burn-store loads the safetensors weights into the module.
 burn = { version = "0.21", optional = true, default-features = false, features = ["std"] }
-burn-store = { version = "0.21", optional = true, features = ["safetensors"] }
+# `default` minus `pytorch` — it is `default`'s only member we do not use, and it compiles a
+# PyTorch `.pt` reader: a PICKLE parser plus a zip reader, ~3 700 lines under `src/pytorch/`, for a
+# format we never open. The weights load through `SafetensorsStore::from_file` only (see
+# `burn_engine/{mod,reranker}.rs`); `PyTorchToBurnAdapter` is a tensor-NAME adapter in
+# `adapter.rs` and touches no zip. Not a build-time win — `zip` compiles anyway because `rdocx`
+# is not optional, and `tar` has a second consumer in `tracel-llvm-bundler` — but a parser that
+# serves nothing should not be in the binary.
+#
+# `std`, `safetensors`, `burnpack` and `memmap` are named back deliberately: dropping defaults
+# drops all four, and `memmap` is load-bearing — `safetensors_to_snapshots_lazy_file`
+# (`safetensors/store.rs:988`) uses `memmap2` under a bare `#[cfg(feature = "std")]`, so without
+# it the crate does not build.
+burn-store = { version = "0.21", optional = true, default-features = false, features = [
+    "std",
+    "safetensors",
+    "burnpack",
+    "memmap",
+] }
 # Reads the model's `config.json` (dims, layer_norm_eps, pad_token_id) for the burn reranker load.
 # Optional, pulled only by `nli-burn-wgpu`; also a dev-dependency for the parity-fixture tests.
 serde_json = { version = "1", optional = true }
