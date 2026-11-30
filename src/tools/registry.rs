@@ -231,8 +231,6 @@ pub fn catalog() -> Vec<ToolMeta> {
             schema_of::<Empty>(),
             DESC_GET_ONTOLOGY,
         ),
-        // MCP-only Reader (notebook-read)
-        mcp_only("ls", Tier::Reader, &[Gate::Feature("notebook")]),
         // MCP-only Editor
         mcp_only("note", Tier::Editor, &[Gate::Feature("notebook")]),
         mcp_only("del", Tier::Editor, &[Gate::Feature("notebook")]),
@@ -366,7 +364,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_all_27_routes_with_expected_tiers() {
+    fn catalog_has_all_26_routes_with_expected_tiers() {
         use std::collections::BTreeSet;
         let names: BTreeSet<&str> = catalog().iter().map(|m| m.name).collect();
         let expected: BTreeSet<&str> = [
@@ -381,7 +379,6 @@ mod tests {
             "verify",
             "get_source_file",
             "get_ontology",
-            "ls",
             "note",
             "del",
             "index",
@@ -402,7 +399,7 @@ mod tests {
         .collect();
         assert_eq!(
             names, expected,
-            "catalog must list exactly the 27 MCP routes"
+            "catalog must list exactly the 26 MCP routes"
         );
 
         let by = |n: &str| catalog().into_iter().find(|m| m.name == n).unwrap();

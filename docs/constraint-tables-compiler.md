@@ -180,7 +180,7 @@ kb graph build <CORPUS> \
 
 Default `--tables-dir` = the document's notes mirror (`<CORPUS>/.glossa/notes/<document>/`, full indexed path with extension); the compiler reads every `*.csp` in it.
 
-See [agent-workspace-contract.md](agent-workspace-contract.md) for notebook tools (`note`, `ls`, `del`; note content is read with `read`).
+See [agent-workspace-contract.md](agent-workspace-contract.md) for notebook tools (`note`, `del`; notes are listed by `fd` and read with `read`).
 
 Post-step in the constraint eval harness runs the same function after a phase-A episode.
 

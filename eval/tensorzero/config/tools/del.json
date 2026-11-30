@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
     "path": {
-      "description": "Notebook path from ls (<document>/<file>; document includes extension)",
+      "description": "Notebook note path as `fd` lists it (<document>/<file>; document includes extension)",
       "type": "string"
     }
   },

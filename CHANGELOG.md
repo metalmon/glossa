@@ -45,6 +45,27 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answer reports. An index written by an older version has none; `fd` then measures dates from now
   and says so.
 
+
+### Removed
+
+- **The `ls` MCP tool.** It read as a corpus lister and was the notebook's — three different `ls`
+  meanings collided in one project (this tool, `kb graph ls`, and the shell's). `fd` now lists
+  notes by default, under the same `<document>/<file>` path that `read`, `note` and `del` take, so
+  per-document browsing is `fd '' 'doc.pdf/'` and the size and date arrive under `-l`. **Breaking
+  for an MCP client that calls `ls` by name**; no prompt or template in this repo did.
+
+  One thing `ls` could do that `fd` cannot: it read the notes DIRECTORY, so it saw a note the
+  instant the file existed. `fd` answers from the index and the manifest, so a note written around
+  `note()` appears after the next index pass. Notes created through `note()` are indexed on write
+  and every MCP call awaits a freshen, so the flow that exists today has no gap — a future writer
+  (OCR) must go through `note()` rather than dropping files into `.glossa/notes/`.
+
+### Fixed
+
+- **A note the manifest knew but the index had lost was invisible to `fd`** — a corpus FILE in the
+  same state is listed and marked `(not indexed)`, and notes had no such pass. That hid exactly
+  the note most likely to fail indexing: a full OCR text layer, which the notebook stores as a
+  single chunk. Now listed and marked like any other.
 ### Changed
 
 - A `--root` label containing `:` is now rejected when it is parsed. The per-directory map keys a

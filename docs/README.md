@@ -30,7 +30,7 @@ The [project README](../README.md) has the fastest quickstart (three commands, n
 | [graph-and-ontology.md](graph-and-ontology.md) | Domain operators | Ontology overlay, grounding, retrieval tuning, graph doctor |
 | [graph-lifecycle.md](graph-lifecycle.md) | Operators / agent authors | Build & maintain the graph: create, health, add/edit/delete-a-document workflows |
 | [ontology-presets.md](ontology-presets.md) | Domain operators | Baked task ontologies, `--ontology` flag, `kb ontology` commands, catalog |
-| [agent-workspace-contract.md](agent-workspace-contract.md) | Agent integrators | Corpus vs notebook: `note`/`ls`/`del`, `.csp` limit-table notes, storage layout |
+| [agent-workspace-contract.md](agent-workspace-contract.md) | Agent integrators | Corpus vs notebook: `note`/`del`, listing via `fd`, `.csp` limit-table notes, storage layout |
 | [integrations/zeroclaw.md](integrations/zeroclaw.md) | ZeroClaw users | `config.toml` MCP wiring |
 
 ## 4. Reference

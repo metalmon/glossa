@@ -341,7 +341,7 @@ max_tokens = 4096
 [functions.answer_hotpot]
 type = "chat"
 # >>> GENERATED TOOL LIST
-tools = ["fd", "get_ontology", "get_source_file", "glob", "glossary", "grep", "ls", "reach", "read", "search", "sql", "verify"]
+tools = ["fd", "get_ontology", "get_source_file", "glob", "glossary", "grep", "reach", "read", "search", "sql", "verify"]
 # <<< GENERATED TOOL LIST
 parallel_tool_calls = true   # let the model issue several search/grep/read calls in one turn
 
@@ -372,7 +372,7 @@ extra_body = [
 [functions.answer_hotpot_noverify]
 type = "chat"
 # >>> GENERATED NOVERIFY TOOL LIST
-tools = ["fd", "get_ontology", "get_source_file", "glob", "glossary", "grep", "ls", "reach", "read", "search", "sql"]
+tools = ["fd", "get_ontology", "get_source_file", "glob", "glossary", "grep", "reach", "read", "search", "sql"]
 # <<< GENERATED NOVERIFY TOOL LIST
 parallel_tool_calls = true
 
@@ -412,7 +412,7 @@ extra_body = [
 # ── Tools (the GATEWAY only declares them; the eval HARNESS executes them on glossa) ──
 # >>> GENERATED TOOLS (kb dump-tz-tools) — do not edit by hand
 [tools.del]
-description = "Delete a notebook note by path (from ls)."
+description = "Delete a notebook note by path (the `<document>/<file>` path `fd` lists)."
 parameters = "tools/del.json"
 
 [tools.fd]
@@ -467,16 +467,12 @@ parameters = "tools/grep.json"
 description = "Update the index + structural graph. No args: incremental over the whole knowledge base. force=true: full rebuild from scratch. path=<doc>: reindex just that one document (picks up an in-place edit)."
 parameters = "tools/index.json"
 
-[tools.ls]
-description = "List notebook notes. Optional doc filter. Paths in the output are arguments for read/del."
-parameters = "tools/ls.json"
-
 [tools.neighbors]
 description = "List a node's DIRECT structural edges (its actual typed relationships — e.g. what it REFERENCES, what CONSTRAINS it), one hop, each with the real edge direction (-> outgoing, <- incoming) and a `read(path#n)` anchor. Pass a `node` id (from `glossary`) or a chunk `path`+`n`. Filter with `edge_types` (relation names) and `direction` (out/in/both). This is FACTUAL graph structure — for fuzzy 'similar cases' use `related`; for how two nodes connect (possibly across documents) use `reach`. Empty => no such edges."
 parameters = "tools/neighbors.json"
 
 [tools.note]
-description = "Create, fully replace, or (with append=true) extend a notebook note bound to an indexed document. Notes are free-form: pick any extension (e.g. `.md`) that fits the content. Without append, an existing file is OVERWRITTEN; pass append=true to add to it. The `.csp` extension is a special validated limit-table format (tab-separated rows, first line = column headers) used only by the constraint-graph workflow — don't use it for ordinary notes. Use ls/read/del with paths from ls afterward."
+description = "Create, fully replace, or (with append=true) extend a notebook note bound to an indexed document. Notes are free-form: pick any extension (e.g. `.md`) that fits the content. Without append, an existing file is OVERWRITTEN; pass append=true to add to it. The `.csp` extension is a special validated limit-table format (tab-separated rows, first line = column headers) used only by the constraint-graph workflow — don't use it for ordinary notes. Use `fd`/read/del afterward with the note path `fd` shows (`<document>/<file>`)."
 parameters = "tools/note.json"
 
 [tools.purge]
@@ -680,7 +676,7 @@ extra_body = [
 [functions.enrich]
 type = "chat"
 # >>> GENERATED ENRICH TOOL LIST (kb dump-tz-tools) — do not edit by hand
-tools = ["del", "fd", "get_ontology", "get_source_file", "glob", "glossary", "graph_delete", "graph_doctor", "graph_generalize", "graph_stats", "graph_update", "graph_upsert", "grep", "index", "ls", "neighbors", "note", "reach", "read", "related", "resolve", "search", "sql", "verify", "done"]
+tools = ["del", "fd", "get_ontology", "get_source_file", "glob", "glossary", "graph_delete", "graph_doctor", "graph_generalize", "graph_stats", "graph_update", "graph_upsert", "grep", "index", "neighbors", "note", "reach", "read", "related", "resolve", "search", "sql", "verify", "done"]
 # <<< GENERATED ENRICH TOOL LIST
 parallel_tool_calls = true
 

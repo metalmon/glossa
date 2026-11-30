@@ -112,6 +112,27 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
         });
     }
 
+    // The same for notes, from the other map. Without this a note the manifest knows but the
+    // index lost is INVISIBLE, where the equivalent file is merely marked — and the note most
+    // likely to fail indexing is a full OCR text layer, which the notebook stores as one chunk.
+    // Losing that one silently is losing the only readable text the document has.
+    for (key, sig) in &manifest.notes {
+        if indexed.contains_key(key) {
+            continue;
+        }
+        entries.push(Entry {
+            key: key.clone(),
+            kind: EntryKind::File,
+            depth: crate::fdq::query::key_depth(key, roots),
+            chunks: None,
+            mtime_secs: Some(sig.mtime_secs),
+            size: Some(sig.size),
+            is_note: true,
+            indexed: false,
+            mtime_is_settled: true,
+        });
+    }
+
     for (key, nanos) in read_dirsig(state_base).unwrap_or_default() {
         let Some(rel) = corpus_dir_key(&key, roots) else {
             continue;
@@ -538,5 +559,31 @@ mod tests {
             "{:?}",
             lab.entries
         );
+    }
+
+    #[cfg(feature = "notebook")]
+    #[test]
+    fn a_note_the_manifest_knows_but_the_index_lost_is_still_listed() {
+        // The same courtesy `files` already gets. It matters most for the note that is most
+        // likely to fail indexing — a full OCR text layer, which the notebook stores as ONE
+        // chunk — and a note that silently vanishes from the view is the worst outcome for a
+        // document whose only readable text it was.
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        idx.write_chunks(&[chunk("doc.pdf/ok.md", "note")]).unwrap();
+        let mut m = Manifest::default();
+        m.notes
+            .insert("doc.pdf/ok.md".to_string(), sig(1_700_000_000, 10));
+        m.notes
+            .insert("doc.pdf/ocr.md".to_string(), sig(1_700_000_000, 9_000_000));
+        m.save(d.path()).unwrap();
+
+        let s = snap(&idx, d.path());
+        let lost = find(&s, "doc.pdf/ocr.md");
+        assert!(lost.is_note, "a note, not a corpus file");
+        assert!(!lost.indexed, "the index does not have it");
+        assert_eq!(lost.chunks, None);
+        assert_eq!(lost.size, Some(9_000_000), "the manifest knows its size");
+        assert!(find(&s, "doc.pdf/ok.md").indexed);
     }
 }

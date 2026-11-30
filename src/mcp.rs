@@ -1276,16 +1276,9 @@ struct NoteArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct NotebookPathArgs {
     #[schemars(
-        description = "Notebook path from ls (<document>/<file>; document includes extension)"
+        description = "Notebook note path as `fd` lists it (<document>/<file>; document includes extension)"
     )]
     path: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct LsArgs {
-    #[serde(default)]
-    #[schemars(description = "Optional indexed document path to list notes for one standard only")]
-    doc: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2444,7 +2437,7 @@ impl GlossaServer {
 
     #[cfg_attr(not(feature = "notebook"), allow(dead_code))]
     #[tool(
-        description = "Create, fully replace, or (with append=true) extend a notebook note bound to an indexed document. Notes are free-form: pick any extension (e.g. `.md`) that fits the content. Without append, an existing file is OVERWRITTEN; pass append=true to add to it. The `.csp` extension is a special validated limit-table format (tab-separated rows, first line = column headers) used only by the constraint-graph workflow — don't use it for ordinary notes. Use ls/read/del with paths from ls afterward."
+        description = "Create, fully replace, or (with append=true) extend a notebook note bound to an indexed document. Notes are free-form: pick any extension (e.g. `.md`) that fits the content. Without append, an existing file is OVERWRITTEN; pass append=true to add to it. The `.csp` extension is a special validated limit-table format (tab-separated rows, first line = column headers) used only by the constraint-graph workflow — don't use it for ordinary notes. Use `fd`/read/del afterward with the note path `fd` shows (`<document>/<file>`)."
     )]
     async fn note(&self, Parameters(a): Parameters<NoteArgs>) -> Result<CallToolResult, McpError> {
         crate::audit::security_event("write", "tool_invoke", "invoked", "-", "note");
@@ -2476,31 +2469,8 @@ impl GlossaServer {
 
     #[cfg_attr(not(feature = "notebook"), allow(dead_code))]
     #[tool(
-        description = "List notebook notes. Optional doc filter. Paths in the output are arguments for read/del."
+        description = "Delete a notebook note by path (the `<document>/<file>` path `fd` lists)."
     )]
-    async fn ls(&self, Parameters(a): Parameters<LsArgs>) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
-        #[cfg(feature = "notebook")]
-        {
-            let idx =
-                crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
-                    .map_err(internal)?;
-            let msg = crate::tools::ls_notes(&self.state_base, &idx, a.doc.as_deref());
-            return Ok(CallToolResult::success(vec![Content::text(msg)]));
-        }
-        #[cfg(not(feature = "notebook"))]
-        {
-            Err(McpError::internal_error(
-                String::from(
-                    "notebook feature is not enabled. Build glossa with --features notebook",
-                ),
-                None,
-            ))
-        }
-    }
-
-    #[cfg_attr(not(feature = "notebook"), allow(dead_code))]
-    #[tool(description = "Delete a notebook note by path (from ls).")]
     async fn del(
         &self,
         Parameters(a): Parameters<NotebookPathArgs>,
@@ -4447,8 +4417,6 @@ mod tests {
         )
         .enabled_tools();
         assert!(reader.contains(&"search".to_string()) && reader.contains(&"read".to_string()));
-        #[cfg(feature = "notebook")]
-        assert!(reader.contains(&"ls".to_string()));
         assert!(!reader.contains(&"note".to_string()) && !reader.contains(&"del".to_string()));
         assert!(
             !reader.contains(&"index".to_string())
@@ -4465,7 +4433,7 @@ mod tests {
         )
         .enabled_tools();
         #[cfg(feature = "notebook")]
-        assert!(editor.contains(&"note".to_string()) && editor.contains(&"ls".to_string()));
+        assert!(editor.contains(&"note".to_string()));
         assert!(editor.contains(&"index".to_string()) && editor.contains(&"resolve".to_string()));
         assert!(
             editor.contains(&"graph_generalize".to_string()),

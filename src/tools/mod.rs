@@ -921,16 +921,6 @@ pub fn note(
 ) -> String {
     crate::notebook::note(root, idx, doc, file, content, append)
 }
-
-#[cfg(feature = "notebook")]
-pub fn ls_notes(
-    root: &std::path::Path,
-    idx: &crate::index::store::DocIndex,
-    doc: Option<&str>,
-) -> String {
-    crate::notebook::ls(root, idx, doc)
-}
-
 #[cfg(feature = "notebook")]
 pub fn del_note(root: &std::path::Path, idx: &crate::index::store::DocIndex, path: &str) -> String {
     crate::notebook::del(root, idx, path)

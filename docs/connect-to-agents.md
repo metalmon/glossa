@@ -37,7 +37,7 @@ Replace `/path/to/my-documents` with your corpus root and use the installed `kb`
 kb mcp /path/to/my-documents --profile reader --transport stdio
 ```
 
-- **`reader`** — `search`, `read`, `grep`, `glob`, `glossary`, `reach`, `sql`, `get_ontology`, `ls` (recommended for Q&A agents).
+- **`reader`** — `search`, `read`, `grep`, `glob`, `glossary`, `reach`, `sql`, `get_ontology`, `fd` (recommended for Q&A agents).
 - **`editor`** — adds `index`, `graph_upsert`, `graph_generalize`, the notebook writes and the low-level graph-navigation tools (for agents that maintain the reasoning graph). **This is the default** when `--profile` is omitted, so pass `--profile reader` explicitly for an answer-only server.
 
 ## Claude Desktop
