@@ -68,6 +68,23 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   single chunk. Now listed and marked like any other.
 ### Changed
 
+- **`reach` no longer walks the heading hierarchy.** `PARENT`/`CHILD` — the structural edges the
+  index builder writes from a document's heading path — were treated as *reasoning* relations,
+  because `relation_role`'s built-in Grounding list named `CONTAINS`, `MENTIONS`, `CO_OCCURS`,
+  `NEXT`, `PREV` and `SIMILAR` but not them. So an undirected `reach` could step up to a parent
+  section and back down to every sibling, which is exactly the flooding that role exists to
+  prevent. Proven by test: a reach from a section reached its sibling through structure alone,
+  with no reasoning edge anywhere.
+
+  Nobody had noticed because a PDF-heavy corpus has **nine** such edges in total — PDFs get no
+  heading structure today, so there was nothing to walk. The defect was latent and would have gone
+  live the moment PDFs gained a real hierarchy. `SIMILAR` was added to the same treatment after the
+  fact for the same reason; the list grows one edge type per discovered flood and is not a
+  considered taxonomy.
+
+  A corpus that genuinely reasons over its hierarchy can still declare `[relations.PARENT] role =
+  "chaining"` — an explicit declaration beats the built-in list, and that is now covered by a test.
+
 - A `--root` label containing `:` is now rejected when it is parsed. The per-directory map keys a
   labelled root's directories `c:{label}:{rel}`, so a colon in the label made that key ambiguous.
 

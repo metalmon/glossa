@@ -817,6 +817,32 @@ mod tests {
     }
 
     #[test]
+    fn reach_does_not_walk_the_heading_hierarchy() {
+        // `PARENT`/`CHILD` are written by the index builder's `link_parent`, exactly like the
+        // `CONTAINS` and `NEXT` above, and they carry the same meaning: structure, not reasoning.
+        // They were left out of the Grounding treatment and nobody noticed, because a PDF-heavy
+        // corpus has NINE of them — too few to flood anything. With a real heading hierarchy an
+        // undirected `reach` would step up to a parent section and back down to every sibling,
+        // which is precisely the flooding this role exists to prevent. `SIMILAR` was added to the
+        // same treatment after the fact for the same reason (see `SOFT_EDGES`).
+        let dir = tempfile::tempdir().unwrap();
+        let g = GraphStore::open(dir.path()).unwrap();
+        for id in ["chapter", "section", "sibling"] {
+            node(&g, id);
+        }
+        edge(&g, "section", "chapter", "PARENT");
+        edge(&g, "chapter", "sibling", "CHILD");
+        let ont = Ontology::default();
+        // Structure only, no chaining edge anywhere, so the reasoning walk must find nothing.
+        let reasoning = reach(&g, &ont, "section", None, Some("sibling"), 5, 0).unwrap();
+        assert!(
+            reasoning.targets.is_empty(),
+            "the heading hierarchy must not be a reasoning path: {:?}",
+            reasoning.targets
+        );
+    }
+
+    #[test]
     fn relation_matches_is_token_exact_not_substring() {
         // Whole-name equality.
         assert!(relation_matches("LOCATED_IN", "LOCATED_IN"));

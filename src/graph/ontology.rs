@@ -8,6 +8,22 @@ const CORE_EDGES: &[&str] = &["CONTAINS", "MENTIONS", "CO_OCCURS", "NEXT", "PREV
 /// they are never a reasoning hop — forced to `Grounding` so `traverse::reach` skips them (the
 /// viewer already excludes them from traversal). Undeclared soft edges must not flood the walk.
 const SOFT_EDGES: &[&str] = &["SIMILAR"];
+/// The heading hierarchy the index builder writes (`graph::build::link_parent`). Structure, not
+/// reasoning — the same category as `CONTAINS`, which is a CORE_EDGE, and written by the same
+/// builder from the same `location` data.
+///
+/// Deliberately a THIRD list rather than an addition to CORE_EDGES: `validate_edge` lets any
+/// CORE_EDGE bypass ontology validation entirely, and this change is about the traversal role
+/// only. Nothing else about `PARENT`/`CHILD` moves.
+///
+/// They were missing from the Grounding treatment until 2026-12-01 and nobody noticed, because a
+/// PDF-heavy corpus has NINE such edges in total — `nearest_ancestor` reads structure out of
+/// `location`, and a PDF page ordinal has none. Too few to flood, so the defect stayed latent.
+/// It would have gone live the moment PDFs gained a real hierarchy (~1844 edges on the measured
+/// corpus). `SIMILAR` above was added to this same treatment after the fact for the same reason:
+/// this list grows reactively, one edge type per discovered flood, and is not a considered
+/// taxonomy. An explicit ontology declaration still wins over all three lists.
+const STRUCTURAL_EDGES: &[&str] = &["PARENT", "CHILD"];
 
 /// What a relation does for the reasoning traverse, declared as ontology DATA (never hardcoded
 /// per edge_type in engine code — see [[graph-cross-doc-bridge]]): `Chaining` relations advance
@@ -1315,7 +1331,10 @@ impl Ontology {
         // would walk `MENTIONS` as a chain hop and flood over grounding edges. Treat any undeclared
         // CORE_EDGE as Grounding so the traverse layer skips it as a reasoning hop. An explicit
         // declaration (checked above) still wins. See [[graph-cross-doc-bridge]].
-        if CORE_EDGES.contains(&edge_type) || SOFT_EDGES.contains(&edge_type) {
+        if CORE_EDGES.contains(&edge_type)
+            || SOFT_EDGES.contains(&edge_type)
+            || STRUCTURAL_EDGES.contains(&edge_type)
+        {
             return RelationRole::Grounding;
         }
         let norm = edge_type.trim().to_lowercase();
@@ -1330,6 +1349,7 @@ impl Ontology {
         if CORE_EDGES
             .iter()
             .chain(SOFT_EDGES)
+            .chain(STRUCTURAL_EDGES)
             .any(|c| c.to_lowercase() == norm)
         {
             return RelationRole::Grounding;
@@ -1865,6 +1885,31 @@ role = "chaining"
         assert!(matches!(
             o.relation_role(" similar "),
             RelationRole::Grounding
+        ));
+    }
+
+    #[test]
+    fn relation_role_heading_hierarchy_is_grounding_but_a_declaration_still_wins() {
+        // `PARENT`/`CHILD` are the index builder's heading hierarchy: structure, like `CONTAINS`,
+        // and never a reasoning hop. Undeclared → Grounding, case/whitespace-insensitively.
+        let o = Ontology::default();
+        assert!(matches!(o.relation_role("PARENT"), RelationRole::Grounding));
+        assert!(matches!(o.relation_role("CHILD"), RelationRole::Grounding));
+        assert!(matches!(
+            o.relation_role(" child "),
+            RelationRole::Grounding
+        ));
+
+        // The escape hatch the fallback promises: a corpus that genuinely reasons over its
+        // hierarchy can declare it, and the declaration must beat the built-in list.
+        let toml = r#"
+[relations.PARENT]
+role = "chaining"
+"#;
+        let declared = Ontology::parse(toml).unwrap();
+        assert!(matches!(
+            declared.relation_role("PARENT"),
+            RelationRole::Chaining
         ));
     }
 
