@@ -1,4 +1,4 @@
-| Delete | `del` | `path` from `fd` | editor, full || Browse | `fd` (list), `read` (content) | `path` from `fd` | reader, editor, full |# Agent workspace contract
+# Agent workspace contract
 
 Corpus (indexed, read-only) and **notebook** (agent notes under `.glossa/notes/`) are separate.
 
