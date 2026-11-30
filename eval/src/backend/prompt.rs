@@ -94,35 +94,57 @@ pub fn build_prompt(q: &Question, graph_on: bool) -> String {
     format!("{}\n\n{}", system_prompt(graph_on), user_prompt(q))
 }
 
-/// Extract the answer after the last `ANSWER:` marker; if absent, the trimmed whole output.
+/// Closing decoration a marker drags along (`**ANSWER:**`) and the whitespace around a block.
+/// Deliberately NOT `#` or `:`: an answer may open with a document number (`#18092`) or end with
+/// a colon, and `-` is left alone so an answer may open with a list bullet.
+const BLOCK_EDGE: [char; 7] = ['*', '_', '`', ' ', '\t', '\n', '\r'];
+
+/// The reader's own scaffolding. These labels belong to the turns that carry tool calls; if one
+/// turns up after the answer block, the block ended there.
+const SCAFFOLD_PREFIXES: [&str; 9] = [
+    "##",
+    "STEP ",
+    "TERMS:",
+    "SEARCHING:",
+    "EXTRACT:",
+    "FOUND:",
+    "CHECK:",
+    "STOP:",
+    "QUESTION:",
+];
+
+/// The answer: everything after the LAST `ANSWER:` marker, or the whole message when there is no
+/// marker. The marker is a supported convention, not a requirement.
 ///
-/// The marker arrives dressed up. A model that writes markdown emits `**ANSWER:**` or
-/// `### ANSWER:`, and it puts the answer on the NEXT line as readily as on the marker's own. The
-/// first line after the marker is therefore not reliably the answer: for `**ANSWER:**\ntext` it is
-/// the marker's leftover `**`, and that reached the judge AS the final answer. Measured on one
-/// kb-notes run (a local 4B reader): 30 of 105 cases answered the literal string `**`, 29 of them
-/// judged wrong — the defect costs a weak or chatty model most of its score and leaves a strong
-/// one almost untouched, so it silently understates exactly the arms a local eval is run to
-/// compare.
+/// It used to take `.lines().next()`, which assumed the answer is one line on the marker's own
+/// line. Both halves of that are false against real readers. Measured over captured replies: 7 of
+/// 8 replies carrying a marker ran 3 to 13 non-empty lines, one line happened once, and 3 of 11
+/// replies had no marker at all. A markdown-writing model emits `**ANSWER:**` and starts the
+/// answer on the next line, so the extracted "answer" was the leftover `**`; a model that opens
+/// with a lead-in ("Per memo 18092 of 24.11.2026:") lost every line that carried the content. By
+/// the truncation signature that costs 25 of 105 cases on a 35B reader and 56 of 105 on a 4B one —
+/// both arms, so the numbers measured this function rather than the reader.
 ///
-/// So: the answer is the first line after the marker that carries something a reader would call
-/// content. A line of pure punctuation is the marker's own tail, not an answer.
+/// Taking the whole block does not drag the reasoning in with it: the marker taken is the LAST
+/// one, so anything above it is already excluded, and `SCAFFOLD_PREFIXES` ends the block if the
+/// model resumes its step labels below. Internal newlines are kept — the judge reads prose, and
+/// `--answers` folds a field to one line on its own.
 pub fn parse_answer(model_output: &str) -> String {
     let Some(idx) = model_output.rfind("ANSWER:") else {
+        // No marker is a valid shape: a workspace prompt may ask for the answer and nothing else,
+        // in which case the final message IS the answer. `model_output` is already that one
+        // message (`agent_loop` returns the last turn's text), never the conversation.
         return model_output.trim().to_string();
     };
     model_output[idx + "ANSWER:".len()..]
         .lines()
-        .map(str::trim)
-        .find(|line| line.chars().any(char::is_alphanumeric))
-        // Decoration the marker brought with it: the closing `**` of a bolded marker, a stray `:`,
-        // a code fence. `-` is deliberately NOT in either set — an answer that opens with a list
-        // bullet keeps it.
-        .map(|line| {
-            line.trim_start_matches(['*', '_', '`', '#', ':', ' ', '\t'])
-                .trim_end_matches(['*', '_', '`', '#', ' ', '\t'])
+        .take_while(|line| {
+            let l = line.trim_start();
+            !SCAFFOLD_PREFIXES.iter().any(|p| l.starts_with(p))
         })
-        .unwrap_or("")
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_matches(|c| BLOCK_EDGE.contains(&c))
         .to_string()
 }
 
@@ -158,10 +180,50 @@ mod tests {
         assert_eq!(parse_answer("**ANSWER:**\nBob Page"), "Bob Page");
         assert_eq!(parse_answer("### ANSWER:\n\nBob Page\n"), "Bob Page");
         assert_eq!(parse_answer("ANSWER:\n- Bob Page"), "- Bob Page");
-        // The marker's line still wins when it carries the answer itself.
-        assert_eq!(parse_answer("**ANSWER:** Bob Page\nnotes"), "Bob Page");
         // Nothing but markup after the marker is an empty answer, not a fragment of one.
         assert_eq!(parse_answer("ANSWER:\n**\n"), "");
+        // Decoration is stripped; a document number is not decoration.
+        assert_eq!(parse_answer("ANSWER: #18092"), "#18092");
+    }
+
+    /// Multi-line is the NORM after the marker, not an edge case: 7 of 8 captured replies with a
+    /// marker ran 3-13 non-empty lines. A lead-in line with the content below it was the shape
+    /// that `.lines().next()` silently truncated to a dangling colon.
+    #[test]
+    fn parse_answer_keeps_the_whole_block_after_the_marker() {
+        assert_eq!(
+            parse_answer("ANSWER:\nPer memo 18092 of 24.11.2026:\nit moves to building 15"),
+            "Per memo 18092 of 24.11.2026:\nit moves to building 15"
+        );
+        assert_eq!(
+            parse_answer("**ANSWER:** Bob Page\nSource: memo 18092"),
+            "Bob Page\nSource: memo 18092"
+        );
+        // The LAST marker wins, so reasoning above it is already out.
+        assert_eq!(
+            parse_answer("ANSWER: a draft\nmore thinking\nANSWER: the real one"),
+            "the real one"
+        );
+    }
+
+    /// The block ends if the reader resumes its own scaffolding below the answer.
+    #[test]
+    fn parse_answer_stops_at_the_readers_scaffolding() {
+        assert_eq!(parse_answer("ANSWER: 42\n## Notes\nmore"), "42");
+        assert_eq!(parse_answer("ANSWER: 42\nCHECK: did I ground it?"), "42");
+        assert_eq!(parse_answer("ANSWER: 42\nQUESTION: next?"), "42");
+    }
+
+    /// No marker is a valid shape — a workspace prompt may ask for the answer and nothing else.
+    /// The input is already the final message, not the conversation, so passing it through is the
+    /// whole behaviour.
+    #[test]
+    fn parse_answer_without_a_marker_is_the_message_itself() {
+        assert_eq!(
+            parse_answer("Bob Page runs it.\nSource: memo 18092\n"),
+            "Bob Page runs it.\nSource: memo 18092"
+        );
+        assert_eq!(parse_answer("no marker here"), "no marker here");
     }
 
     #[test]

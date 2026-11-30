@@ -582,9 +582,16 @@ pub fn run_agent_loop_capturing(
     }
     // Out of rounds: nudge for a final answer (the model often keeps requesting tools otherwise)
     // and take whatever text it gives.
+    //
+    // The nudge does NOT restate the output contract. It used to demand "a single line beginning
+    // with `ANSWER:`", which contradicted both prompts it is shared by: a workspace prompt that
+    // asks for the answer and nothing else (no marker at all), and the built-in hotpot prompt that
+    // asks for a shortest exact span. Re-specifying the form here meant the out-of-rounds path
+    // answered in a shape neither prompt asked for. Pointing back at the instructions keeps one
+    // contract per arm, and `parse_answer` accepts the marker as a convention either way.
     messages.push(json!({
         "role": "user",
-        "content": "Stop searching. Give your final answer now on a single line beginning with `ANSWER:`."
+        "content": "Stop searching. Reply with your final answer only — no step labels, no commentary — in the form your instructions asked for."
     }));
     let reply = call_with_context_retry(transport, ep, system, &mut messages, tools, temperature)?;
     let text = reply.text.unwrap_or_default();
