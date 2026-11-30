@@ -26,10 +26,20 @@ pub fn normalize_pattern(pattern: &str) -> &str {
 /// and slash-direction idempotence matters more. `backslash_escape` is therefore
 /// off (no `\` survives normalization anyway).
 pub fn compile_glob(pattern: &str) -> anyhow::Result<GlobMatcher> {
+    compile_glob_with_case(pattern, false)
+}
+
+/// As [`compile_glob`], but optionally case-insensitive — ripgrep spells this `--iglob`, and
+/// `fd`'s smart case applies to its `-g` patterns too (`crate::fdq`).
+pub fn compile_glob_with_case(
+    pattern: &str,
+    case_insensitive: bool,
+) -> anyhow::Result<GlobMatcher> {
     let pattern = normalize_pattern(pattern).replace('\\', "/");
     GlobBuilder::new(&pattern)
         .literal_separator(false)
         .backslash_escape(false)
+        .case_insensitive(case_insensitive)
         .build()
         .map(|g| g.compile_matcher())
         .map_err(|e| anyhow::anyhow!("{e}"))
