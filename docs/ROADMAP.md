@@ -24,7 +24,7 @@ Legend used below: **Shipped** = in a release today; **Partial** = exists but in
 
 ## Shipped
 
-- **Extraction:** md (heading-scoped), Office (office_oxide), **OpenDocument odt/ods/odp** (own `content.xml`→IR parser, reusing the office chunker), PDF (pdf_oxide, per-page `p.N`), images (filename label), text/json/yaml/xml/html/csv/source via streaming; gitignore-aware walk; per-file skip on errors; HTML `<img>` tag extraction (v0.2.5).
+- **Extraction:** md (heading-scoped), Office (office_oxide), **OpenDocument odt/ods/odp** (own `content.xml`→IR parser, reusing the office chunker), PDF (pdf_oxide, one chunk per page, heading path from the authored outline where there is one), images (filename label), text/json/yaml/xml/html/csv/source via streaming; gitignore-aware walk; per-file skip on errors; HTML `<img>` tag extraction (v0.2.5).
 - **Chart data (0.3.2):** OOXML (`charts/chartN.xml` cache) and ODF (embedded local table, or cell-range refs resolved against the sheet) → chart data as a searchable GFM table, one chunk per chart.
 - **Embedded images to vision (0.3.2):** on-demand via `read(page_image)` with `--vision` — zip-based Office/ODF media (`word|xl|ppt/media/`, ODF `Pictures/`) and legacy `.doc`/`.xls` raster pictures, guarded against malformed input.
 - **Search:** BM25 ranked search (multilingual stemming), ripgrep-style `grep`, path `glob`, optional raw `--scan`.

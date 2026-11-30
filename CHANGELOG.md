@@ -8,6 +8,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **A PDF chunk now carries the heading path its own author wrote.** Where a document holds an
+  outline — the bookmark tree a producer writes for navigation — each page's chunk gets the
+  heading titles above it as its location, the same `Path` structure Markdown and Office chunks
+  have always had, instead of the empty label every PDF chunk carried before. On a 33-document
+  corpus 11 documents carry an outline and they hold 78% of the pages, so most PDF content gains
+  structure while the rest is byte-for-byte unchanged.
+
+  What it buys: the hierarchy reaches the graph. `nearest_ancestor` needs a `location` prefix
+  chain to walk, so a PDF-heavy corpus previously built nine `PARENT` edges across 2349 chunks;
+  those edges now exist for every covered page. They are `Grounding`, so they carry navigation
+  and breadcrumbs without entering the reasoning walk. Scanned pages with no text layer are
+  included deliberately — a scanned manual becomes navigable before any OCR exists.
+
+  Nothing is inferred: no font sizes, no numbering rules, no indentation. A document without
+  bookmarks stays flat, by decision. Pages before the first bookmark stay pathless rather than
+  borrowing the first chapter's title.
+
+  **This reaches an existing index only through `kb index --force`.** There is no schema bump, so
+  nothing re-extracts on an ordinary pass; run a forced rebuild per corpus to pick it up.
+
 - **`fd` — find documents and folders by name, type, depth, size or date, in `fd`'s own syntax.**
   A corpus answers "what is in here, and where" with the command a model already knows:
   `kb fd codesys`, `kb fd -e pdf manuals/`, `kb fd -t d -d 1`, `kb fd --changed-within 2weeks`,
