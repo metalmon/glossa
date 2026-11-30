@@ -8485,11 +8485,15 @@ mod store_root_tests {
         use crate::extract::pdf_outline::fixture::{pdf_with_outline, Mark};
         let bytes = pdf_with_outline(2, &[Mark::at("A", 0).with(vec![Mark::at("A.1", 0)])], &[]);
 
-        let (_, parents) = index_one_pdf(&bytes);
+        let (edges, parents) = index_one_pdf(&bytes);
 
         assert!(
             parents.is_empty(),
             "the depth-1 location was never emitted, so there is no ancestor: {parents:?}"
+        );
+        assert!(
+            !edges.is_empty(),
+            "and the guard against the empty-graph trap: the document IS indexed"
         );
     }
 
