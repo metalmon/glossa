@@ -6,7 +6,62 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.10] — 2026-11-30
+
 ### Fixed
+
+- **Over half a corpus could be skipped because its file names lied about the format.** A
+  document-management system that exports modern Word files under the old `.doc` extension cost a
+  real 221-file corpus **114 documents**: dispatch is by extension, so each went to the legacy
+  OLE2/CFB reader, which refused it on the magic signature (`invalid CFB header: bad magic
+  signature`) and recorded a permanent skip. Every one of the 114 was in fact a ZIP carrying
+  `[Content_Types].xml` and `word/document.xml`; not one was a real `.doc`. For the three legacy
+  extensions (`doc`, `xls`, `ppt`) the format now comes from the BYTES, and which OOXML format comes
+  from the package's own part names, so a `.doc` holding a workbook reads as a workbook. A legacy
+  extension holding a ZIP that is not an OOXML package keeps its own format, so the original error
+  still names the real problem; modern extensions are never re-routed; and `file_type` stays the
+  extension the file has on disk, so `--type doc` still finds what you see in the folder.
+- **Non-Latin text written as HTML numeric character references was indexed as the escapes.** The
+  `htm`/`html` extractor decoded six named entities and left everything else verbatim, so
+  `&#x041C;` entered the index as those nine ASCII characters and a search for the word it spells
+  could not match a document that plainly contains it. One real corpus writes every non-Latin letter
+  of some pages this way — **19 195 references across 85 documents**, concentrated in HEADINGS — and
+  because the Latin text and digits survived, those documents answered some searches and looked
+  healthy. Nothing downstream compensated: `read`'s output carried the escapes too. Both spellings
+  (`&#1052;` and `&#x041C;`) now decode; a malformed reference, a surrogate, an out-of-range code
+  point or a control character other than tab/newline/CR is still left verbatim, because inventing
+  a character the source did not have is the worse failure.
+- **A PDF page whose text decoded to glyph numbers is no longer indexed as text.** When a decoder
+  cannot resolve a character code and emits the raw value as a code point, the page arrives with the
+  right NUMBER of characters and the wrong characters — measured on two real documents at 24 849 and
+  15 946 characters, matching a reference extractor exactly, with none of them in the document's own
+  script. Such a page is unfindable by its own words and pollutes corpus-wide term counts, so it is
+  now indexed empty (keeping its page position) with one warning per file naming how many pages went
+  dark. A page is refused only when more than 80% of its LETTERS sit in U+0100–U+02FF and it has at
+  least 64 of them: no script writes words there, while real Latin scripts that use those diacritics
+  keep most letters in ASCII.
+- **`pdf_oxide`'s `/ToUnicode` parser dropped every continuation line of a multi-line `bfrange`
+  array**, which is how any producer writes a long one — 16 values per line. The lost codes then
+  reached its invented-character fallback. Patched via `[patch.crates-io]` until the fix is released
+  upstream (`yfedoseev/pdf_oxide#3345`).
+- **`kb index .` warned about a nested corpus that did not exist, with an empty path.**
+  `Path::new(".").parent()` is `Some("")`, and `"".join(".glossa")` resolves against the current
+  directory — the corpus itself — so the corpus was reported as its own ancestor and the empty path
+  printed as nothing. A relative root is now resolved against the working directory with `.`
+  components removed, at all three resolution sites; a corpus genuinely inside another corpus still
+  warns and now names the real ancestor.
+- **The file walk had no defined order.** `WalkBuilder` yields `read_dir` order, which on some
+  filesystems depends on the order files were created, so two checkouts of the same tree could
+  enumerate a directory differently. The walk now sorts by file name, which also makes a run's
+  output comparable between runs. Ordinals are unaffected — they are assigned per document, never
+  across the walk.
+
+### Changed
+
+- **The `nli-burn-*` rows no longer compile a PyTorch reader.** `burn-store` was taken with its
+  default features, which build a `.pt` (pickle + zip) reader for a format this project never
+  opens — the weights load through `SafetensorsStore` only. Not a build-time win (`zip` compiles
+  anyway for the DOCX path), but a parser that serves nothing should not be in the binary.
 
 - **A `kb graph doctor --prune-*` that every guard refused exited 0.** `--prune-ungrounded`,
   `--prune-dangling` and `--prune-stale` each have a mass-wipe guard that can refuse the bucket
