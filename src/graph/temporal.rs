@@ -170,6 +170,46 @@ pub fn status(from: Option<&str>, to: Option<&str>, superseded: bool, at: &str) 
     Status::Current
 }
 
+/// The inverse of [`epoch_to_rfc3339`]: the strict `YYYY-MM-DDThh:mm:ssZ` form -> unix seconds
+/// (UTC), or `None` for anything else. Needed because comparisons against a file's or folder's
+/// mtime are integer comparisons in seconds (`fdq`), and only the forward direction existed.
+/// Hand-rolled — no date crate (Hinnant's `days_from_civil`, the exact counterpart of the
+/// `civil_from_days` above).
+pub fn rfc3339_to_epoch(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m)
+        || d < 1
+        || d > i64::from(days_in_month(y, m as u32))
+        || hh > 23
+        || mi > 59
+        || se > 59
+    {
+        return None;
+    }
+    // days_from_civil: March-based year, so a leap day lands at the end.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3_600 + mi * 60 + se)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +312,36 @@ mod tests {
             status(Some("2024-01-01T00:00:00Z"), None, true, at),
             Status::Superseded
         );
+    }
+
+    #[test]
+    fn rfc3339_to_epoch_is_the_exact_inverse_of_epoch_to_rfc3339() {
+        for e in [
+            0i64,
+            1,
+            86_399,
+            86_400,
+            951_782_400,
+            1_700_000_000,
+            4_102_444_800,
+        ] {
+            assert_eq!(rfc3339_to_epoch(&epoch_to_rfc3339(e)), Some(e), "epoch {e}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_to_epoch_rejects_anything_but_the_strict_20_char_form() {
+        for bad in [
+            "",
+            "2026-10-27",
+            "2026-10-27T10:00:00",
+            "2026-10-27 10:00:00Z",
+            "2026-13-27T10:00:00Z",
+            "2026-10-32T10:00:00Z",
+            "2026-10-27T25:00:00Z",
+            "20261027T100000Z",
+        ] {
+            assert_eq!(rfc3339_to_epoch(bad), None, "{bad} must be rejected");
+        }
     }
 }

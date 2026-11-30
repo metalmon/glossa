@@ -11,6 +11,7 @@ pub mod default_ignore;
 #[doc(hidden)]
 pub mod doc_lint;
 pub mod extract;
+pub mod fdq;
 pub mod fs_detect;
 pub mod gate;
 pub mod glob;
