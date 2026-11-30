@@ -23,6 +23,8 @@ pub const DESC_GREP: &str = "Find an exact string in the text — a code, identi
 
 pub const DESC_GLOB: &str = "List knowledge-base documents whose path matches a ripgrep `-g` glob (e.g. `*` or `**/*` for all documents, or `*<name-fragment>*` to find a file by name). Returns one `path  (N chunks)` per line — use it to discover what documents exist or find a file by name, then `read(path, n)` or scope a `search`/`grep` to it. N is the document's last page/section number; every page 1..N is addressable (blank pages return empty text).";
 
+pub const DESC_FD: &str = "Find documents and FOLDERS in the knowledge base by name, extension, type, depth, size or modification date, using `fd`'s syntax — the fastest way to see what a corpus holds and where. `pattern` is a REGEX matched against the NAME with smart case (no upper-case letter = case-insensitive); `path` scopes to a key prefix INSIDE the corpus. Returns one doc key per line, or detail columns under `list_details` (kind, date, size, chunk count for a file or document count for a folder, and `(note)` / `(not indexed)` markers). Deliberate differences from fd: `full_path` matches the stored doc key (fd matches an absolute path — we have none to offer); `max_depth` counts key segments after the root label; dates are a file's last WRITE and there is no creation-date filter (a copied corpus would report the copy time); `type` has only `f` and `d`, because symlinks, permissions and emptiness are filesystem facts this never reads; and there is no exec, no print0, no absolute-path and no hidden/no-ignore switch — what the indexer skipped is not in the corpus. For text inside documents use `search` or `grep`.";
+
 pub const DESC_VERIFY: &str = "Check text against the knowledge base. WITH chunk_paths: gate whether the answer is grounded in those cited chunks (serve/abstain) — pass the final answer and the chunk paths it rests on. WITHOUT chunk_paths: check whether the text's terms exist in the KB vocabulary and get did-you-mean suggestions for unknown/misspelled ones.";
 
 pub const DESC_SQL: &str = "Run a read-only SQL SELECT over the reasoning graph to compute/aggregate/rank/filter/traverse-by-join over facts and edges; an empty query returns the schema. Tables: nodes(id, node_type, label), edges(efrom, edge_type, eto), node_validity(node_id, valid_from, ...), edges_labeled(src_label, edge_type, dst_label, efrom, eto). This is SQLite (read-only SELECT). LIKE is case-insensitive incl. Cyrillic; ILIKE is accepted and treated as LIKE; no trailing ';' needed.";
@@ -172,6 +174,14 @@ pub fn catalog() -> Vec<ToolMeta> {
             &[],
             schema_of::<GlobArgs>(),
             DESC_GLOB,
+        ),
+        agent(
+            "fd",
+            Tier::Reader,
+            &[],
+            &[],
+            schema_of::<crate::fdq::Flags>(),
+            DESC_FD,
         ),
         agent(
             "glossary",
@@ -356,7 +366,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_all_26_routes_with_expected_tiers() {
+    fn catalog_has_all_27_routes_with_expected_tiers() {
         use std::collections::BTreeSet;
         let names: BTreeSet<&str> = catalog().iter().map(|m| m.name).collect();
         let expected: BTreeSet<&str> = [
@@ -364,6 +374,7 @@ mod tests {
             "read",
             "grep",
             "glob",
+            "fd",
             "glossary",
             "reach",
             "sql",
@@ -391,7 +402,7 @@ mod tests {
         .collect();
         assert_eq!(
             names, expected,
-            "catalog must list exactly the 26 MCP routes"
+            "catalog must list exactly the 27 MCP routes"
         );
 
         let by = |n: &str| catalog().into_iter().find(|m| m.name == n).unwrap();
@@ -429,6 +440,7 @@ mod tests {
             "read",
             "grep",
             "glob",
+            "fd",
             "glossary",
             "reach",
             "sql",
@@ -439,6 +451,23 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn fd_is_exposed_in_every_profile_and_gated_by_nothing() {
+        // One Reader-tier declaration covers Reader, Editor and Full (`Tier::allows`), and `fd`
+        // reads the index and the maps beside it — no graph, so no `Gate::Graph`.
+        for profile in [Tier::Reader, Tier::Editor, Tier::Full] {
+            let ctx = ToolContext {
+                profile,
+                graph_on: false,
+                ..reader_ctx()
+            };
+            assert!(
+                resolve_tools(&ctx).iter().any(|t| t.name == "fd"),
+                "fd must be listed for {profile:?} even with the graph off"
+            );
+        }
     }
 
     #[test]

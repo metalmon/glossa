@@ -800,6 +800,80 @@ pub fn read(
     }
 }
 
+/// The `fd`-shaped corpus view: which folders and files exist, narrowed the way `fd` narrows.
+/// Model text only — one key per line, or the detail columns under `list_details`.
+///
+/// Shared by the CLI verb and the MCP tool through one [`crate::fdq::Flags`], so the two cannot
+/// answer differently.
+pub fn fd(
+    idx: &DocIndex,
+    roots: &[crate::root::Root],
+    state_base: &std::path::Path,
+    flags: &crate::fdq::Flags,
+    trace: &TraceLog,
+) -> ToolOut {
+    let snap = match crate::fdq::snapshot(idx, roots, state_base) {
+        Ok(s) => s,
+        // A store we cannot read is a failure; a query we will not honour is not (below).
+        Err(e) => return tool_failure(format!("fd: cannot read the corpus state: {e}")),
+    };
+    let (as_of, as_of_is_now) = snap.as_of_or_now();
+    let query = match flags.to_query(as_of) {
+        Ok(q) => q,
+        // A pattern, size or date the grammar refuses is an answer ABOUT THE REQUEST: the message
+        // says what to write instead, and an agent can act on it without a retry loop.
+        Err(e) => return tool_answer(format!("fd: {e}")),
+    };
+    let answer = crate::fdq::run(&query, &snap);
+    trace.log(
+        "fd",
+        json!({
+            "pattern": flags.pattern,
+            "scope": flags.scope,
+            "type": flags.kinds,
+            "extension": flags.extensions,
+            "list_details": flags.details,
+        }),
+        json!({
+            "matches": answer.lines.len(),
+            "truncated": answer.truncated,
+            "as_of": as_of,
+            // `paths` under the same key `grep`/`glob` use, so the eval harness's coverage
+            // accounting counts a corpus explored with `fd` as explored.
+            "paths": answer.keys,
+        }),
+    );
+
+    let mut out = answer.lines.join("\n");
+    if answer.lines.is_empty() {
+        out.push_str(
+            "(nothing matched — the pattern is a REGEX over the NAME with smart case, `path` is \
+             a key prefix inside this corpus, and `-e`/extension reads the name's extension)",
+        );
+    }
+    out.push_str(&format!(
+        "\n\nas-of: {}  matches: {}",
+        crate::graph::temporal::epoch_to_rfc3339(as_of as i64),
+        answer.lines.len()
+    ));
+    if let Some(n) = answer.truncated {
+        out.push_str(&format!(
+            "  truncated: {n} more match(es) not shown (raise max_results)"
+        ));
+    }
+    if as_of_is_now {
+        out.push_str(
+            "\nnote: this index records no write time, so dates are measured from now instead; \
+             the next `index` records one",
+        );
+    }
+    for notice in &answer.notices {
+        out.push_str("\nnote: ");
+        out.push_str(notice);
+    }
+    tool_answer(out)
+}
+
 /// List documents by path mask; model text only.
 pub fn glob(idx: &DocIndex, pattern: &str, trace: &TraceLog) -> ToolOut {
     // Same split as grep: `glob_docs` flattens its own glob compile and the chunk walk into one

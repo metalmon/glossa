@@ -831,7 +831,7 @@ mod schema_tests {
                 "graph-OFF must NOT advertise graph-gated tool {gated}; got {names:?}"
             );
         }
-        for ungated in ["search", "read", "grep", "glob"] {
+        for ungated in ["search", "read", "grep", "glob", "fd"] {
             assert!(
                 names.contains(&ungated.to_string()),
                 "graph-OFF must advertise ungated tool {ungated}; got {names:?}"

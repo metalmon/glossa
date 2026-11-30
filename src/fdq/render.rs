@@ -15,6 +15,10 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct Answer {
     pub lines: Vec<String>,
+    /// The matched doc keys, whichever format `lines` is in — the detail format wraps each key in
+    /// columns and markers, and a consumer that wants the keys themselves (the trace's coverage
+    /// accounting) must not have to parse them back out.
+    pub keys: Vec<String>,
     /// `Some(n)` when `--max-results` cut `n` further matches. Never silent.
     pub truncated: Option<usize>,
     pub notices: Vec<String>,
@@ -133,6 +137,7 @@ pub fn run(q: &Query, s: &Snapshot) -> Answer {
 
     Answer {
         lines,
+        keys: kept.iter().map(|e| e.key.clone()).collect(),
         truncated,
         notices,
     }
@@ -523,5 +528,24 @@ mod tests {
             "{:?}",
             a.notices
         );
+    }
+
+    #[test]
+    fn the_keys_come_back_whichever_format_the_lines_are_in() {
+        // The trace's coverage accounting reads `keys`; parsing them back out of `-l` columns
+        // would be a second, wrong implementation of the format.
+        let s = snap(vec![file("a/b.md", Some(T), Some(12))]);
+        let short = run(&Query::default(), &s);
+        assert_eq!(short.keys, vec!["a/b.md"]);
+        assert_eq!(short.lines, short.keys, "the short format IS the keys");
+        let long = run(
+            &Query {
+                details: true,
+                ..Default::default()
+            },
+            &s,
+        );
+        assert_eq!(long.keys, vec!["a/b.md"]);
+        assert_ne!(long.lines, long.keys, "the detail format is not");
     }
 }

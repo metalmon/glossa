@@ -2622,7 +2622,7 @@ fn parse_trace_file(path: &Path) -> (Vec<String>, Vec<String>, Vec<String>, Stri
                         }
                     }
                 }
-                if t == "grep" || t == "glob" {
+                if t == "grep" || t == "glob" || t == "fd" {
                     if let Some(arr) = v
                         .get("result")
                         .and_then(|r| r.get("paths"))

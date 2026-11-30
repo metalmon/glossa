@@ -833,7 +833,6 @@ pub(crate) struct GlobArgs {
     )]
     pattern: String,
 }
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct IndexArgs {
     #[serde(
@@ -2419,6 +2418,26 @@ impl GlossaServer {
         Ok(text_result(crate::tools::glob(
             &idx,
             &a.pattern,
+            &self.trace,
+        )))
+    }
+
+    // keep in sync with registry::DESC_FD (see search's comment above for why this is a literal).
+    #[tool(
+        description = "Find documents and FOLDERS in the knowledge base by name, extension, type, depth, size or modification date, using `fd`'s syntax — the fastest way to see what a corpus holds and where. `pattern` is a REGEX matched against the NAME with smart case (no upper-case letter = case-insensitive); `path` scopes to a key prefix INSIDE the corpus. Returns one doc key per line, or detail columns under `list_details` (kind, date, size, chunk count for a file or document count for a folder, and `(note)` / `(not indexed)` markers). Deliberate differences from fd: `full_path` matches the stored doc key (fd matches an absolute path — we have none to offer); `max_depth` counts key segments after the root label; dates are a file's last WRITE and there is no creation-date filter (a copied corpus would report the copy time); `type` has only `f` and `d`, because symlinks, permissions and emptiness are filesystem facts this never reads; and there is no exec, no print0, no absolute-path and no hidden/no-ignore switch — what the indexer skipped is not in the corpus. For text inside documents use `search` or `grep`."
+    )]
+    async fn fd(
+        &self,
+        Parameters(a): Parameters<crate::fdq::Flags>,
+    ) -> Result<CallToolResult, McpError> {
+        self.freshen_now().await;
+        let idx = crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
+            .map_err(internal)?;
+        Ok(text_result(crate::tools::fd(
+            &idx,
+            &self.roots,
+            &self.state_base,
+            &a,
             &self.trace,
         )))
     }

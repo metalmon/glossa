@@ -244,7 +244,7 @@ fn first_grep_call(content: &[Value]) -> Option<String> {
 fn first_glob_call(content: &[Value]) -> Option<String> {
     tool_calls(content)
         .into_iter()
-        .find(|(n, _)| n == "glob")
+        .find(|(n, _)| n == "glob" || n == "fd")
         .and_then(|(_, args)| {
             args.get("pattern")
                 .and_then(|p| p.as_str())

@@ -341,7 +341,7 @@ max_tokens = 4096
 [functions.answer_hotpot]
 type = "chat"
 # >>> GENERATED TOOL LIST
-tools = ["get_ontology", "get_source_file", "glob", "glossary", "grep", "ls", "reach", "read", "search", "sql", "verify"]
+tools = ["fd", "get_ontology", "get_source_file", "glob", "glossary", "grep", "ls", "reach", "read", "search", "sql", "verify"]
 # <<< GENERATED TOOL LIST
 parallel_tool_calls = true   # let the model issue several search/grep/read calls in one turn
 
@@ -372,7 +372,7 @@ extra_body = [
 [functions.answer_hotpot_noverify]
 type = "chat"
 # >>> GENERATED NOVERIFY TOOL LIST
-tools = ["get_ontology", "get_source_file", "glob", "glossary", "grep", "ls", "reach", "read", "search", "sql"]
+tools = ["fd", "get_ontology", "get_source_file", "glob", "glossary", "grep", "ls", "reach", "read", "search", "sql"]
 # <<< GENERATED NOVERIFY TOOL LIST
 parallel_tool_calls = true
 
@@ -415,12 +415,16 @@ extra_body = [
 description = "Delete a notebook note by path (from ls)."
 parameters = "tools/del.json"
 
+[tools.fd]
+description = "Find documents and FOLDERS in the knowledge base by name, extension, type, depth, size or modification date, using `fd`'s syntax — the fastest way to see what a corpus holds and where. `pattern` is a REGEX matched against the NAME with smart case (no upper-case letter = case-insensitive); `path` scopes to a key prefix INSIDE the corpus. Returns one doc key per line, or detail columns under `list_details` (kind, date, size, chunk count for a file or document count for a folder, and `(note)` / `(not indexed)` markers). Deliberate differences from fd: `full_path` matches the stored doc key (fd matches an absolute path — we have none to offer); `max_depth` counts key segments after the root label; dates are a file's last WRITE and there is no creation-date filter (a copied corpus would report the copy time); `type` has only `f` and `d`, because symlinks, permissions and emptiness are filesystem facts this never reads; and there is no exec, no print0, no absolute-path and no hidden/no-ignore switch — what the indexer skipped is not in the corpus. For text inside documents use `search` or `grep`."
+parameters = "tools/fd.json"
+
 [tools.get_ontology]
 description = "Return the knowledge-base ontology as JSON: parameters, constraints, relations, and graph-building patterns. Call first to learn valid node/edge shapes before graph_upsert."
 parameters = "tools/get_ontology.json"
 
 [tools.get_source_file]
-description = "Deliver the ORIGINAL source file behind a citation to the user for source attribution — NOT for reading its text (use `read` for content). Pass the document `path` from a search/grep result and, for a PDF, the cited page `n`. Returns the file as an embedded resource the client can preview or download, plus a one-line note of what was delivered. A large PDF is delivered as just the cited page (still a real, text-bearing PDF); an oversize non-PDF, or an oversize ref with no page, returns guidance to cite a specific PDF page. Read-only; available in every profile. A DOCX is delivered as PDF by default (source format renders inconsistently across clients); pass `raw: true` to get the original .docx."
+description = "Deliver the ORIGINAL source file behind a citation to the user for source attribution — NOT for reading its text (use `read` for content). Pass the document `path` from a search/grep result and, for a PDF, the cited page `n`. Returns the file as an embedded resource the client can preview or download, plus a one-line note of what was delivered. A large PDF is delivered as just the cited page (still a real, text-bearing PDF); an oversize non-PDF, or an oversize ref with no page, returns guidance to cite a specific PDF page. Read-only; available in every profile when the server is started with `--source-file`. A DOCX is delivered as PDF by default (source format renders inconsistently across clients); pass `raw: true` to get the original .docx."
 parameters = "tools/get_source_file.json"
 
 [tools.glob]
@@ -436,7 +440,7 @@ description = "Remove reasoning nodes/edges from the graph by label — use it t
 parameters = "tools/graph_delete.json"
 
 [tools.graph_doctor]
-description = "Diagnose graph health: the four doubts — ungrounded nodes (a requires-grounding node with no live MENTIONS), stale nodes (the source file backing a node has changed since it was recorded), incomplete nodes (off-spine / degenerate, on no complete reasoning chain), and dangling nodes (a query-side node whose chain reaches no live grounded terminal). Report-only by default. relink is the non-destructive repair: it re-points the groundings (MENTIONS + provenance) of relocated or relabeled documents — the report's `relinkable` group — onto the live structural nodes they now live under, so nodes that only LOOK ungrounded stop being reported as such. It deletes nothing and backs up graph.sqlite first. It never touches the `ambiguous` group (two live candidates) or the `orphans` group (no candidate at all) — those need a human, which is why some nodes still remain reported after a successful relink. relink cannot be combined with any prune_* in one call and such a call is refused: the prune is computed from the report taken BEFORE relink ran, so it would delete the very nodes relink just re-grounded. The right order is relink alone first, then a separate graph_doctor call to prune what genuinely remains. The deletions — prune_incomplete / prune_ungrounded / prune_dangling / prune_stale, each opt-in — are a last resort: prefer relink, restoring the terminal, or re-syncing/rebuilding the source over deleting. The response includes the relinked and pruned counts."
+description = "Diagnose graph health: the four doubts — ungrounded nodes (a requires-grounding node with no live MENTIONS), stale nodes (the source file backing a node has changed since it was recorded), incomplete nodes (off-spine / degenerate, on no complete reasoning chain), and dangling nodes (a query-side node whose chain reaches no live grounded terminal). Report-only by default. relink is the non-destructive repair: it re-points the groundings (MENTIONS + provenance) of relocated or relabeled documents — the report's `relinkable` group — onto the live structural nodes they now live under, so nodes that only LOOK ungrounded stop being reported as such. It deletes nothing and backs up graph.sqlite first. It never touches the `ambiguous` group (two live candidates) or the `orphans` group (no candidate at all) — those need a human, which is why some nodes still remain reported after a successful relink. relink cannot be combined with any prune_* in one call and such a call is refused: the prune is computed from the report taken BEFORE relink ran, so it would delete the very nodes relink just re-grounded. The right order is relink alone first, then a separate graph_doctor call to prune what genuinely remains. The deletions — prune_incomplete / prune_ungrounded / prune_dangling / prune_stale, each opt-in — are a last resort: prefer relink, restoring the terminal, or re-syncing/rebuilding the source over deleting. prune_ungrounded is refused outright, even on its own (no relink requested), while the report's `relinkable` group is non-empty — those nodes are relocated/relabeled docs a plain relink call would fix for free, so call relink first instead. This never blocks on `ambiguous` or `orphans` alone, since relink can't fix either. The response includes the relinked and pruned counts."
 parameters = "tools/graph_doctor.json"
 
 [tools.graph_generalize]
@@ -484,7 +488,7 @@ description = "Cross-document reasoning bridge — the ONE traversal tool, two d
 parameters = "tools/reach.json"
 
 [tools.read]
-description = "Read material by reference. Usually a document chunk: pass the copy-ready `path#n` token exactly as a search/grep/read result showed it (or `path` plus chunk number `n` separately; for PDFs `n` is the page). It returns the chunk's WHOLE text — for a large chunk that is a lot, and a table in its middle is easy to under-read; when you only need a value or its table, `grep` that value with `context` and read just the window instead. If a PDF table page is hard to read as text, call read again with `page_image: true` to return a 200 DPI JPEG instead (requires the server started with --vision). Returns the full text plus prev/next chunk references, also `path#n`; if `n` is out of range the reply states the valid range. That same `path#n` token is what a node's `source_path` takes to ground it — an ungrounded query-side node should OMIT `source_path` entirely. You may ALSO pass a graph NODE id (e.g. a Resolution id from a `glossary` line) as `path` — then it returns that node plus every evidence chunk it and its 1-hop chain MENTION, each labelled with where it came from."
+description = "Read material by reference. Usually a document chunk: pass the copy-ready `path#n` token exactly as a search/grep/read result showed it (or `path` plus chunk number `n` separately; for PDFs `n` is the page). It returns the chunk's WHOLE text — for a large chunk that is a lot, and a table in its middle is easy to under-read; when you only need a value or its table, `grep` that value with `context` and read just the window instead. If a PDF table page is hard to read as text, call read again with `page_image: true` to return a 200 DPI JPEG instead (requires the server started with --vision). Returns the full text plus prev/next chunk references, also `path#n`; if `n` is out of range the reply states the valid range. That same `path#n` token is what a node's `source_path` takes to ground it — an ungrounded query-side node should OMIT `source_path` entirely. You may ALSO pass a graph NODE id (e.g. a Resolution id like `res:4506ffa9` from a `glossary` line) as `path` on its own — it returns that node plus every evidence chunk it and its 1-hop chain MENTION, each labelled with where it came from. The `#n` after a document path is a page number (PDF) or a heading from a search/grep result; a node handle goes in `path` by itself rather than appended after a `#`. If you do append a node handle to a document path, read still resolves it to that node's grounded chunk."
 parameters = "tools/read.json"
 
 [tools.related]
@@ -676,7 +680,7 @@ extra_body = [
 [functions.enrich]
 type = "chat"
 # >>> GENERATED ENRICH TOOL LIST (kb dump-tz-tools) — do not edit by hand
-tools = ["del", "get_ontology", "get_source_file", "glob", "glossary", "graph_delete", "graph_doctor", "graph_generalize", "graph_stats", "graph_update", "graph_upsert", "grep", "index", "ls", "neighbors", "note", "reach", "read", "related", "resolve", "search", "sql", "verify", "done"]
+tools = ["del", "fd", "get_ontology", "get_source_file", "glob", "glossary", "graph_delete", "graph_doctor", "graph_generalize", "graph_stats", "graph_update", "graph_upsert", "grep", "index", "ls", "neighbors", "note", "reach", "read", "related", "resolve", "search", "sql", "verify", "done"]
 # <<< GENERATED ENRICH TOOL LIST
 parallel_tool_calls = true
 

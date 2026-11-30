@@ -1783,7 +1783,9 @@ mod tests {
         );
         // Every real graph-ON tool name from the schema appears in the rendered block — including
         // `reach`/`sql`, which the retired hardcoded sentence silently omitted.
-        for name in ["search", "read", "grep", "glob", "glossary", "reach", "sql"] {
+        for name in [
+            "search", "read", "grep", "glob", "fd", "glossary", "reach", "sql",
+        ] {
             assert!(
                 msg.contains(&format!("- {name} —")),
                 "rendered tool reference must list `{name}` derived from the schema"

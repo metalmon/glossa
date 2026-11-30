@@ -1,0 +1,145 @@
+{
+  "properties": {
+    "case_sensitive": {
+      "default": false,
+      "description": "force case-sensitive matching",
+      "type": "boolean"
+    },
+    "changed_before": {
+      "default": null,
+      "description": "changed before that instant (same forms as changed_within)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changed_within": {
+      "default": null,
+      "description": "changed within this duration or since this date: `1d`, `36h`, `35min`, `2weeks`, `@1699999999`, `2026-10-27`, `2026-10-27 10:00:00`. Measured back from the answer's as-of, not from wall-clock now.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "exact_depth": {
+      "default": null,
+      "description": "exactly N key segments deep — the one depth bound that is not cumulative, for walking a tree a level at a time",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "exclude": {
+      "default": [],
+      "description": "drop matches of these globs. Repeatable.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "extension": {
+      "default": [],
+      "description": "keep only these extensions, read from the NAME (RTF saved as `.doc` answers `doc`, not `rtf`). Repeatable.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "fixed_strings": {
+      "default": false,
+      "description": "the pattern is a literal string, not a regex",
+      "type": "boolean"
+    },
+    "full_path": {
+      "default": false,
+      "description": "match the whole doc key, not just the name",
+      "type": "boolean"
+    },
+    "glob": {
+      "default": false,
+      "description": "the pattern is a glob over the whole doc key, not a regex",
+      "type": "boolean"
+    },
+    "ignore_case": {
+      "default": false,
+      "description": "force case-insensitive matching",
+      "type": "boolean"
+    },
+    "include_notes": {
+      "default": false,
+      "description": "include notebook notes, which the default view leaves out",
+      "type": "boolean"
+    },
+    "list_details": {
+      "default": false,
+      "description": "long format: the detail we have — kind, date, size, chunk or document count, markers. NOT `ls -l`: there are no owner or permission bits here.",
+      "type": "boolean"
+    },
+    "max_depth": {
+      "default": null,
+      "description": "at most N key segments deep (cumulative, as in fd)",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "max_results": {
+      "default": null,
+      "description": "stop after N matches; the answer says how many it cut",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_depth": {
+      "default": null,
+      "description": "at least N key segments deep",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "scope to this key prefix inside the corpus, e.g. `manuals/` — fd's second positional, NOT a filesystem path",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pattern": {
+      "default": null,
+      "description": "regex matched against the NAME, smart-case (a pattern with no upper-case letter matches case-insensitively). Omit to list everything in scope.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "size": {
+      "default": null,
+      "description": "size bound, files only: `+10k` at least, `-1M` at most, `512` exactly, `+1ki` binary. Folders have no size in any source, and the answer says when it dropped them.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "type": {
+      "default": [],
+      "description": "`f` for files, `d` for folders. Repeatable; both is the default.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [],
+  "type": "object"
+}

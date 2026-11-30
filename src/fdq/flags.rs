@@ -9,32 +9,140 @@ use crate::fdq::query::{
     CaseMode, DepthBound, EntryKind, MatchOpts, NameMatcher, Query, WhenBound,
 };
 use anyhow::{bail, Result};
+use schemars::JsonSchema;
+use serde::Deserialize;
 
 /// One `fd` invocation, before anything is compiled or resolved.
-#[derive(Debug, Default, Clone)]
+///
+/// This IS the MCP argument type as well: the schema the agent sees is derived from it, and the
+/// eval surfaces deserialize straight into it. One struct, so a flag cannot exist on one surface
+/// and not the other. Every scalar goes through a loose deserializer, because models send `"2"`
+/// for a number and `"true"` for a bool often enough that a strict schema turns a good query into
+/// a protocol error.
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct Flags {
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_string_loose"
+    )]
+    #[schemars(
+        description = "regex matched against the NAME, smart-case (a pattern with no upper-case letter matches case-insensitively). Omit to list everything in scope."
+    )]
     pub pattern: Option<String>,
     /// `fd`'s second positional: a key prefix to scope to. NOT a knowledge-base directory.
+    #[serde(
+        default,
+        rename = "path",
+        deserialize_with = "crate::json_util::deserialize_opt_string_loose"
+    )]
+    #[schemars(
+        description = "scope to this key prefix inside the corpus, e.g. `manuals/` — fd's second positional, NOT a filesystem path"
+    )]
     pub scope: Option<String>,
+    #[serde(default, deserialize_with = "crate::json_util::deserialize_bool_loose")]
+    #[schemars(description = "the pattern is a glob over the whole doc key, not a regex")]
     pub glob: bool,
+    #[serde(default, deserialize_with = "crate::json_util::deserialize_bool_loose")]
+    #[schemars(description = "match the whole doc key, not just the name")]
     pub full_path: bool,
+    #[serde(default, deserialize_with = "crate::json_util::deserialize_bool_loose")]
+    #[schemars(description = "force case-sensitive matching")]
     pub case_sensitive: bool,
+    #[serde(default, deserialize_with = "crate::json_util::deserialize_bool_loose")]
+    #[schemars(description = "force case-insensitive matching")]
     pub ignore_case: bool,
+    #[serde(default, deserialize_with = "crate::json_util::deserialize_bool_loose")]
+    #[schemars(description = "the pattern is a literal string, not a regex")]
     pub fixed_strings: bool,
     /// Repeatable, as in `fd`. A leading `.` is accepted and ignored.
+    #[serde(
+        default,
+        rename = "extension",
+        deserialize_with = "crate::json_util::deserialize_vec_string_loose"
+    )]
+    #[schemars(
+        description = "keep only these extensions, read from the NAME (RTF saved as `.doc` answers `doc`, not `rtf`). Repeatable."
+    )]
     pub extensions: Vec<String>,
     /// Repeatable, as in `fd`; only `f` and `d` exist here.
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "crate::json_util::deserialize_vec_string_loose"
+    )]
+    #[schemars(description = "`f` for files, `d` for folders. Repeatable; both is the default.")]
     pub kinds: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_usize_loose"
+    )]
+    #[schemars(description = "at most N key segments deep (cumulative, as in fd)")]
     pub max_depth: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_usize_loose"
+    )]
+    #[schemars(description = "at least N key segments deep")]
     pub min_depth: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_usize_loose"
+    )]
+    #[schemars(
+        description = "exactly N key segments deep — the one depth bound that is not cumulative, for walking a tree a level at a time"
+    )]
     pub exact_depth: Option<usize>,
+    #[serde(
+        default,
+        rename = "exclude",
+        deserialize_with = "crate::json_util::deserialize_vec_string_loose"
+    )]
+    #[schemars(description = "drop matches of these globs. Repeatable.")]
     pub excludes: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_string_loose"
+    )]
+    #[schemars(
+        description = "changed within this duration or since this date: `1d`, `36h`, `35min`, `2weeks`, `@1699999999`, `2026-10-27`, `2026-10-27 10:00:00`. Measured back from the answer's as-of, not from wall-clock now."
+    )]
     pub changed_within: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_string_loose"
+    )]
+    #[schemars(description = "changed before that instant (same forms as changed_within)")]
     pub changed_before: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_string_loose"
+    )]
+    #[schemars(
+        description = "size bound, files only: `+10k` at least, `-1M` at most, `512` exactly, `+1ki` binary. Folders have no size in any source, and the answer says when it dropped them."
+    )]
     pub size: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_usize_loose"
+    )]
+    #[schemars(description = "stop after N matches; the answer says how many it cut")]
     pub max_results: Option<usize>,
+    /// `fd`'s `-1`. Terminal-only: over MCP, `max_results: 1` says the same thing, so it is not
+    /// part of the wire schema.
+    #[serde(skip)]
+    #[schemars(skip)]
     pub first: bool,
+    #[serde(
+        default,
+        rename = "list_details",
+        deserialize_with = "crate::json_util::deserialize_bool_loose"
+    )]
+    #[schemars(
+        description = "long format: the detail we have — kind, date, size, chunk or document count, markers. NOT `ls -l`: there are no owner or permission bits here."
+    )]
     pub details: bool,
+    #[serde(default, deserialize_with = "crate::json_util::deserialize_bool_loose")]
+    #[schemars(description = "include notebook notes, which the default view leaves out")]
     pub include_notes: bool,
 }
 
@@ -256,5 +364,39 @@ mod tests {
             ..flags()
         };
         assert_eq!(f.to_query(AS_OF).unwrap().path_scope, None);
+    }
+
+    #[test]
+    fn stringified_primitives_deserialize_the_way_models_send_them() {
+        // Models send "2" for a number and "true" for a bool often enough that a strict schema
+        // turns a good query into a protocol error.
+        let v = serde_json::json!({
+            "pattern": "codesys",
+            "path": "manuals/",
+            "max_depth": "2",
+            "list_details": "true",
+            "extension": "pdf,md",
+            "type": "d",
+            "max_results": "10"
+        });
+        let f: Flags = serde_json::from_value(v).unwrap();
+        assert_eq!(f.pattern.as_deref(), Some("codesys"));
+        assert_eq!(f.scope.as_deref(), Some("manuals/"), "`path` is the scope");
+        assert_eq!(f.max_depth, Some(2));
+        assert!(f.details, "`list_details` is the wire name for -l");
+        assert_eq!(f.extensions, vec!["pdf", "md"], "a comma list is a list");
+        assert_eq!(f.kinds, vec!["d"]);
+        assert_eq!(f.max_results, Some(10));
+        assert!(!f.first, "-1 is terminal-only and not on the wire");
+    }
+
+    #[test]
+    fn an_empty_argument_object_lists_the_whole_corpus() {
+        let f: Flags = serde_json::from_value(serde_json::json!({})).unwrap();
+        let q = f.to_query(AS_OF).unwrap();
+        assert!(q.pattern.is_none());
+        assert_eq!(q.kind, None);
+        assert_eq!(q.depth, crate::fdq::query::DepthBound::default());
+        assert!(!q.include_notes, "notes stay out of the default view");
     }
 }

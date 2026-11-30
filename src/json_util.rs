@@ -270,6 +270,24 @@ where
     Ok(cleaned.filter(|v: &Vec<String>| !v.is_empty()))
 }
 
+/// [`deserialize_opt_bool_loose`] for a field that is a plain `bool`: absent or null means false,
+/// which is what an unset switch means.
+pub fn deserialize_bool_loose<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_opt_bool_loose(deserializer)?.unwrap_or(false))
+}
+
+/// [`deserialize_opt_vec_string_loose`] for a field that is a plain `Vec` — absent, empty or
+/// all-whitespace all mean "no entries", which is what a repeatable filter flag means by default.
+pub fn deserialize_vec_string_loose<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_opt_vec_string_loose(deserializer)?.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

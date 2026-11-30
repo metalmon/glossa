@@ -404,6 +404,15 @@ pub fn exec(
             let (body, titles) = run_glob(idx, pattern, trace);
             (body, titles, Vec::new())
         }
+        "fd" => {
+            // Deserialized into the SAME struct the MCP tool takes, so this surface cannot accept
+            // a flag the server does not (or the reverse). `titles` is empty here exactly as it is
+            // for `glob`; coverage comes from the trace's `paths`.
+            let flags: glossa::fdq::Flags =
+                serde_json::from_value(args.clone()).unwrap_or_default();
+            let body = glossa::tools::fd(idx, &idx.roots, root, &flags, trace).text;
+            (body, Vec::new(), Vec::new())
+        }
         "read" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let n = args.get("n").and_then(parse_n).unwrap_or(0);
