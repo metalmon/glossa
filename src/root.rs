@@ -189,6 +189,19 @@ pub fn resolve_root_from(explicit: Option<PathBuf>, cwd: &Path) -> ResolvedRoot 
     }
 }
 
+/// A root label must not contain `:`. The per-directory map (`.glossa/dirsig`) keys a labelled
+/// root's directories `c:{label}:{rel}`, so a colon inside the label makes that key ambiguous —
+/// `c:a:b:c` could be label `a` or label `a:b`. Rejected where the label is born, which is the
+/// only place that can still say so to the caller.
+fn ensure_label_is_unambiguous(label: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !label.contains(':'),
+        "root label '{label}' contains ':', which is the separator the per-directory map uses: \
+         choose a label without it"
+    );
+    Ok(())
+}
+
 /// Parse one `--root` / `GLOSSA_ROOTS` token. `label=path` → explicit label (trimmed); bare `path`
 /// → label auto-derived from the file name (basename). Errors on empty input or an empty label
 /// before `=`. Never empty-labels a `Root` here; the empty label is reserved for the back-compat
@@ -203,6 +216,7 @@ pub fn parse_root_arg(s: &str) -> anyhow::Result<Root> {
                 !label.is_empty(),
                 "empty root label before '=': use LABEL=PATH"
             );
+            ensure_label_is_unambiguous(&label)?;
             Ok(Root {
                 label,
                 path: PathBuf::from(path.trim()),
@@ -218,6 +232,7 @@ pub fn parse_root_arg(s: &str) -> anyhow::Result<Root> {
                 !label.is_empty(),
                 "cannot derive a label from '{s}': give an explicit LABEL=PATH"
             );
+            ensure_label_is_unambiguous(&label)?;
             Ok(Root { label, path: p })
         }
     }
@@ -984,5 +999,17 @@ mod tests {
             path: a.path().to_path_buf(),
         }];
         assert!(unreadable_roots(&roots).is_empty());
+    }
+
+    #[test]
+    fn a_label_containing_a_colon_is_rejected_at_root_parse_time() {
+        // `dirsig` keys a labelled root's dirs `c:{label}:{rel}`, so a colon in the label makes
+        // that split ambiguous. Rejected where the label is born, not worked around downstream.
+        let Err(e) = parse_root_arg("we:ird=C:/x") else {
+            panic!("a colon in the label must be rejected")
+        };
+        assert!(e.to_string().contains(':'), "{e}");
+        // A colon in the PATH is ordinary on Windows and must still parse.
+        assert!(parse_root_arg("ok=C:/x").is_ok());
     }
 }

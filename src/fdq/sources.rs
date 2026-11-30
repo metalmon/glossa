@@ -410,4 +410,23 @@ mod tests {
         );
         assert!(!s.stale, "a fresh manifest is not stale");
     }
+
+    #[test]
+    fn a_dirsig_key_splits_for_both_shapes() {
+        let bare: Vec<Root> = vec![];
+        assert_eq!(
+            corpus_dir_key("c:sub/deep", &bare).as_deref(),
+            Some("sub/deep")
+        );
+        assert_eq!(corpus_dir_key("c:", &bare).as_deref(), Some(""));
+        let labelled = vec![Root {
+            label: "L".to_string(),
+            path: PathBuf::from("/x"),
+        }];
+        assert_eq!(
+            corpus_dir_key("c:L:sub/deep", &labelled).as_deref(),
+            Some("L/sub/deep")
+        );
+        assert_eq!(corpus_dir_key("n:anything", &labelled), None);
+    }
 }

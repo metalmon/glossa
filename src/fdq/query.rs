@@ -5,6 +5,7 @@
 //! glob, `-F` makes it a literal, and `-s`/`-i` override smart case.
 
 use crate::fdq::parse::SizeBound;
+use crate::root::Root;
 use anyhow::Result;
 use globset::GlobMatcher;
 use regex::{Regex, RegexBuilder};
@@ -138,6 +139,31 @@ pub struct Query {
     pub details: bool,
 }
 
+/// The key's depth in `fd`'s sense: how many path segments remain once the root label is stripped,
+/// so one tree answers `-d 2` identically mounted bare or as `--root L=…`. The corpus root itself
+/// is depth 0 — `""` for a bare root, the label alone for a labelled one.
+pub fn key_depth(key: &str, roots: &[Root]) -> usize {
+    if key.is_empty() || roots.iter().any(|r| !r.label.is_empty() && r.label == key) {
+        return 0;
+    }
+    let (_, rel) = crate::index::store::split_doc_key(key, roots);
+    if rel.is_empty() {
+        0
+    } else {
+        rel.split('/').count()
+    }
+}
+
+/// `-d/--max-depth` is cumulative — every level up to N — `--min-depth` is its floor, and
+/// `--exact-depth` is one level only. That last distinction is `fd`'s own, and it is what lets a
+/// caller walk down level by level without re-printing everything above.
+pub fn depth_allows(bound: &DepthBound, depth: usize) -> bool {
+    if let Some(e) = bound.exact {
+        return depth == e;
+    }
+    bound.min.is_none_or(|m| depth >= m) && bound.max.is_none_or(|m| depth <= m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +264,52 @@ mod tests {
         assert_eq!(ext_of("a/README"), "");
         assert_eq!(ext_of("a.b/README"), "", "a dot in a DIRECTORY is not one");
         assert_eq!(ext_of("a/.hidden"), "", "a leading dot is not an extension");
+    }
+
+    fn root(label: &str) -> crate::root::Root {
+        crate::root::Root {
+            label: label.to_string(),
+            path: std::path::PathBuf::from("/x"),
+        }
+    }
+
+    #[test]
+    fn depth_is_label_independent() {
+        // The same tree mounted bare and as `--root L=...` must answer `-d 2` identically.
+        let bare = vec![root("")];
+        let labelled = vec![root("L")];
+        assert_eq!(key_depth("sub/a.md", &bare), 2);
+        assert_eq!(key_depth("L/sub/a.md", &labelled), 2);
+        assert_eq!(key_depth("sub", &bare), 1);
+        assert_eq!(key_depth("L/sub", &labelled), 1);
+        // A labelled root's own directory IS the root.
+        assert_eq!(key_depth("L", &labelled), 0);
+        assert_eq!(key_depth("", &bare), 0);
+    }
+
+    #[test]
+    fn exact_depth_is_not_cumulative_while_max_depth_is() {
+        let max2 = DepthBound {
+            max: Some(2),
+            ..Default::default()
+        };
+        assert!(depth_allows(&max2, 1), "-d is cumulative");
+        assert!(depth_allows(&max2, 2));
+        assert!(!depth_allows(&max2, 3));
+
+        let exact2 = DepthBound {
+            exact: Some(2),
+            ..Default::default()
+        };
+        assert!(!depth_allows(&exact2, 1), "--exact-depth is not");
+        assert!(depth_allows(&exact2, 2));
+        assert!(!depth_allows(&exact2, 3));
+
+        let min2 = DepthBound {
+            min: Some(2),
+            ..Default::default()
+        };
+        assert!(!depth_allows(&min2, 1));
+        assert!(depth_allows(&min2, 3));
     }
 }
