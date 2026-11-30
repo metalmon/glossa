@@ -32,12 +32,16 @@ Storage: `<corpus>/.glossa/notes/<document>/…` where `<document>` is the full 
 
 This is intended. A note the agent wrote is meant to be findable later, and `search` is how it finds things. The practical consequence to keep in mind when reading results: a hit's label segment says `note`, so a note is identifiable on sight, and its path is `<document>/<file>` rather than a corpus path. Code that needs to exclude them can: `search_filtered` takes a `file_type` filter.
 
-`fd` is the one corpus tool that takes the other side of this: its default view LEAVES NOTES OUT,
-because it answers "what is in this corpus" and a note is not. Pass `include_notes` to see them;
-they then come back marked `(note)` under `list_details`, and their dates and sizes come from
-`manifest.notes` rather than `manifest.files` — a different map, so a note can never pick up a
-corpus file's metadata by sharing its name. `fd -t d` does not list notebook directories either:
-`.glossa/dirsig` keys them `n:` and the corpus view reads only `c:`.
+`fd` lists notes **by default**, with no flag to reach them, and marks each one `(note)` under
+`-l`. That is deliberate and it is the direction the notebook is heading: a note is not always an
+aside about a document. An `ocr.md` note carries a scanned document's text layer — for such a
+document it is the ONLY readable text there is — so a corpus view that hid notes would answer
+"what is in here" by omitting exactly the content that matters. A caller who wants only the walked
+files drops them with the ordinary exclude (`-E '*/ocr.md'`), not a dedicated switch.
+
+Their dates and sizes come from `manifest.notes`, not `manifest.files` — a different map, so a
+note can never pick up a corpus file's metadata by sharing its name. `fd -t d` still does not list
+notebook DIRECTORIES: `.glossa/dirsig` keys them `n:` and the corpus view reads only `c:`.
 
 Write operations (`note`, `del`) are serialized across MCP editor processes via `.glossa/notebook.lock`.
 

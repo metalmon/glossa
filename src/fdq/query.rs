@@ -135,7 +135,6 @@ pub struct Query {
     pub when: Option<WhenBound>,
     pub size: Option<SizeBound>,
     pub max_results: Option<usize>,
-    pub include_notes: bool,
     pub details: bool,
 }
 

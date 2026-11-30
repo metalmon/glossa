@@ -22,6 +22,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   file's date and size come from the manifest, a note's from `manifest.notes`, and `-e` reads the
   extension from the NAME rather than the stored type, so RTF saved as `.doc` answers `-e doc`.
 
+  Notebook notes are listed **by default**, marked `(note)` under `-l`, with no flag standing
+  between a caller and them. A note is not always an aside about a document: an `ocr.md` note
+  carries a scanned document's text layer, and for such a document it is the only readable text
+  there is — a corpus view that hid notes would answer "what is in here" while omitting exactly
+  the content that matters. To see only the walked files, exclude them by name
+  (`-E '*/ocr.md'`).
+
   What it refuses to do quietly: `-S` says how many folder rows it dropped (no source holds a
   folder's size); a date filter over folders carries the caveat that a folder's date is as of the
   last *settled* index pass; `--max-results` says how many matches it cut; a stale index says so;

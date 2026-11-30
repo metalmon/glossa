@@ -175,7 +175,6 @@ kb fd -S +10M -l                         # the big files, with their sizes
 | `--max-results <N>` | Stop after N matches, and say how many were cut |
 | `-1` | First match only |
 | `-l, --list-details` | Long format: kind, date, size, `chunks=N` or `docs=N`, markers |
-| `--include-notes` | Include notebook notes, which the default view leaves out |
 
 The short format is `fd`'s: one doc key per line and nothing else. Every column of ours lives
 under `-l`, which means *the detail we have* — not `ls -l`, because no owner or permission bits
@@ -184,8 +183,18 @@ exist here.
 **What it answers from.** Which documents exist comes from the index; a file's date and size from
 `.glossa/manifest.json`; which folders exist from `.glossa/dirsig`, which is why a folder holding
 no indexed document is still listed. Dates are each file's last **write**. Every answer carries an
-`as-of` — the moment the manifest was last written — and a relative bound like
-`--changed-within 1d` is measured back from *that*, not from wall-clock now.
+`as-of` — the moment the corpus state was last written — and it says so when that as-of predates
+the window a `--changed-within` asked about, because nothing changed inside that window has been
+indexed yet. The bound itself is measured from now.
+
+**Notebook notes are listed, with no flag.** A note is not always an aside about a document: an
+`ocr.md` note carries a scanned document's text layer, and for such a document it is the only
+readable text there is. Hiding notes would make this view answer "what is in here" while leaving
+out the content that matters, so they are listed and marked `(note)` under `-l`. Their dates and
+sizes come from `manifest.notes`, a different map from `files`, so a note never inherits a corpus
+file's metadata by sharing its name. To see only the walked files, exclude them by name
+(`-E '*/ocr.md'`). Notebook DIRECTORIES are still not folder rows — `.glossa/dirsig` keys them
+separately from the corpus tree.
 
 **Deliberate differences from `fd`**, each because the data is not there to do otherwise:
 

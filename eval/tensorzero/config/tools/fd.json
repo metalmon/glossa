@@ -67,11 +67,6 @@
       "description": "force case-insensitive matching",
       "type": "boolean"
     },
-    "include_notes": {
-      "default": false,
-      "description": "include notebook notes, which the default view leaves out",
-      "type": "boolean"
-    },
     "list_details": {
       "default": false,
       "description": "long format: the detail we have — kind, date, size, chunk or document count, markers. NOT `ls -l`: there are no owner or permission bits here.",

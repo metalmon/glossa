@@ -55,9 +55,6 @@ pub fn run(q: &Query, s: &Snapshot) -> Answer {
                 continue;
             }
         }
-        if e.is_note && !q.include_notes {
-            continue;
-        }
         if let Some(sc) = scope {
             if !in_scope(&e.key, sc) {
                 continue;
@@ -338,7 +335,6 @@ mod tests {
         ]);
         let q = Query {
             details: true,
-            include_notes: true,
             ..Default::default()
         };
         let a = run(&q, &s);
@@ -437,21 +433,26 @@ mod tests {
         assert_eq!(run(&before, &s).lines, vec!["old.md"]);
     }
 
+    /// A note is CONTENT, not an annotation about content: an `ocr.md` note carries a scanned
+    /// document's text layer, so a corpus view that hid notes behind a flag would answer "what is
+    /// in here" by leaving out the only readable text some documents have. They are listed by
+    /// default and identified by the `(note)` marker, and `-E` drops them by name if a caller
+    /// really wants only the walked files.
     #[test]
-    fn notes_are_out_of_the_default_view_and_in_under_the_flag() {
-        let mut note = file("doc.md/limits.csp", Some(T), Some(4));
+    fn notes_are_in_the_view_and_need_no_flag() {
+        let mut note = file("doc.md/ocr.md", Some(T), Some(4));
         note.is_note = true;
         let s = snap(vec![file("a.md", Some(T), Some(1)), note]);
-        assert_eq!(run(&Query::default(), &s).lines, vec!["a.md"]);
+        assert_eq!(
+            run(&Query::default(), &s).lines,
+            vec!["a.md", "doc.md/ocr.md"]
+        );
+        // The escape hatch is the ordinary exclude, not a dedicated switch.
         let q = Query {
-            include_notes: true,
+            excludes: vec![crate::glob::compile_glob("*/ocr.md").unwrap()],
             ..Default::default()
         };
-        assert_eq!(
-            run(&q, &s).lines,
-            vec!["a.md", "doc.md/limits.csp"],
-            "spelled out, notes join the answer"
-        );
+        assert_eq!(run(&q, &s).lines, vec!["a.md"]);
     }
 
     #[test]

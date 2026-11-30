@@ -141,9 +141,6 @@ pub struct Flags {
         description = "long format: the detail we have — kind, date, size, chunk or document count, markers. NOT `ls -l`: there are no owner or permission bits here."
     )]
     pub details: bool,
-    #[serde(default, deserialize_with = "crate::json_util::deserialize_bool_loose")]
-    #[schemars(description = "include notebook notes, which the default view leaves out")]
-    pub include_notes: bool,
 }
 
 impl Flags {
@@ -218,7 +215,6 @@ impl Flags {
             } else {
                 self.max_results
             },
-            include_notes: self.include_notes,
             details: self.details,
         })
     }
@@ -400,6 +396,6 @@ mod tests {
         assert!(q.pattern.is_none());
         assert_eq!(q.kind, None);
         assert_eq!(q.depth, crate::fdq::query::DepthBound::default());
-        assert!(!q.include_notes, "notes stay out of the default view");
+        assert!(!q.details, "the short format is the default");
     }
 }

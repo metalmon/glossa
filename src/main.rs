@@ -428,9 +428,6 @@ enum Cmd {
         /// long format: the detail we have — kind, date, size, chunk or document count, markers
         #[arg(short = 'l', long = "list-details")]
         details: bool,
-        /// include notebook notes, which the default view leaves out
-        #[arg(long = "include-notes")]
-        include_notes: bool,
     },
     /// List documents whose PATH matches a shell glob (matches file paths, NOT text inside them —
     /// for content use `search` or `grep`).
@@ -2336,7 +2333,6 @@ fn main() -> anyhow::Result<()> {
             max_results,
             first,
             details,
-            include_notes,
         } => {
             // No knowledge-base positional: the second positional is fd's SCOPE. The corpus comes
             // from `--root` or the nearest indexed root above the current directory, which is how
@@ -2366,7 +2362,6 @@ fn main() -> anyhow::Result<()> {
                 max_results,
                 first,
                 details,
-                include_notes,
             };
             // Relative bounds are measured back from NOW, not from the as-of: a corpus nobody has
             // touched for months carries a months-old as-of, and `--changed-within 1d` still means
