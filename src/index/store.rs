@@ -2339,7 +2339,7 @@ pub fn index_dir_at(
 /// otherwise the key's `label/` prefix (matched against a configured root) picks it apart.
 /// An unmatched label (a stale key from a since-removed root) falls back to treating the whole
 /// key as a bare relpath — the same defensive fallback `doc_file` uses.
-fn split_doc_key<'a>(key: &'a str, roots: &[crate::root::Root]) -> (&'a str, &'a str) {
+pub(crate) fn split_doc_key<'a>(key: &'a str, roots: &[crate::root::Root]) -> (&'a str, &'a str) {
     if roots.len() == 1 && roots[0].label.is_empty() {
         return ("", key);
     }

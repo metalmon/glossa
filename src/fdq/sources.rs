@@ -1,0 +1,413 @@
+//! The join: what the index knows (membership, chunk counts), what the manifest knows (a file's
+//! mtime and size), and what `.glossa/dirsig` knows (which folders exist, and when each was last
+//! seen to change).
+//!
+//! Three sources, because the tantivy schema holds no date and no size (`body`, `body_trigrams`,
+//! `path`, `location`, `file_type`, `ord`, `gate_terms`) and the index cannot see a folder that
+//! holds no indexed document. The ONE unit conversion in the tree lives here: `dirsig` stores
+//! NANOSECONDS, `FileSig.mtime_secs` stores SECONDS.
+
+use crate::fdq::query::EntryKind;
+use crate::index::manifest::{FileSig, Manifest};
+use crate::index::store::{index_is_stale, read_dirsig, DocIndex};
+use crate::root::Root;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// The `file_type` a notebook note is stored under — a real chunk in the same index, under a bare,
+/// label-less key, whose signature lives in `manifest.notes` rather than `manifest.files`.
+const NOTE_FILE_TYPE: &str = "note";
+
+/// `dirsig`'s unit. Divided out exactly once, here.
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+/// One file or folder, with whatever the three sources could say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The doc key for a file (`LABEL/relpath`, bare for a single unlabelled root), or the
+    /// corpus-relative directory path for a folder (`""` is the corpus root itself).
+    pub key: String,
+    pub kind: EntryKind,
+    /// A file's chunk count. The index stores the highest ordinal, and ordinals are `i + 1` and
+    /// contiguous, so the two are the same number. `None` for a folder, and for a file the
+    /// manifest walked but the index never took.
+    pub chunks: Option<u64>,
+    /// Unix SECONDS. `None` when no source holds one: a file with no manifest row, or a folder
+    /// whose `dirsig` value is 0.
+    pub mtime_secs: Option<u64>,
+    /// Bytes, files only — no source holds a folder's size.
+    pub size: Option<u64>,
+    pub is_note: bool,
+    /// False for a file the manifest knows but the index does not — walked, never indexed. The
+    /// manifest keeps a permanently failing file's signature deliberately, so the next pass treats
+    /// it as unchanged.
+    pub indexed: bool,
+    /// Folders only. False when `dirsig` holds 0 (a failed `stat`). A folder REVERTED by
+    /// `settled_dirsig` keeps its previous value and cannot be told apart here, which is why a
+    /// `--changed-*` filter on folders carries its caveat for all of them.
+    pub mtime_is_settled: bool,
+}
+
+/// Every entry the corpus has, as of one manifest write.
+#[derive(Debug)]
+pub struct Snapshot {
+    /// The manifest's `written_at`. Every `--changed-*` bound resolves against THIS, not
+    /// wall-clock `now`, so a rate-gated freshen cannot answer about a different minute than it
+    /// reports.
+    pub as_of_secs: u64,
+    /// The index was written by an older schema and has not been migrated.
+    pub stale: bool,
+    pub entries: Vec<Entry>,
+}
+
+/// Join the index, the manifest and `.glossa/dirsig` into one list, in doc-key order.
+///
+/// Notes are included and MARKED (`is_note`); filtering them out is the caller's default, not this
+/// function's, so one source of truth serves both `--include-notes` states.
+pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Result<Snapshot> {
+    let manifest = Manifest::load(state_base);
+
+    // One pass over the index: a doc's chunk count, and whether it is a note. `glob_docs` would
+    // answer the first but drops `file_type`, which is the only authority on the second.
+    let mut indexed: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+    idx.iter_chunks(|path, ord, ft, _body| {
+        let e = indexed.entry(path.to_string()).or_insert((0, false));
+        e.0 = e.0.max(ord);
+        e.1 |= ft == NOTE_FILE_TYPE;
+    })?;
+
+    let mut entries: Vec<Entry> = Vec::with_capacity(indexed.len() + manifest.files.len());
+    for (key, (chunks, is_note)) in &indexed {
+        let sig = sig_for(&manifest, key, *is_note);
+        entries.push(Entry {
+            key: key.clone(),
+            kind: EntryKind::File,
+            chunks: Some(*chunks),
+            mtime_secs: sig.map(|s| s.mtime_secs),
+            size: sig.map(|s| s.size),
+            is_note: *is_note,
+            indexed: true,
+            mtime_is_settled: true,
+        });
+    }
+    for (key, sig) in &manifest.files {
+        if indexed.contains_key(key) {
+            continue;
+        }
+        entries.push(Entry {
+            key: key.clone(),
+            kind: EntryKind::File,
+            chunks: None,
+            mtime_secs: Some(sig.mtime_secs),
+            size: Some(sig.size),
+            is_note: false,
+            indexed: false,
+            mtime_is_settled: true,
+        });
+    }
+
+    for (key, nanos) in read_dirsig(state_base).unwrap_or_default() {
+        let Some(rel) = corpus_dir_key(&key, roots) else {
+            continue;
+        };
+        entries.push(Entry {
+            key: rel,
+            kind: EntryKind::Dir,
+            chunks: None,
+            mtime_secs: dirsig_secs(nanos),
+            size: None,
+            is_note: false,
+            indexed: true,
+            mtime_is_settled: nanos != 0,
+        });
+    }
+
+    Ok(Snapshot {
+        as_of_secs: manifest.written_at,
+        stale: index_is_stale(&manifest),
+        entries,
+    })
+}
+
+/// A note's signature lives in `manifest.notes`, a different map from `files`; a same-named row in
+/// `files` must never be the one that answers.
+fn sig_for<'a>(manifest: &'a Manifest, key: &str, is_note: bool) -> Option<&'a FileSig> {
+    if is_note {
+        manifest.notes.get(key)
+    } else {
+        manifest.files.get(key)
+    }
+}
+
+/// A `dirsig` key, as the display key a caller can hand back as a path scope.
+///
+/// `dirsig` keys corpus directories `c:{rel}` for an unlabelled root and `c:{label}:{rel}` for a
+/// labelled one; `n:{rel}` is the notebook's own tree and is not a corpus folder at all. The
+/// display key puts the label back in front with a `/`, so a folder row is in the same space as
+/// the file keys under it (`L/sub`, and `L` for a labelled root's own directory). An unrecognised
+/// label is treated as part of the relative path — the same defensive fallback `split_doc_key`
+/// uses for a key left behind by a since-removed root.
+fn corpus_dir_key(key: &str, roots: &[Root]) -> Option<String> {
+    let rest = key.strip_prefix("c:")?;
+    if let Some((label, rel)) = rest.split_once(':') {
+        if roots.iter().any(|r| r.label == label) {
+            return Some(if rel.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}/{rel}")
+            });
+        }
+    }
+    Some(rest.to_string())
+}
+
+/// The one nanosecond-to-second conversion. 0 is a failed `stat`, not a date in 1970.
+fn dirsig_secs(nanos: u128) -> Option<u64> {
+    if nanos == 0 {
+        return None;
+    }
+    u64::try_from(nanos / NANOS_PER_SEC).ok()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::manifest::{FileSig, Manifest};
+    use crate::index::store::DocIndex;
+    use crate::model::Chunk;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn corpus() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn put_dirsig(base: &Path, map: &BTreeMap<String, u128>) {
+        let g = base.join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(g.join("dirsig"), serde_json::to_string(map).unwrap()).unwrap();
+    }
+
+    fn chunk(key: &str, ft: &str) -> Chunk {
+        Chunk::labelled(PathBuf::from(key), ft.into(), "S1".into(), "body".into())
+    }
+
+    fn sig(mtime_secs: u64, size: u64) -> FileSig {
+        FileSig { mtime_secs, size }
+    }
+
+    fn find<'a>(s: &'a Snapshot, key: &str) -> &'a Entry {
+        s.entries
+            .iter()
+            .find(|e| e.key == key)
+            .unwrap_or_else(|| panic!("no entry for {key:?}: {:?}", s.entries))
+    }
+
+    fn snap(idx: &DocIndex, base: &Path) -> Snapshot {
+        let roots = idx.roots.clone();
+        snapshot(idx, &roots, base).unwrap()
+    }
+
+    #[test]
+    fn a_folders_nanosecond_mtime_is_converted_to_seconds_once() {
+        // dirsig stores `d.as_nanos()`; FileSig stores seconds. Both sides must come back in
+        // seconds, or `--changed-within` compares ~1.7e18 against ~1.7e9 and a rendered folder
+        // date lands in the year 57 000 000 000.
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        idx.write_chunks(&[chunk("sub/a.md", "md")]).unwrap();
+        let mut m = Manifest::default();
+        m.files
+            .insert("sub/a.md".to_string(), sig(1_700_000_000, 11));
+        m.save(d.path()).unwrap();
+        put_dirsig(
+            d.path(),
+            &BTreeMap::from([
+                ("c:".to_string(), 1_700_000_123_456_789_000u128),
+                ("c:sub".to_string(), 1_700_000_000_000_000_000u128),
+            ]),
+        );
+
+        let s = snap(&idx, d.path());
+        assert_eq!(find(&s, "sub").mtime_secs, Some(1_700_000_000));
+        assert_eq!(find(&s, "sub/a.md").mtime_secs, Some(1_700_000_000));
+        // Truncating division, not rounding: 1_700_000_123.456… seconds.
+        assert_eq!(find(&s, "").mtime_secs, Some(1_700_000_123));
+    }
+
+    #[test]
+    fn a_real_index_pass_puts_folder_and_file_mtimes_in_the_same_era() {
+        // The synthetic test above pins the arithmetic; this one pins the KEY SHAPES against the
+        // real writer (the `c:` prefix and the relative path under it), which no hand-written map
+        // can.
+        let d = corpus();
+        std::fs::create_dir_all(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("sub").join("a.md"), b"# A\nbody\n").unwrap();
+        crate::index::store::index_dir(d.path(), false).unwrap();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+
+        let s = snap(&idx, d.path());
+        let file = find(&s, "sub/a.md").mtime_secs.expect("file mtime");
+        let folder = find(&s, "sub").mtime_secs.expect("folder mtime");
+        assert!(
+            file.abs_diff(folder) < 86_400,
+            "file {file} and folder {folder} are not in the same era"
+        );
+    }
+
+    #[test]
+    fn a_file_in_the_index_but_absent_from_the_manifest_does_not_panic() {
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        idx.write_chunks(&[chunk("orphan.md", "md")]).unwrap();
+
+        let s = snap(&idx, d.path());
+        let e = find(&s, "orphan.md");
+        assert!(e.indexed, "it IS in the index");
+        assert_eq!(e.mtime_secs, None, "no manifest row, no metadata");
+        assert_eq!(e.size, None);
+        assert_eq!(e.chunks, Some(1));
+    }
+
+    #[test]
+    fn a_manifest_file_missing_from_the_index_is_reported_as_not_indexed() {
+        // The walked-but-not-indexed state: the manifest keeps a permanently failing file's
+        // signature deliberately, so the pass that follows treats it as unchanged.
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        idx.write_chunks(&[chunk("ok.md", "md")]).unwrap();
+        let mut m = Manifest::default();
+        m.files.insert("ok.md".to_string(), sig(1_700_000_000, 9));
+        m.files
+            .insert("broken.pdf".to_string(), sig(1_700_000_000, 4096));
+        m.save(d.path()).unwrap();
+
+        let s = snap(&idx, d.path());
+        let e = find(&s, "broken.pdf");
+        assert!(!e.indexed, "walked, never indexed");
+        assert_eq!(e.chunks, None, "nothing in the index to count");
+        assert_eq!(e.size, Some(4096), "but the manifest knows its size");
+        assert!(find(&s, "ok.md").indexed);
+    }
+
+    #[test]
+    fn a_zero_dirsig_entry_is_marked_unsettled() {
+        // A failed `stat` stores 0. A dir REVERTED by `settled_dirsig` keeps its previous value and
+        // is indistinguishable in the file — which is why the folder-mtime caveat is emitted for
+        // every `--changed-*` on a folder, not only for these.
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        put_dirsig(
+            d.path(),
+            &BTreeMap::from([
+                ("c:good".to_string(), 1_700_000_000_000_000_000u128),
+                ("c:unstattable".to_string(), 0u128),
+            ]),
+        );
+
+        let s = snap(&idx, d.path());
+        assert!(find(&s, "good").mtime_is_settled);
+        let bad = find(&s, "unstattable");
+        assert!(!bad.mtime_is_settled);
+        assert_eq!(bad.mtime_secs, None, "0 is not a date");
+    }
+
+    #[test]
+    fn note_directories_are_not_listed_as_corpus_folders() {
+        // `dirsig` holds the notebook's dirs under `n:`. Listing them as corpus folders would
+        // contradict the note exclusion.
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        put_dirsig(
+            d.path(),
+            &BTreeMap::from([
+                ("c:real".to_string(), 1_700_000_000_000_000_000u128),
+                ("n:notes-only".to_string(), 1_700_000_000_000_000_000u128),
+            ]),
+        );
+
+        let s = snap(&idx, d.path());
+        assert!(s.entries.iter().any(|e| e.key == "real"));
+        assert!(
+            !s.entries.iter().any(|e| e.key == "notes-only"),
+            "an `n:` dir belongs to the notebook, not the corpus: {:?}",
+            s.entries
+        );
+    }
+
+    #[test]
+    fn a_labelled_roots_folder_key_carries_its_label() {
+        // `dirsig` writes `c:{label}:{rel}` for a labelled root. The row a caller sees has to be
+        // in the same space as the file keys under it, which are `{label}/{rel}`.
+        const NS: u128 = 1_700_000_000_000_000_000;
+        let d = corpus();
+        let roots = vec![Root {
+            label: "L".to_string(),
+            path: d.path().to_path_buf(),
+        }];
+        let idx = DocIndex::open_or_create_at(&roots, d.path()).unwrap();
+        put_dirsig(
+            d.path(),
+            &BTreeMap::from([
+                ("c:L:".to_string(), NS),
+                ("c:L:sub/deep".to_string(), NS),
+                ("c:unclaimed:x".to_string(), NS),
+            ]),
+        );
+
+        let s = snapshot(&idx, &roots, d.path()).unwrap();
+        assert!(s.entries.iter().any(|e| e.key == "L"), "{:?}", s.entries);
+        assert!(
+            s.entries.iter().any(|e| e.key == "L/sub/deep"),
+            "{:?}",
+            s.entries
+        );
+        // A label no root claims is not a label — the whole remainder is the path.
+        assert!(
+            s.entries.iter().any(|e| e.key == "unclaimed:x"),
+            "{:?}",
+            s.entries
+        );
+    }
+
+    #[cfg(feature = "notebook")]
+    #[test]
+    fn note_metadata_comes_from_manifest_notes_not_files() {
+        // Notes are real chunks in the same index with `file_type = "note"` and a bare key, but
+        // their signatures live in `manifest.notes` — a different map from `files`.
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        idx.write_chunks(&[chunk("doc.md/limits.csp", "note")])
+            .unwrap();
+        let mut m = Manifest::default();
+        m.notes
+            .insert("doc.md/limits.csp".to_string(), sig(1_700_000_777, 777));
+        // A same-named row in `files` must NOT be the one that answers.
+        m.files.insert("doc.md/limits.csp".to_string(), sig(1, 1));
+        m.save(d.path()).unwrap();
+
+        let s = snap(&idx, d.path());
+        let e = find(&s, "doc.md/limits.csp");
+        assert!(e.is_note);
+        assert_eq!(e.size, Some(777), "from `notes`, not `files`");
+        assert_eq!(e.mtime_secs, Some(1_700_000_777));
+    }
+
+    #[test]
+    fn the_as_of_is_the_manifests_written_at() {
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Manifest::default().save(d.path()).unwrap();
+
+        let s = snap(&idx, d.path());
+        assert!(
+            s.as_of_secs >= before,
+            "as-of {} predates the save at {before}",
+            s.as_of_secs
+        );
+        assert!(!s.stale, "a fresh manifest is not stale");
+    }
+}

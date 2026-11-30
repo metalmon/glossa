@@ -6,5 +6,6 @@
 
 pub mod parse;
 pub mod query;
+pub mod sources;
 
 pub use parse::{parse_size, parse_when, SizeBound};

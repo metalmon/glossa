@@ -30,6 +30,13 @@ pub struct Manifest {
     pub unresolved_links: Vec<(String, String)>,
     #[serde(default = "default_index_schema_version")]
     pub index_schema_version: u32,
+    /// Unix seconds at which this manifest was last written — the as-of an `fdq` answer reports,
+    /// and what its `--changed-*` bounds are resolved against (never wall-clock `now`, or a
+    /// rate-gated freshen answers about a different minute than it reports). Stamped by
+    /// [`Manifest::save`] itself, so no call site can forget it. `#[serde(default)]` so manifests
+    /// written before this field existed still load, with 0 meaning "unknown".
+    #[serde(default)]
+    pub written_at: u64,
 }
 
 impl Default for Manifest {
@@ -39,6 +46,7 @@ impl Default for Manifest {
             notes: BTreeMap::new(),
             unresolved_links: Vec::new(),
             index_schema_version: default_index_schema_version(),
+            written_at: 0,
         }
     }
 }
@@ -77,7 +85,14 @@ impl Manifest {
         }
     }
 
-    pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+    /// Stamps [`Self::written_at`] with the current time, then publishes. `&mut self` so the
+    /// stamp happens in the ONE place the file is written — every caller already holds the
+    /// manifest mutably, and a per-call-site stamp is a list to forget an entry from.
+    pub fn save(&mut self, dir: &Path) -> anyhow::Result<()> {
+        self.written_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let p = manifest_path(dir);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
@@ -245,5 +260,20 @@ mod tests {
             .unwrap()
             .unresolved_links
             .is_empty());
+    }
+
+    #[test]
+    fn written_at_defaults_on_an_old_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(
+            g.join("manifest.json"),
+            br#"{"files":{},"index_schema_version":1}"#,
+        )
+        .unwrap();
+        let m = Manifest::load(dir.path());
+        assert_eq!(m.written_at, 0, "an old manifest has no written-at");
+        assert!(m.files.is_empty());
     }
 }
