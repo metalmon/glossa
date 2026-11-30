@@ -14,4 +14,4 @@ pub use flags::Flags;
 pub use parse::{parse_size, parse_when, SizeBound};
 pub use query::{CaseMode, DepthBound, EntryKind, MatchOpts, NameMatcher, Query, WhenBound};
 pub use render::{run, Answer};
-pub use sources::{snapshot, Entry, Snapshot};
+pub use sources::{now_secs, snapshot, Entry, Snapshot};

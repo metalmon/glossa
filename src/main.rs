@@ -2345,7 +2345,7 @@ fn main() -> anyhow::Result<()> {
             glossa::index::store::ensure_fresh_at(&rr.roots, &rr.state_base)?; // file-first
             let idx = glossa::index::store::DocIndex::open_or_create_at(&rr.roots, &rr.state_base)?;
             let snap = glossa::fdq::snapshot(&idx, &rr.roots, &rr.state_base)?;
-            let (as_of, as_of_is_now) = snap.as_of_or_now();
+            let (as_of, as_of_unknown) = snap.as_of_or_now();
             let flags = glossa::fdq::Flags {
                 pattern,
                 scope,
@@ -2368,17 +2368,22 @@ fn main() -> anyhow::Result<()> {
                 details,
                 include_notes,
             };
-            let answer = glossa::fdq::run(&flags.to_query(as_of)?, &snap);
+            // Relative bounds are measured back from NOW, not from the as-of: a corpus nobody has
+            // touched for months carries a months-old as-of, and `--changed-within 1d` still means
+            // the last day. The as-of is reported below, and `run` warns when it predates the
+            // window asked about.
+            let answer = glossa::fdq::run(&flags.to_query(glossa::fdq::now_secs())?, &snap);
             for line in &answer.lines {
                 println!("{line}");
             }
             for notice in &answer.notices {
                 glossa::cli_fmt::hint(notice);
             }
-            if as_of_is_now {
+            if as_of_unknown {
                 glossa::cli_fmt::hint(
-                    "this index's manifest carries no write time, so dates are measured from now \
-                     instead; the next `kb index` records one",
+                    "this index's manifest carries no write time, so the as-of below is the \
+                     current moment rather than the age of the corpus state; the next `kb index` \
+                     records one",
                 );
             }
             if answer.lines.is_empty() {

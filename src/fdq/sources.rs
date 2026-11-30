@@ -141,22 +141,28 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
     })
 }
 
+/// Unix seconds now. Relative date bounds are measured back from THIS, not from the as-of: the
+/// as-of is when the corpus state was last written, which can be months ago on a corpus nobody has
+/// touched, and `--changed-within 1d` must mean the last day either way.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl Snapshot {
-    /// The instant `--changed-*` bounds resolve against: the manifest's own `written_at`, or the
-    /// wall clock when there is none (`true` in the second slot, so the caller can say so).
+    /// The as-of to REPORT: the manifest's own `written_at`, or the wall clock when there is none
+    /// (`true` in the second slot, so the caller can say the state's age is unknown).
     ///
     /// A manifest written before `written_at` existed, or one whose corpus has not changed since
-    /// this version shipped, carries 0 — and resolving `--changed-within 1d` against 0 would
-    /// saturate to 0 and match every document in the corpus. Silently.
+    /// this version shipped, carries 0. It is a display fallback only — date bounds resolve
+    /// against [`now_secs`], never against this.
     pub fn as_of_or_now(&self) -> (u64, bool) {
         if self.as_of_secs != 0 {
             return (self.as_of_secs, false);
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        (now, true)
+        (now_secs(), true)
     }
 }
 
@@ -480,5 +486,57 @@ mod tests {
             entries: vec![],
         };
         assert_eq!(known.as_of_or_now(), (42, false));
+    }
+
+    #[test]
+    fn a_labelled_mount_and_a_bare_one_describe_the_same_tree_identically() {
+        // Spec acceptance 5, against the REAL writer rather than a hand-written map: the same tree
+        // indexed bare and as `--root L=…` must give the same depths and the same relative paths.
+        let bare_dir = corpus();
+        std::fs::create_dir_all(bare_dir.path().join("sub/deep")).unwrap();
+        std::fs::write(bare_dir.path().join("sub/deep/a.md"), b"# A\nx\n").unwrap();
+        crate::index::store::index_dir(bare_dir.path(), false).unwrap();
+        let bare_idx = DocIndex::open_or_create(bare_dir.path()).unwrap();
+        let bare = snap(&bare_idx, bare_dir.path());
+
+        let lab_dir = corpus();
+        std::fs::create_dir_all(lab_dir.path().join("sub/deep")).unwrap();
+        std::fs::write(lab_dir.path().join("sub/deep/a.md"), b"# A\nx\n").unwrap();
+        let roots = vec![Root {
+            label: "L".to_string(),
+            path: lab_dir.path().to_path_buf(),
+        }];
+        crate::index::store::index_dir_at(&roots, lab_dir.path(), false).unwrap();
+        let lab_idx = DocIndex::open_or_create_at(&roots, lab_dir.path()).unwrap();
+        let lab = snapshot(&lab_idx, &roots, lab_dir.path()).unwrap();
+
+        let shape = |s: &Snapshot| {
+            let mut v: Vec<(String, usize)> = s
+                .entries
+                .iter()
+                .map(|e| {
+                    let rel =
+                        e.key
+                            .strip_prefix("L/")
+                            .unwrap_or(if e.key == "L" { "" } else { &e.key });
+                    (rel.to_string(), e.depth)
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            shape(&bare),
+            shape(&lab),
+            "bare {:?} vs labelled {:?}",
+            bare.entries,
+            lab.entries
+        );
+        // And the labelled keys really are label-prefixed, i.e. the test is not comparing nothing.
+        assert!(
+            lab.entries.iter().any(|e| e.key == "L/sub/deep/a.md"),
+            "{:?}",
+            lab.entries
+        );
     }
 }

@@ -817,8 +817,11 @@ pub fn fd(
         // A store we cannot read is a failure; a query we will not honour is not (below).
         Err(e) => return tool_failure(format!("fd: cannot read the corpus state: {e}")),
     };
-    let (as_of, as_of_is_now) = snap.as_of_or_now();
-    let query = match flags.to_query(as_of) {
+    let (as_of, as_of_unknown) = snap.as_of_or_now();
+    // Relative bounds are measured back from NOW, not from the as-of: a corpus nobody has touched
+    // for months carries a months-old as-of, and "changed within one day" still means the last day.
+    // The as-of is reported beside the answer, and `run` warns when it predates the window.
+    let query = match flags.to_query(crate::fdq::now_secs()) {
         Ok(q) => q,
         // A pattern, size or date the grammar refuses is an answer ABOUT THE REQUEST: the message
         // says what to write instead, and an agent can act on it without a retry loop.
@@ -861,10 +864,10 @@ pub fn fd(
             "  truncated: {n} more match(es) not shown (raise max_results)"
         ));
     }
-    if as_of_is_now {
+    if as_of_unknown {
         out.push_str(
-            "\nnote: this index records no write time, so dates are measured from now instead; \
-             the next `index` records one",
+            "\nnote: this index records no write time, so the as-of above is the current moment \
+             rather than the age of the corpus state; the next `index` records one",
         );
     }
     for notice in &answer.notices {

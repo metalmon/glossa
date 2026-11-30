@@ -408,9 +408,14 @@ pub fn exec(
             // Deserialized into the SAME struct the MCP tool takes, so this surface cannot accept
             // a flag the server does not (or the reverse). `titles` is empty here exactly as it is
             // for `glob`; coverage comes from the trace's `paths`.
-            let flags: glossa::fdq::Flags =
-                serde_json::from_value(args.clone()).unwrap_or_default();
-            let body = glossa::tools::fd(idx, &idx.roots, root, &flags, trace).text;
+            //
+            // A payload the struct refuses is an answer about the REQUEST, not a reason to run
+            // the default query: defaulting would list the whole corpus and never say the
+            // arguments were discarded. The MCP path rejects the same payload at deserialization.
+            let body = match serde_json::from_value::<glossa::fdq::Flags>(args.clone()) {
+                Ok(flags) => glossa::tools::fd(idx, &idx.roots, root, &flags, trace).text,
+                Err(e) => format!("fd: cannot read these arguments: {e}"),
+            };
             (body, Vec::new(), Vec::new())
         }
         "read" => {
@@ -957,6 +962,41 @@ mod tests {
         assert!(!out.contains("b.pdf"), "other document excluded: {out}");
     }
 
+    #[test]
+    fn fd_with_unreadable_arguments_says_so_instead_of_listing_everything() {
+        // Defaulting a malformed payload would run the EMPTY query — every file and folder in the
+        // corpus — and never say the arguments had been discarded. The MCP path rejects the same
+        // payload at deserialization; this surface must not be more forgiving in the wrong
+        // direction.
+        let dir = tempfile::tempdir().unwrap();
+        let idx = DocIndex::open_or_create(dir.path()).unwrap();
+        idx.write_chunks(&[Chunk::labelled(
+            PathBuf::from("secret.pdf"),
+            "pdf".into(),
+            "p.1".into(),
+            "body".into(),
+        )])
+        .unwrap();
+        let trace = TraceLog::disabled();
+        let out = exec(
+            "fd",
+            &json!({"pattern": {"re": "x"}}),
+            dir.path(),
+            &idx,
+            None,
+            &glossa::tools::ChainSpec::default(),
+            &trace,
+        )
+        .0;
+        assert!(
+            out.contains("cannot read these arguments"),
+            "a refused payload must be named: {out}"
+        );
+        assert!(
+            !out.contains("secret.pdf"),
+            "and must NOT fall back to listing the corpus: {out}"
+        );
+    }
     #[test]
     fn glob_and_scoped_search_via_exec() {
         let dir = tempfile::tempdir().unwrap();

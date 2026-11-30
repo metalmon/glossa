@@ -33,26 +33,40 @@ pub fn run(q: &Query, s: &Snapshot) -> Answer {
     let mut folders_dropped_by_size = 0usize;
     let mut kept: Vec<&Entry> = Vec::new();
 
+    // `fd` measures depth from the SEARCH PATH, not from the corpus root, so `-d 1` under a scope
+    // means "directly inside here". The scope's own depth comes from its folder row when it has
+    // one — that row already carries the label-stripped depth, which a string split could not
+    // reproduce without the roots. A scope naming nothing that exists answers empty anyway.
+    let scope = q
+        .path_scope
+        .as_deref()
+        .map(|sc| sc.trim_end_matches('/'))
+        .filter(|sc| !sc.is_empty());
+    let scope_depth = scope.map_or(0, |sc| {
+        s.entries
+            .iter()
+            .find(|e| e.key == sc)
+            .map_or_else(|| sc.split('/').count(), |e| e.depth)
+    });
+
     for e in &s.entries {
-        // `fd` lists what is INSIDE the search root, never the root itself.
-        if e.depth == 0 {
-            continue;
-        }
         if let Some(k) = q.kind {
             if e.kind != k {
                 continue;
             }
         }
-        if !depth_allows(&q.depth, e.depth) {
-            continue;
-        }
         if e.is_note && !q.include_notes {
             continue;
         }
-        if let Some(scope) = &q.path_scope {
-            if !in_scope(&e.key, scope) {
+        if let Some(sc) = scope {
+            if !in_scope(&e.key, sc) {
                 continue;
             }
+        }
+        // Relative to the search path; 0 IS the search root, which `fd` never prints.
+        let depth = e.depth.saturating_sub(scope_depth);
+        if depth == 0 || !depth_allows(&q.depth, depth) {
+            continue;
         }
         if !q.exts.is_empty()
             && !q
@@ -107,6 +121,20 @@ pub fn run(q: &Query, s: &Snapshot) -> Answer {
              scan did not settle keeps its previous value, and one whose stat failed has none"
                 .to_string(),
         );
+    }
+    // A window that starts after the corpus state was last written cannot be answered from that
+    // state: no document changed inside it has been indexed yet, and a thin or empty answer would
+    // otherwise read as "nothing changed".
+    if let Some(WhenBound::Within(bound)) = q.when {
+        if s.as_of_secs != 0 && s.as_of_secs < bound {
+            notices.push(format!(
+                "the index is older than the window you asked about — its state is as of {}, the \
+                 window starts at {}; run `kb index` first, or a document changed inside the \
+                 window may not be there yet",
+                epoch_to_rfc3339(s.as_of_secs as i64),
+                epoch_to_rfc3339(bound as i64)
+            ));
+        }
     }
     if s.stale {
         notices.push(
@@ -460,7 +488,8 @@ mod tests {
             excludes: vec![crate::glob::compile_glob("*.png").unwrap()],
             ..Default::default()
         };
-        assert_eq!(run(&q, &s).lines, vec!["img", "img/b.md"]);
+        // `img` itself is the search root once it is the scope, and `fd` lists what is inside it.
+        assert_eq!(run(&q, &s).lines, vec!["img/b.md"]);
     }
 
     #[test]
@@ -547,5 +576,83 @@ mod tests {
         );
         assert_eq!(long.keys, vec!["a/b.md"]);
         assert_ne!(long.lines, long.keys, "the detail format is not");
+    }
+
+    #[test]
+    fn depth_is_relative_to_the_scope_as_in_fd() {
+        // `fd . manuals/ -d 1` lists what is directly INSIDE manuals/. Measuring depth from the
+        // corpus root instead would answer with the folder itself and nothing under it — and `-d`
+        // plus a path is the "one level down inside here" idiom.
+        let s = snap(vec![
+            dir("manuals", Some(T)),
+            dir("manuals/deep", Some(T)),
+            file("manuals/a.md", Some(T), Some(1)),
+            file("manuals/deep/b.md", Some(T), Some(1)),
+            file("other.md", Some(T), Some(1)),
+        ]);
+        let q = Query {
+            path_scope: Some("manuals/".to_string()),
+            depth: DepthBound {
+                max: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(run(&q, &s).lines, vec!["manuals/a.md", "manuals/deep"]);
+    }
+
+    #[test]
+    fn the_scope_itself_is_not_a_row_either() {
+        // Relative depth 0 is the search root, which `fd` never prints.
+        let s = snap(vec![
+            dir("manuals", Some(T)),
+            file("manuals/a.md", Some(T), Some(1)),
+        ]);
+        let q = Query {
+            path_scope: Some("manuals".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(run(&q, &s).lines, vec!["manuals/a.md"]);
+    }
+
+    #[test]
+    fn a_window_newer_than_the_index_says_the_index_is_older_than_the_question() {
+        // The reported as-of is when the corpus state was last written. If the caller asks about a
+        // window that STARTS after that, no document inside it can be in the index yet, and an
+        // empty or thin answer must not read as "nothing changed".
+        let mut s = snap(vec![file("old.md", Some(T - 90 * 86_400), Some(1))]);
+        s.as_of_secs = T - 90 * 86_400;
+        let q = Query {
+            when: Some(WhenBound::Within(T - 86_400)),
+            ..Default::default()
+        };
+        let a = run(&q, &s);
+        assert!(a.lines.is_empty(), "nothing changed in the last day");
+        assert!(
+            a.notices
+                .iter()
+                .any(|n| n.contains("older than the window")),
+            "{:?}",
+            a.notices
+        );
+    }
+
+    #[test]
+    fn a_window_the_index_covers_needs_no_such_notice() {
+        let mut s = snap(vec![file("new.md", Some(T), Some(1))]);
+        s.as_of_secs = T;
+        let q = Query {
+            when: Some(WhenBound::Within(T - 86_400)),
+            ..Default::default()
+        };
+        let a = run(&q, &s);
+        assert_eq!(a.lines, vec!["new.md"]);
+        assert!(
+            !a.notices
+                .iter()
+                .any(|n| n.contains("older than the window")),
+            "{:?}",
+            a.notices
+        );
     }
 }

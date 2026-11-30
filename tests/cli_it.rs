@@ -621,3 +621,45 @@ fn kb_fd_depth_counts_segments_under_the_root() {
         .stdout(contains("manuals").and(contains("manuals/deep/notes.md").not()));
     fd(dir.path(), &["--exact-depth", "3"]).stdout(contains("manuals/deep/notes.md"));
 }
+
+#[test]
+fn kb_fd_two_identical_date_queries_a_moment_apart_agree() {
+    // Spec acceptance 6. The window moves with the wall clock, so two calls resolve slightly
+    // different bounds — the SET and the reported as-of must still be identical, or an agent
+    // cannot tell a corpus that changed from one that merely got asked twice.
+    let dir = fd_fixture();
+    let run_once = || {
+        let mut cmd = Command::cargo_bin("kb").unwrap();
+        cmd.current_dir(dir.path());
+        cmd.env("GLOSSA_MIN_RESCAN_MS", "600000");
+        cmd.args(["fd", "--changed-within", "1m"]);
+        let assert = cmd.assert().success();
+        String::from_utf8_lossy(&assert.get_output().stdout).to_string()
+    };
+    let first = run_once();
+    let second = run_once();
+
+    let keys = |s: &str| -> Vec<String> {
+        s.lines()
+            .take_while(|l| !l.trim().is_empty() && !l.contains('\u{2500}'))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(keys(&first), keys(&second), "{first}\n---\n{second}");
+    let as_of = |s: &str| -> String {
+        s.lines()
+            .find(|l| l.contains("as-of"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(!as_of(&first).is_empty(), "no as-of in:\n{first}");
+    assert_eq!(as_of(&first), as_of(&second), "the as-of must not drift");
+}
+
+#[test]
+fn kb_fd_depth_under_a_scope_counts_from_the_scope() {
+    // `fd . manuals/ -d 1` lists what is directly inside manuals/, not the folder itself.
+    let dir = fd_fixture();
+    fd(dir.path(), &["--max-depth", "1", "", "manuals/"])
+        .stdout(contains("manuals/deep").and(contains("manuals/deep/notes.md").not()));
+}

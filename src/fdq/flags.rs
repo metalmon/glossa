@@ -147,9 +147,12 @@ pub struct Flags {
 }
 
 impl Flags {
-    /// Compile and resolve into a [`Query`]. `as_of_secs` is the answer's as-of, which every
-    /// relative date bound is measured back from — never wall-clock `now`.
-    pub fn to_query(&self, as_of_secs: u64) -> Result<Query> {
+    /// Compile and resolve into a [`Query`]. `reference_secs` is the instant every relative date
+    /// bound is measured back from — the caller passes the wall clock. NOT the answer's as-of:
+    /// that is when the corpus state was last written, which on an untouched corpus can be months
+    /// ago, and `--changed-within 1d` has to mean the last day either way. `render` reports the
+    /// as-of beside the answer and warns when it predates the window asked about.
+    pub fn to_query(&self, reference_secs: u64) -> Result<Query> {
         if self.case_sensitive && self.ignore_case {
             bail!("-s and -i contradict each other: give one");
         }
@@ -181,8 +184,8 @@ impl Flags {
         };
 
         let when = match (&self.changed_within, &self.changed_before) {
-            (Some(s), _) => Some(WhenBound::Within(parse_when(s, as_of_secs)?)),
-            (_, Some(s)) => Some(WhenBound::Before(parse_when(s, as_of_secs)?)),
+            (Some(s), _) => Some(WhenBound::Within(parse_when(s, reference_secs)?)),
+            (_, Some(s)) => Some(WhenBound::Before(parse_when(s, reference_secs)?)),
             _ => None,
         };
 
@@ -307,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_relative_date_is_measured_from_the_as_of_not_from_now() {
+    fn a_relative_date_is_measured_back_from_the_reference_instant() {
         let f = Flags {
             changed_within: Some("1d".to_string()),
             ..flags()

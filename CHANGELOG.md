@@ -12,9 +12,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   A corpus answers "what is in here, and where" with the command a model already knows:
   `kb fd codesys`, `kb fd -e pdf manuals/`, `kb fd -t d -d 1`, `kb fd --changed-within 2weeks`,
   `kb fd -S +10M -l`. The positional is a regex over the NAME with smart case, the second
-  positional is a key prefix inside the corpus, and the short format is one doc key per line —
-  byte-identical to `fd`, with every column of ours under `-l`. Also an MCP tool at reader tier,
-  so every profile has it.
+  positional is a key prefix inside the corpus, and the short format is one doc key per line and
+  nothing else, as in `fd` — every column of ours lives under `-l`. (The trailing summary rule
+  goes to stdout, as it does for every `kb` verb; notices go to stderr.) Also an MCP tool at
+  reader tier, so every profile has it.
 
   Folders come from `.glossa/dirsig`, the per-directory map the indexer already persists, which is
   why a folder holding no indexed document is still listed — the index's keys cannot see one. A
