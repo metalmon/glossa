@@ -4,11 +4,13 @@
 //!
 //! Design: `docs/superpowers/specs/2026-11-30-fd-and-file-finding-design.md`.
 
+pub mod flags;
 pub mod parse;
 pub mod query;
 pub mod render;
 pub mod sources;
 
+pub use flags::Flags;
 pub use parse::{parse_size, parse_when, SizeBound};
 pub use query::{CaseMode, DepthBound, EntryKind, MatchOpts, NameMatcher, Query, WhenBound};
 pub use render::{run, Answer};

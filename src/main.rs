@@ -348,6 +348,90 @@ enum Cmd {
         #[arg(short = 'U', long, help = "let the pattern span lines (-U)")]
         multiline: bool,
     },
+    /// Find documents and folders by name, extension, type, depth, size or modification date —
+    /// `fd`'s syntax, answered from the index and the maps beside it. Never walks the filesystem.
+    ///
+    /// The knowledge base is `--root`, or the nearest indexed root above the current directory:
+    /// the second positional is `fd`'s search path, a key PREFIX inside the corpus.
+    ///
+    /// Deliberate divergences from `fd`: `-p` matches the stored doc key, where fd matches an
+    /// absolute path (we have none to offer); `-d` counts key segments after the root label is
+    /// stripped, so a labelled mount answers like a bare one; dates are a file's last write and
+    /// there is deliberately no creation-date filter; `-t` has `f` and `d` only; `-l` means "the
+    /// detail we have", not `ls -l`; and `--exec`, `--exec-batch`, `-0`, `-a`, `--owner`, `-H`,
+    /// `-I` and `-u` do not exist here.
+    Fd {
+        /// regex matched against the NAME, smart-case (a pattern with no upper-case letter
+        /// matches case-insensitively, as in fd)
+        pattern: Option<String>,
+        /// fd's search path: scope to this key prefix inside the knowledge base. NOT the
+        /// knowledge-base directory — use `--root` for that.
+        scope: Option<String>,
+        /// the pattern is a glob over the whole doc key instead of a regex over the name
+        #[arg(short = 'g', long)]
+        glob: bool,
+        /// match the whole doc key, not just the name (fd matches an absolute path)
+        #[arg(short = 'p', long = "full-path")]
+        full_path: bool,
+        /// force case-sensitive matching
+        #[arg(short = 's', long = "case-sensitive")]
+        case_sensitive: bool,
+        /// force case-insensitive matching
+        #[arg(short = 'i', long = "ignore-case")]
+        ignore_case: bool,
+        /// the pattern is a literal string, not a regex
+        #[arg(short = 'F', long = "fixed-strings")]
+        fixed_strings: bool,
+        /// filter by the NAME's extension, repeatable (NOT the stored type: RTF saved as `.doc`
+        /// answers `-e doc`)
+        #[arg(short = 'e', long = "extension", value_name = "EXT")]
+        extension: Vec<String>,
+        /// f (file) or d (folder), repeatable
+        #[arg(short = 't', long = "type", value_name = "f|d")]
+        kind: Vec<String>,
+        /// at most N key segments deep (cumulative, as in fd)
+        #[arg(short = 'd', long = "max-depth", value_name = "N")]
+        max_depth: Option<usize>,
+        /// at least N key segments deep
+        #[arg(long = "min-depth", value_name = "N")]
+        min_depth: Option<usize>,
+        /// exactly N key segments deep — the one depth flag that is not cumulative
+        #[arg(long = "exact-depth", value_name = "N")]
+        exact_depth: Option<usize>,
+        /// drop matches of this glob, repeatable
+        #[arg(short = 'E', long = "exclude", value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// changed within this duration or since this date: 1d, 36h, 35min, 2weeks, @UNIX_TS,
+        /// 2026-10-27, "2026-10-27 10:00:00"
+        #[arg(
+            long = "changed-within",
+            visible_aliases = ["newer", "changed-after", "change-newer-than"],
+            value_name = "WHEN"
+        )]
+        changed_within: Option<String>,
+        /// changed before this duration ago or this date (same forms as --changed-within)
+        #[arg(
+            long = "changed-before",
+            visible_aliases = ["older", "change-older-than"],
+            value_name = "WHEN"
+        )]
+        changed_before: Option<String>,
+        /// size bound, files only: +10k, -1M, 512, +1ki
+        #[arg(short = 'S', long = "size", value_name = "SPEC")]
+        size: Option<String>,
+        /// stop after N matches, and say how many were cut
+        #[arg(long = "max-results", value_name = "N")]
+        max_results: Option<usize>,
+        /// first match only (same as --max-results 1)
+        #[arg(short = '1')]
+        first: bool,
+        /// long format: the detail we have — kind, date, size, chunk or document count, markers
+        #[arg(short = 'l', long = "list-details")]
+        details: bool,
+        /// include notebook notes, which the default view leaves out
+        #[arg(long = "include-notes")]
+        include_notes: bool,
+    },
     /// List documents whose PATH matches a shell glob (matches file paths, NOT text inside them —
     /// for content use `search` or `grep`).
     Glob {
@@ -2230,6 +2314,92 @@ fn main() -> anyhow::Result<()> {
                     ("files", files.len().to_string()),
                 ]);
             }
+            Ok(())
+        }
+        Cmd::Fd {
+            pattern,
+            scope,
+            glob,
+            full_path,
+            case_sensitive,
+            ignore_case,
+            fixed_strings,
+            extension,
+            kind,
+            max_depth,
+            min_depth,
+            exact_depth,
+            exclude,
+            changed_within,
+            changed_before,
+            size,
+            max_results,
+            first,
+            details,
+            include_notes,
+        } => {
+            // No knowledge-base positional: the second positional is fd's SCOPE. The corpus comes
+            // from `--root` or the nearest indexed root above the current directory, which is how
+            // the MCP half is addressed too — so one syntax serves both surfaces.
+            let rr = resolve_inputs(None, &root_flags, state_dir.clone())?;
+            glossa::index::store::ensure_fresh_at(&rr.roots, &rr.state_base)?; // file-first
+            let idx = glossa::index::store::DocIndex::open_or_create_at(&rr.roots, &rr.state_base)?;
+            let snap = glossa::fdq::snapshot(&idx, &rr.roots, &rr.state_base)?;
+            let (as_of, as_of_is_now) = snap.as_of_or_now();
+            let flags = glossa::fdq::Flags {
+                pattern,
+                scope,
+                glob,
+                full_path,
+                case_sensitive,
+                ignore_case,
+                fixed_strings,
+                extensions: extension,
+                kinds: kind,
+                max_depth,
+                min_depth,
+                exact_depth,
+                excludes: exclude,
+                changed_within,
+                changed_before,
+                size,
+                max_results,
+                first,
+                details,
+                include_notes,
+            };
+            let answer = glossa::fdq::run(&flags.to_query(as_of)?, &snap);
+            for line in &answer.lines {
+                println!("{line}");
+            }
+            for notice in &answer.notices {
+                glossa::cli_fmt::hint(notice);
+            }
+            if as_of_is_now {
+                glossa::cli_fmt::hint(
+                    "this index's manifest carries no write time, so dates are measured from now \
+                     instead; the next `kb index` records one",
+                );
+            }
+            if answer.lines.is_empty() {
+                glossa::cli_fmt::hint(
+                    "(nothing matched — the pattern is a REGEX over the name, smart-case; the \
+                     second positional is a key prefix INSIDE the knowledge base, not the \
+                     knowledge-base directory, which comes from --root or the nearest indexed \
+                     root above the current directory)",
+                );
+            }
+            let mut pairs = vec![
+                ("matches", answer.lines.len().to_string()),
+                (
+                    "as-of",
+                    glossa::graph::temporal::epoch_to_rfc3339(as_of as i64),
+                ),
+            ];
+            if let Some(n) = answer.truncated {
+                pairs.push(("truncated", n.to_string()));
+            }
+            glossa::cli_fmt::summary(&pairs);
             Ok(())
         }
         Cmd::Glob { pattern, path } => {

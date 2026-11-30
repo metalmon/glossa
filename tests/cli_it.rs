@@ -537,3 +537,87 @@ fn kb_index_still_indexes_a_default_layout_corpus_whose_root_holds_dot_glossa() 
             .contains("a.md")
     );
 }
+
+/// The fixture tree the fd acceptance criteria are written against: nested folders, one EMPTY
+/// folder, an RTF saved as `.doc`, and one extensionless file. No corpus values — all synthetic.
+fn fd_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("manuals/deep")).unwrap();
+    fs::create_dir_all(dir.path().join("manuals/empty")).unwrap();
+    fs::write(
+        dir.path().join("manuals/CODESYS Control V3.md"),
+        b"# Runtime\ncontrol\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("manuals/deep/notes.md"), b"# Deep\nnotes\n").unwrap();
+    fs::write(
+        dir.path().join("rtf-inside.doc"),
+        br"{\rtf1\ansi hello rtf}",
+    )
+    .unwrap();
+    fs::write(dir.path().join("README"), b"plain text, no extension\n").unwrap();
+    Command::cargo_bin("kb")
+        .unwrap()
+        .args(["index", dir.path().to_str().unwrap()])
+        .assert()
+        .success();
+    dir
+}
+
+fn fd(dir: &std::path::Path, args: &[&str]) -> assert_cmd::assert::Assert {
+    let mut cmd = Command::cargo_bin("kb").unwrap();
+    cmd.current_dir(dir);
+    cmd.arg("fd");
+    cmd.args(args);
+    cmd.assert().success()
+}
+
+#[test]
+fn kb_fd_matches_the_basename_with_smart_case() {
+    let dir = fd_fixture();
+    fd(dir.path(), &["codesys"]).stdout(contains("manuals/CODESYS Control V3.md"));
+    // `-s` turns smart case off, so a lower-case pattern misses a mixed-case name.
+    fd(dir.path(), &["-s", "codesys"]).stdout(contains("CODESYS").not());
+    // `-p` additionally matches a key whose DIRECTORY carries the word.
+    fd(dir.path(), &["-p", "manuals"]).stdout(contains("manuals/deep/notes.md"));
+    fd(dir.path(), &["manuals"]).stdout(contains("manuals/deep/notes.md").not());
+}
+
+#[test]
+fn kb_fd_reads_the_extension_from_the_name_not_the_stored_type() {
+    let dir = fd_fixture();
+    // The file is RTF inside, so the index stores `file_type = "rtf"` — but it is named `.doc`,
+    // and `-e` answers from the name.
+    fd(dir.path(), &["-e", "doc"]).stdout(contains("rtf-inside.doc"));
+    fd(dir.path(), &["-e", "rtf"]).stdout(contains("rtf-inside.doc").not());
+    // The extensionless file answers neither.
+    fd(dir.path(), &["-e", "md"]).stdout(contains("README").not());
+}
+
+#[test]
+fn kb_fd_lists_folders_including_an_empty_one() {
+    let dir = fd_fixture();
+    // This is what `dirsig` buys: a folder holding no indexed document cannot be derived from
+    // the index's keys.
+    fd(dir.path(), &["-t", "d"]).stdout(contains("manuals/empty"));
+    fd(dir.path(), &["-t", "f"]).stdout(contains("manuals/empty").not());
+}
+
+#[test]
+fn kb_fd_short_format_is_bare_keys_and_max_results_says_it_truncated() {
+    let dir = fd_fixture();
+    fd(dir.path(), &["-e", "md"])
+        .stdout(contains("chunks=").not())
+        .stdout(contains("docs=").not());
+    fd(dir.path(), &["-l", "-e", "md"]).stdout(contains("chunks="));
+    fd(dir.path(), &["--max-results", "1", "-e", "md"])
+        .stdout(contains("matches").and(contains("truncated")));
+}
+
+#[test]
+fn kb_fd_depth_counts_segments_under_the_root() {
+    let dir = fd_fixture();
+    fd(dir.path(), &["-d", "1"])
+        .stdout(contains("manuals").and(contains("manuals/deep/notes.md").not()));
+    fd(dir.path(), &["--exact-depth", "3"]).stdout(contains("manuals/deep/notes.md"));
+}

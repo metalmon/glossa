@@ -141,6 +141,25 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
     })
 }
 
+impl Snapshot {
+    /// The instant `--changed-*` bounds resolve against: the manifest's own `written_at`, or the
+    /// wall clock when there is none (`true` in the second slot, so the caller can say so).
+    ///
+    /// A manifest written before `written_at` existed, or one whose corpus has not changed since
+    /// this version shipped, carries 0 — and resolving `--changed-within 1d` against 0 would
+    /// saturate to 0 and match every document in the corpus. Silently.
+    pub fn as_of_or_now(&self) -> (u64, bool) {
+        if self.as_of_secs != 0 {
+            return (self.as_of_secs, false);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (now, true)
+    }
+}
+
 /// A note's signature lives in `manifest.notes`, a different map from `files`; a same-named row in
 /// `files` must never be the one that answers.
 fn sig_for<'a>(manifest: &'a Manifest, key: &str, is_note: bool) -> Option<&'a FileSig> {
@@ -440,5 +459,26 @@ mod tests {
             Some("L/sub/deep")
         );
         assert_eq!(corpus_dir_key("n:anything", &labelled), None);
+    }
+
+    #[test]
+    fn an_as_of_of_zero_falls_back_to_now_and_says_it_did() {
+        // A manifest with no `written_at` would otherwise resolve `--changed-within 1d` against 0,
+        // saturate, and match the whole corpus without a word.
+        let old = Snapshot {
+            as_of_secs: 0,
+            stale: false,
+            entries: vec![],
+        };
+        let (secs, fell_back) = old.as_of_or_now();
+        assert!(fell_back);
+        assert!(secs > 1_700_000_000, "{secs} is not a wall-clock instant");
+
+        let known = Snapshot {
+            as_of_secs: 42,
+            stale: false,
+            entries: vec![],
+        };
+        assert_eq!(known.as_of_or_now(), (42, false));
     }
 }
