@@ -98,7 +98,7 @@ pub fn ext_of(key: &str) -> &str {
 }
 
 /// `-t f` / `-t d`. The two sources are different maps, not a filter over one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryKind {
     File,
     Dir,

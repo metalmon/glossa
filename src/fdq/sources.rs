@@ -28,6 +28,10 @@ pub struct Entry {
     /// corpus-relative directory path for a folder (`""` is the corpus root itself).
     pub key: String,
     pub kind: EntryKind,
+    /// Segments after the root label is stripped, so `-d` means the same thing on a bare and a
+    /// labelled mount. Resolved here because this is where the roots are known; the filter is a
+    /// pure function of the snapshot afterwards.
+    pub depth: usize,
     /// A file's chunk count. The index stores the highest ordinal, and ordinals are `i + 1` and
     /// contiguous, so the two are the same number. `None` for a folder, and for a file the
     /// manifest walked but the index never took.
@@ -82,6 +86,7 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
         entries.push(Entry {
             key: key.clone(),
             kind: EntryKind::File,
+            depth: crate::fdq::query::key_depth(key, roots),
             chunks: Some(*chunks),
             mtime_secs: sig.map(|s| s.mtime_secs),
             size: sig.map(|s| s.size),
@@ -97,6 +102,7 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
         entries.push(Entry {
             key: key.clone(),
             kind: EntryKind::File,
+            depth: crate::fdq::query::key_depth(key, roots),
             chunks: None,
             mtime_secs: Some(sig.mtime_secs),
             size: Some(sig.size),
@@ -110,9 +116,11 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
         let Some(rel) = corpus_dir_key(&key, roots) else {
             continue;
         };
+        let depth = crate::fdq::query::key_depth(&rel, roots);
         entries.push(Entry {
             key: rel,
             kind: EntryKind::Dir,
+            depth,
             chunks: None,
             mtime_secs: dirsig_secs(nanos),
             size: None,
@@ -121,6 +129,10 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
             mtime_is_settled: nanos != 0,
         });
     }
+
+    // Key order, so one added document inserts one line and a caller diffing two answers sees
+    // exactly that. The three sources are each ordered, but their concatenation is not.
+    entries.sort_by(|a, b| a.key.cmp(&b.key).then(a.kind.cmp(&b.kind)));
 
     Ok(Snapshot {
         as_of_secs: manifest.written_at,

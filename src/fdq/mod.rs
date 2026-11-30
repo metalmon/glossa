@@ -6,6 +6,10 @@
 
 pub mod parse;
 pub mod query;
+pub mod render;
 pub mod sources;
 
 pub use parse::{parse_size, parse_when, SizeBound};
+pub use query::{CaseMode, DepthBound, EntryKind, MatchOpts, NameMatcher, Query, WhenBound};
+pub use render::{run, Answer};
+pub use sources::{snapshot, Entry, Snapshot};
