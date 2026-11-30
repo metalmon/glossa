@@ -7,6 +7,7 @@ Corpus (indexed, read-only) and **notebook** (agent notes under `.glossa/notes/`
 | Tools | Identifier |
 |-------|------------|
 | `grep`, `search`, `read`, `glob` | Indexed document path (`doc.pdf`) + `#n` for chunks |
+| `fd` | The same document keys, **plus folder keys** (`manuals`, `manuals/deep`) — a folder is not a document and has no `#n` |
 
 ## Notebook
 
@@ -30,6 +31,13 @@ Storage: `<corpus>/.glossa/notes/<document>/…` where `<document>` is the full 
 - They are nonetheless written into the **same tantivy index**, by a separate path, as a single chunk tagged `file_type = "note"`. So a note is retrievable beside corpus documents: a `search` whose terms a note contains can return that note, and it can outrank the real document — a note is short and dense, which BM25 rewards.
 
 This is intended. A note the agent wrote is meant to be findable later, and `search` is how it finds things. The practical consequence to keep in mind when reading results: a hit's label segment says `note`, so a note is identifiable on sight, and its path is `<document>/<file>` rather than a corpus path. Code that needs to exclude them can: `search_filtered` takes a `file_type` filter.
+
+`fd` is the one corpus tool that takes the other side of this: its default view LEAVES NOTES OUT,
+because it answers "what is in this corpus" and a note is not. Pass `include_notes` to see them;
+they then come back marked `(note)` under `list_details`, and their dates and sizes come from
+`manifest.notes` rather than `manifest.files` — a different map, so a note can never pick up a
+corpus file's metadata by sharing its name. `fd -t d` does not list notebook directories either:
+`.glossa/dirsig` keys them `n:` and the corpus view reads only `c:`.
 
 Write operations (`note`, `del`) are serialized across MCP editor processes via `.glossa/notebook.lock`.
 

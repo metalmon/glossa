@@ -133,6 +133,77 @@ kb glob <pattern> [path]
 Matches document **paths**, not content — e.g. `kb glob '*.pdf'`. For content search use `search`
 or `grep`.
 
+## `kb fd` — find documents and folders the way `fd` does
+
+```
+kb fd [pattern] [scope] [flags]
+```
+
+`fd`'s syntax over the index and the two maps beside it — never the filesystem. `pattern` is a
+**regex matched against the name** with smart case (a pattern with no upper-case letter matches
+case-insensitively); `scope` is `fd`'s search path, a **key prefix inside the corpus**. The
+knowledge base itself comes from `--root` or the nearest indexed root above the current
+directory — unlike the other verbs, `kb fd` has no knowledge-base positional, because that slot
+is `fd`'s.
+
+```
+cd corpus && kb fd                       # everything, one key per line
+kb fd codesys                            # name contains "codesys", any case
+kb fd -e pdf -e docx manuals/            # two extensions, scoped to a folder
+kb fd -t d -d 1                          # the top-level folders
+kb fd -t d --exact-depth 2 -l            # one level down, with document counts
+kb fd --changed-within 2weeks            # what moved recently
+kb fd -S +10M -l                         # the big files, with their sizes
+```
+
+| Flag | Meaning |
+|------|---------|
+| `-g, --glob` | The pattern is a glob over the whole doc key, not a regex over the name |
+| `-p, --full-path` | Match the whole doc key, not just the name |
+| `-s, --case-sensitive` | Force case-sensitive matching |
+| `-i, --ignore-case` | Force case-insensitive matching |
+| `-F, --fixed-strings` | The pattern is a literal, so `(` is a filename character |
+| `-e, --extension <EXT>` | Keep only this extension, read from the NAME. Repeatable |
+| `-t, --type <f\|d>` | `f` files, `d` folders. Repeatable; both is the default |
+| `-d, --max-depth <N>` | At most N key segments deep (cumulative, as in `fd`) |
+| `--min-depth <N>` | At least N key segments deep |
+| `--exact-depth <N>` | Exactly N segments — the one depth bound that is not cumulative |
+| `-E, --exclude <GLOB>` | Drop matches of this glob. Repeatable |
+| `--changed-within <WHEN>` | Changed since then: `1d`, `36h`, `35min`, `2weeks`, `@1699999999`, `2026-10-27`, `"2026-10-27 10:00:00"`. Aliases `--newer`, `--changed-after`, `--change-newer-than` |
+| `--changed-before <WHEN>` | Changed before then, same forms. Aliases `--older`, `--change-older-than` |
+| `-S, --size <SPEC>` | Files only: `+10k` at least, `-1M` at most, `512` exactly, `+1ki` binary |
+| `--max-results <N>` | Stop after N matches, and say how many were cut |
+| `-1` | First match only |
+| `-l, --list-details` | Long format: kind, date, size, `chunks=N` or `docs=N`, markers |
+| `--include-notes` | Include notebook notes, which the default view leaves out |
+
+The short format is `fd`'s: one doc key per line and nothing else. Every column of ours lives
+under `-l`, which means *the detail we have* — not `ls -l`, because no owner or permission bits
+exist here.
+
+**What it answers from.** Which documents exist comes from the index; a file's date and size from
+`.glossa/manifest.json`; which folders exist from `.glossa/dirsig`, which is why a folder holding
+no indexed document is still listed. Dates are each file's last **write**. Every answer carries an
+`as-of` — the moment the manifest was last written — and a relative bound like
+`--changed-within 1d` is measured back from *that*, not from wall-clock now.
+
+**Deliberate differences from `fd`**, each because the data is not there to do otherwise:
+
+- `-p` matches the stored doc key; `fd` matches an absolute path, and we have none to offer.
+- `-d` counts key segments after the root label, so one tree answers the same mounted bare or as
+  `--root L=…`.
+- A folder's date is as of the last **settled** index pass, and `--changed-*` over folders says so.
+- `-S` applies to files; a folder has no size in any source, and the answer says when it dropped
+  folder rows rather than narrowing quietly.
+- There is no creation-date filter. Nothing in the tree reads a birth time, `fd` has none either,
+  and on Windows a copied corpus reports the copy moment as every file's creation time.
+- `-t` has `f` and `d` only. Symlinks, permissions and emptiness are filesystem facts this never
+  reads.
+- No `-x/--exec`, `-X/--exec-batch` or `-0/--print0` (remote execution and its shell half), no
+  `-a/--absolute-path` (a disclosure, and a lie on a multi-root corpus), and no
+  `-H/--hidden`/`-I/--no-ignore`/`-u`: ignore rules are the indexer's, and a file it skipped is
+  not in the corpus at all.
+
 ## `kb graph` — inspect the knowledge graph
 
 ```

@@ -6,6 +6,42 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`fd` — find documents and folders by name, type, depth, size or date, in `fd`'s own syntax.**
+  A corpus answers "what is in here, and where" with the command a model already knows:
+  `kb fd codesys`, `kb fd -e pdf manuals/`, `kb fd -t d -d 1`, `kb fd --changed-within 2weeks`,
+  `kb fd -S +10M -l`. The positional is a regex over the NAME with smart case, the second
+  positional is a key prefix inside the corpus, and the short format is one doc key per line —
+  byte-identical to `fd`, with every column of ours under `-l`. Also an MCP tool at reader tier,
+  so every profile has it.
+
+  Folders come from `.glossa/dirsig`, the per-directory map the indexer already persists, which is
+  why a folder holding no indexed document is still listed — the index's keys cannot see one. A
+  file's date and size come from the manifest, a note's from `manifest.notes`, and `-e` reads the
+  extension from the NAME rather than the stored type, so RTF saved as `.doc` answers `-e doc`.
+
+  What it refuses to do quietly: `-S` says how many folder rows it dropped (no source holds a
+  folder's size); a date filter over folders carries the caveat that a folder's date is as of the
+  last *settled* index pass; `--max-results` says how many matches it cut; a stale index says so;
+  and a pattern, size or date the grammar will not take comes back as a rejected query naming what
+  to write instead. Every answer carries an `as-of`, and a relative bound like `1d` is measured
+  back from that, not from wall-clock now.
+
+  Deliberately absent, each because the data is not there: no creation-date filter (nothing reads a
+  birth time, and a copied corpus would report the copy moment), no `-t l|x|e`, no `--exec`,
+  `--exec-batch` or `-0`, no `-a/--absolute-path`, and no `-H/-I/-u` — ignore rules are the
+  indexer's, and a file it skipped is not in the corpus.
+
+- `kb index` now records when it wrote the manifest (`written_at`), which is the `as-of` every `fd`
+  answer reports. An index written by an older version has none; `fd` then measures dates from now
+  and says so.
+
+### Changed
+
+- A `--root` label containing `:` is now rejected when it is parsed. The per-directory map keys a
+  labelled root's directories `c:{label}:{rel}`, so a colon in the label made that key ambiguous.
+
 ## [0.5.10] — 2026-11-30
 
 ### Fixed

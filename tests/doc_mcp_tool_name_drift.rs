@@ -52,3 +52,35 @@ fn mcp_tools_table_does_not_claim_a_tool_that_does_not_exist() {
         .collect();
     assert!(violations.is_empty(), "\n{}", violations.join("\n"));
 }
+
+/// The other direction of the same guard.
+///
+/// The test above catches a table naming a tool nobody wrote. This one catches a tool nobody
+/// documented — the failure that actually happens, because adding a route is a code change and
+/// updating the table is a separate act of memory. A new tool that ships undocumented is
+/// invisible to every reader of `docs/mcp.md`, and the agent-facing description in the registry
+/// is no substitute: that one is read by models, this table by people deciding which profile to
+/// run.
+#[test]
+fn every_registry_tool_has_a_row_in_the_mcp_tools_table() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/mcp.md");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    let documented: HashSet<String> = extract_table_first_column(&text, "## Tools")
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+
+    let missing: Vec<&str> = catalog()
+        .iter()
+        .map(|m| m.name)
+        .filter(|name| !documented.contains(*name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{}'s `## Tools` table documents no row for: {} — add one row per tool, or remove the \
+         route from glossa::tools::registry::catalog()",
+        path.display(),
+        missing.join(", ")
+    );
+}
