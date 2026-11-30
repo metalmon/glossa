@@ -71,7 +71,7 @@ impl Extractor for PdfExtractor {
                 // whichever outline entry it falls under. A document with no outline yields an
                 // empty map, and every chunk below keeps the empty label it has always had.
                 let paths = crate::extract::pdf_outline::paths_by_ord(
-                    &crate::extract::pdf_outline::flatten_outline(&doc),
+                    &crate::extract::pdf_outline::flatten_outline(&doc, page_count),
                     page_count,
                 );
 

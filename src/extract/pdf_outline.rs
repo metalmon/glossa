@@ -9,6 +9,22 @@ use pdf_oxide::outline::{Destination, OutlineItem};
 use pdf_oxide::PdfDocument;
 use std::collections::BTreeMap;
 
+/// Deepest outline level walked. Beyond this a path addresses nothing a reader could use, and
+/// the tree comes from an untrusted file: `pdf_oxide` bounds the depth of the destination NAME
+/// tree (`NAME_TREE_MAX_DEPTH`) but not of the outline item tree, so a corrupt or crafted
+/// `/First` chain is as deep as it likes. The deepest outline measured on a real corpus is 6.
+const MAX_DEPTH: usize = 32;
+
+/// Longest title segment kept, in characters. Same reasoning: a title is file-controlled and
+/// unbounded, and each kept segment is cloned once per page it covers. The longest title measured
+/// on a real corpus is 118 characters, so this is a safety bound, not an editorial one.
+const MAX_TITLE_CHARS: usize = 512;
+
+/// Entries collected per page of the document. A page keeps exactly one path, so entries past a
+/// generous per-page budget cannot change the result — they can only cost memory. The widest real
+/// document measured 1.61 bookmarks per page.
+const MAX_MARKS_PER_PAGE: usize = 10;
+
 /// An outline entry that resolved to a page, carrying the title path from the root down to it.
 ///
 /// `page` is 1-BASED, like a chunk's ordinal. `pdf_oxide` reports 0-based page indices and
@@ -24,18 +40,27 @@ pub(crate) struct Bookmark {
 ///
 /// A document with no outline, or one whose outline cannot be read, yields an empty list: a PDF
 /// without bookmarks is the ordinary case, not an error.
-pub(crate) fn flatten_outline(doc: &PdfDocument) -> Vec<Bookmark> {
+/// `page_count` bounds how many entries are collected — see [`MAX_MARKS_PER_PAGE`].
+pub(crate) fn flatten_outline(doc: &PdfDocument, page_count: u32) -> Vec<Bookmark> {
     let Ok(Some(items)) = doc.get_outline() else {
         return Vec::new();
     };
+    let budget = (page_count as usize).saturating_mul(MAX_MARKS_PER_PAGE);
     let mut out = Vec::new();
-    walk(&items, &mut Vec::new(), &mut out);
+    walk(&items, &mut Vec::new(), &mut out, budget);
     out
 }
 
-fn walk(items: &[OutlineItem], path: &mut Vec<String>, out: &mut Vec<Bookmark>) {
+fn walk(items: &[OutlineItem], path: &mut Vec<String>, out: &mut Vec<Bookmark>, budget: usize) {
+    if path.len() >= MAX_DEPTH {
+        return;
+    }
     for item in items {
-        let title = item.title.trim();
+        if out.len() >= budget {
+            return;
+        }
+        let title: String = item.title.trim().chars().take(MAX_TITLE_CHARS).collect();
+        let title = title.as_str();
         // A blank title contributes no segment — neither to this entry nor to its descendants.
         let titled = !title.is_empty();
         if titled {
@@ -45,14 +70,15 @@ fn walk(items: &[OutlineItem], path: &mut Vec<String>, out: &mut Vec<Bookmark>) 
         // failed, so there is no page to attach to; the entry still lends its title to its
         // children. A named destination that DID resolve arrives here as `PageIndex`.
         if let Some(Destination::PageIndex(index)) = &item.dest {
-            if !path.is_empty() {
+            // A page index that does not fit an ordinal addresses no page of any real document.
+            if let (false, Ok(page)) = (path.is_empty(), u32::try_from(*index)) {
                 out.push(Bookmark {
-                    page: *index as u32 + 1,
+                    page: page + 1,
                     titles: path.clone(),
                 });
             }
         }
-        walk(&item.children, path, out);
+        walk(&item.children, path, out, budget);
         if titled {
             path.pop();
         }
@@ -92,6 +118,10 @@ mod tests {
         PdfDocument::from_bytes(bytes).expect("fixture must parse")
     }
 
+    /// Page count for fixtures whose exact total is irrelevant: it only sets the entry budget,
+    /// and these fixtures hold a handful of bookmarks.
+    const PAGES: u32 = 3;
+
     fn bm(page: u32, titles: &[&str]) -> Bookmark {
         Bookmark {
             page,
@@ -103,7 +133,7 @@ mod tests {
     fn flatten_converts_the_zero_based_page_index_exactly_once() {
         // A bookmark on the FIRST page is page 1 here and PageIndex(0) there.
         let d = doc(pdf_with_outline(3, &[Mark::at("Chapter 1", 0)], &[]));
-        assert_eq!(flatten_outline(&d), vec![bm(1, &["Chapter 1"])]);
+        assert_eq!(flatten_outline(&d, PAGES), vec![bm(1, &["Chapter 1"])]);
     }
 
     #[test]
@@ -114,7 +144,7 @@ mod tests {
             &[],
         ));
         assert_eq!(
-            flatten_outline(&d),
+            flatten_outline(&d, PAGES),
             vec![bm(1, &["A"]), bm(2, &["A", "A.1"])]
         );
     }
@@ -127,7 +157,7 @@ mod tests {
             &[Mark::new("A", Dest::None).with(vec![Mark::at("A.1", 1)])],
             &[],
         ));
-        assert_eq!(flatten_outline(&d), vec![bm(2, &["A", "A.1"])]);
+        assert_eq!(flatten_outline(&d, PAGES), vec![bm(2, &["A", "A.1"])]);
     }
 
     #[test]
@@ -139,7 +169,7 @@ mod tests {
             &[Mark::new("Chapter 1", Dest::Named("c1"))],
             &[("c1", 1)],
         ));
-        assert_eq!(flatten_outline(&d), vec![bm(2, &["Chapter 1"])]);
+        assert_eq!(flatten_outline(&d, PAGES), vec![bm(2, &["Chapter 1"])]);
     }
 
     #[test]
@@ -151,7 +181,7 @@ mod tests {
             &[Mark::new("Ghost", Dest::Named("nowhere"))],
             &[],
         ));
-        assert!(flatten_outline(&d).is_empty());
+        assert!(flatten_outline(&d, PAGES).is_empty());
     }
 
     #[test]
@@ -161,12 +191,12 @@ mod tests {
             &[Mark::at("   ", 0), Mark::at("Real", 1)],
             &[],
         ));
-        assert_eq!(flatten_outline(&d), vec![bm(2, &["Real"])]);
+        assert_eq!(flatten_outline(&d, PAGES), vec![bm(2, &["Real"])]);
     }
 
     #[test]
     fn no_outline_is_an_empty_vec_not_an_error() {
-        assert!(flatten_outline(&doc(pdf_with_outline(3, &[], &[]))).is_empty());
+        assert!(flatten_outline(&doc(pdf_with_outline(3, &[], &[])), 3).is_empty());
     }
 
     #[test]
@@ -230,6 +260,48 @@ mod tests {
         assert!(paths_by_ord(&[], 3).is_empty());
     }
 
+    /// Nests `depth` single-child bookmarks, every one of them pointing at page 1.
+    fn nested_chain(depth: usize) -> Mark {
+        let mut mark = Mark::at(format!("L{depth}"), 0);
+        for level in (1..depth).rev() {
+            mark = Mark::at(format!("L{level}"), 0).with(vec![mark]);
+        }
+        mark
+    }
+
+    #[test]
+    fn an_outline_deeper_than_the_cap_stops_descending() {
+        // An outline tree arrives from an untrusted file and `pdf_oxide` bounds neither its depth
+        // nor its cycles, so a crafted or corrupt one can hand us a chain thousands deep. Our own
+        // walk must not recurse into it, and a path that long addresses nothing anyway.
+        let d = doc(pdf_with_outline(1, &[nested_chain(MAX_DEPTH + 40)], &[]));
+        // A page budget wide enough that the DEPTH cap is what stops the walk.
+        let marks = flatten_outline(&d, 100);
+        assert_eq!(
+            marks.len(),
+            MAX_DEPTH,
+            "one entry per level walked, no more"
+        );
+        assert_eq!(marks.iter().map(|m| m.titles.len()).max(), Some(MAX_DEPTH));
+    }
+
+    #[test]
+    fn an_overlong_title_is_cut_to_the_cap() {
+        let d = doc(pdf_with_outline(1, &[Mark::at("t".repeat(5_000), 0)], &[]));
+        let marks = flatten_outline(&d, PAGES);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].titles[0].chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn far_more_bookmarks_than_pages_stop_being_collected() {
+        // One path is kept per covered page, so entries beyond a generous per-page budget can
+        // only cost memory. The widest real document measured 1.61 bookmarks per page.
+        let marks: Vec<Mark> = (0..200).map(|i| Mark::at(format!("B{i}"), 0)).collect();
+        let d = doc(pdf_with_outline(2, &marks, &[]));
+        assert_eq!(flatten_outline(&d, 2).len(), 2 * MAX_MARKS_PER_PAGE);
+    }
+
     /// Measures spec §8's three numbers over a real corpus with OUR reader, which is what gates
     /// the design: §1's 79% was measured with PyMuPDF's `get_toc`, and two parsers need not agree
     /// on the same files. A no-op unless `GLOSSA_OUTLINE_SCAN=<dir>` names a directory to walk.
@@ -279,7 +351,7 @@ mod tests {
                 docs += 1;
                 pages += page_count;
 
-                let marks = flatten_outline(&doc);
+                let marks = flatten_outline(&doc, page_count);
                 if marks.is_empty() {
                     continue;
                 }
@@ -339,22 +411,22 @@ pub(crate) mod fixture {
 
     /// One bookmark to write into a fixture, with its children.
     pub(crate) struct Mark {
-        title: &'static str,
+        title: String,
         dest: Dest,
         children: Vec<Mark>,
     }
 
     impl Mark {
-        pub(crate) fn new(title: &'static str, dest: Dest) -> Self {
+        pub(crate) fn new(title: impl Into<String>, dest: Dest) -> Self {
             Self {
-                title,
+                title: title.into(),
                 dest,
                 children: Vec::new(),
             }
         }
 
         /// A bookmark pointing directly at a 0-based page index.
-        pub(crate) fn at(title: &'static str, page: usize) -> Self {
+        pub(crate) fn at(title: impl Into<String>, page: usize) -> Self {
             Self::new(title, Dest::Page(page))
         }
 
