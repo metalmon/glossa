@@ -95,18 +95,35 @@ pub fn build_prompt(q: &Question, graph_on: bool) -> String {
 }
 
 /// Extract the answer after the last `ANSWER:` marker; if absent, the trimmed whole output.
+///
+/// The marker arrives dressed up. A model that writes markdown emits `**ANSWER:**` or
+/// `### ANSWER:`, and it puts the answer on the NEXT line as readily as on the marker's own. The
+/// first line after the marker is therefore not reliably the answer: for `**ANSWER:**\ntext` it is
+/// the marker's leftover `**`, and that reached the judge AS the final answer. Measured on one
+/// kb-notes run (a local 4B reader): 30 of 105 cases answered the literal string `**`, 29 of them
+/// judged wrong — the defect costs a weak or chatty model most of its score and leaves a strong
+/// one almost untouched, so it silently understates exactly the arms a local eval is run to
+/// compare.
+///
+/// So: the answer is the first line after the marker that carries something a reader would call
+/// content. A line of pure punctuation is the marker's own tail, not an answer.
 pub fn parse_answer(model_output: &str) -> String {
-    if let Some(idx) = model_output.rfind("ANSWER:") {
-        model_output[idx + "ANSWER:".len()..]
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    } else {
-        model_output.trim().to_string()
-    }
+    let Some(idx) = model_output.rfind("ANSWER:") else {
+        return model_output.trim().to_string();
+    };
+    model_output[idx + "ANSWER:".len()..]
+        .lines()
+        .map(str::trim)
+        .find(|line| line.chars().any(char::is_alphanumeric))
+        // Decoration the marker brought with it: the closing `**` of a bolded marker, a stray `:`,
+        // a code fence. `-` is deliberately NOT in either set — an answer that opens with a list
+        // bullet keeps it.
+        .map(|line| {
+            line.trim_start_matches(['*', '_', '`', '#', ':', ' ', '\t'])
+                .trim_end_matches(['*', '_', '`', '#', ' ', '\t'])
+        })
+        .unwrap_or("")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -132,6 +149,19 @@ mod tests {
         assert_eq!(parse_answer("thinking...\nANSWER: Bob Page\n"), "Bob Page");
         assert_eq!(parse_answer("ANSWER:  42 "), "42");
         assert_eq!(parse_answer("no marker here"), "no marker here");
+    }
+
+    /// A markdown-emitting reader bolds the marker and puts the answer on the next line. Taking
+    /// the marker's own line returned `**`, which went to the judge as the answer.
+    #[test]
+    fn parse_answer_reaches_past_a_dressed_up_marker() {
+        assert_eq!(parse_answer("**ANSWER:**\nBob Page"), "Bob Page");
+        assert_eq!(parse_answer("### ANSWER:\n\nBob Page\n"), "Bob Page");
+        assert_eq!(parse_answer("ANSWER:\n- Bob Page"), "- Bob Page");
+        // The marker's line still wins when it carries the answer itself.
+        assert_eq!(parse_answer("**ANSWER:** Bob Page\nnotes"), "Bob Page");
+        // Nothing but markup after the marker is an empty answer, not a fragment of one.
+        assert_eq!(parse_answer("ANSWER:\n**\n"), "");
     }
 
     #[test]
