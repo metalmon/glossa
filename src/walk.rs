@@ -49,12 +49,78 @@ pub(crate) fn configure_ignore(wb: &mut WalkBuilder, respect_ignore: bool) {
     wb.ignore_case_insensitive(true);
 }
 
+/// The file name, under `.glossa/`, of the type whitelist that used to be seeded into the corpus.
+pub const STATE_IGNORE_NAME: &str = "ignore";
+
+/// Compile the type whitelist that lives BESIDE the index (`<state_base>/.glossa/ignore`), with
+/// `root` as the root its patterns resolve against. `None` when there is no such file.
+///
+/// It lives there so that indexing writes nothing into the corpus — the surprise this replaced was
+/// `kb index` seeding a dotfile among someone's documents. The corpus's own `.ignore`/`.gitignore`
+/// is untouched and still applies, through the walk's standard filters, at higher precedence.
+///
+/// `root` is passed explicitly rather than inferred, and that is the whole reason this is a
+/// hand-built [`ignore::gitignore::Gitignore`] instead of `WalkBuilder::add_ignore`: that method
+/// builds its matcher against the process's CURRENT WORKING DIRECTORY
+/// (`ignore-0.4.31/src/walk.rs:790-799`), so an anchored pattern like `/vendor/` would mean
+/// something different depending on where `kb` was launched from. Rooting it at the file's own
+/// directory would be just as wrong in a quieter way: `/vendor/` would then address `.glossa/`.
+pub fn state_ignore(root: &Path, state_base: &Path) -> Option<ignore::gitignore::Gitignore> {
+    // A root that carries its own ignore file is governed by THAT file alone. Precedence between
+    // the two is not symmetric and cannot be made so here: the walker's standard filters run
+    // first, so a corpus-level IGNORE does beat this whitelist — but a corpus-level `!rule`
+    // survives the walker only to be dropped by our own `filter_entry` afterwards. Reachable, and
+    // it bit a real shape: in a multi-root corpus a fresh root seeds the SHARED file, and a second
+    // root with its own `.ignore` (which `seed_if_absent` correctly declines to overwrite) would
+    // then be type-whitelisted by a file written for its neighbour. Stepping aside restores what
+    // was promised — a root with its own ignore file keeps using it, and it still wins.
+    if root.join(".ignore").exists() || root.join(".gitignore").exists() {
+        return None;
+    }
+    let file = state_base.join(".glossa").join(STATE_IGNORE_NAME);
+    if !file.is_file() {
+        return None;
+    }
+    let mut b = ignore::gitignore::GitignoreBuilder::new(root);
+    // Case-insensitive for the SAME reason `configure_ignore` sets it on the walker, and it has to
+    // be said again here: that setting governs the ignore files the walker reads itself, not a
+    // matcher we build. Without this line `!*.pdf` stops re-including `REPORT.PDF`, `*` keeps it,
+    // and the file is never walked — the exact silent loss that cost a real corpus four
+    // certificates for years. Caught by `the_whitelist_stays_case_insensitive_after_the_move`.
+    let _ = b.case_insensitive(true);
+    // A malformed line is reported by `add`, and `build` still returns the globs that parsed. We
+    // keep those rather than dropping the whole file: a typo in one line should cost that line,
+    // not the entire type whitelist — losing the whitelist silently re-enables indexing binaries.
+    if let Some(e) = b.add(&file) {
+        eprintln!("ignore file {}: {e}", file.display());
+    }
+    match b.build() {
+        Ok(gi) => Some(gi),
+        Err(e) => {
+            eprintln!("ignore file {} is unusable: {e}", file.display());
+            None
+        }
+    }
+}
+
+/// Whether `path` is dropped by the state-dir whitelist. `None` matcher, or no matching rule, or a
+/// whitelist (`!`) rule all keep the entry — only an explicit ignore drops it, which is what makes
+/// the `*` + `!*.pdf` idiom include rather than exclude.
+pub(crate) fn state_ignored(
+    m: Option<&ignore::gitignore::Gitignore>,
+    path: &Path,
+    is_dir: bool,
+) -> bool {
+    m.is_some_and(|gi| gi.matched(path, is_dir).is_ignore())
+}
+
 /// Enumerate indexable files under `root` (gitignore-aware, skipping `.glossa` and OS/editor junk),
 /// calling `visit` for each file path.
 pub fn walk_files(
     root: &Path,
     glob: Option<&str>,
     respect_ignore: bool,
+    state: Option<&ignore::gitignore::Gitignore>,
     visit: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let matcher = match glob {
@@ -63,7 +129,17 @@ pub fn walk_files(
     };
     let mut wb = WalkBuilder::new(root);
     configure_ignore(&mut wb, respect_ignore);
-    wb.filter_entry(|e| e.file_name() != ".glossa" && !is_junk_file(e.file_name()));
+    // The state-dir whitelist is evaluated HERE rather than handed to `WalkBuilder`, so its
+    // patterns keep the corpus as their root — see `state_ignore`. Directories are offered to it
+    // too (`is_dir`), which is what lets `!*/` keep the walk descending under a `*` rule.
+    let state = state.cloned();
+    wb.filter_entry(move |e| {
+        if e.file_name() == ".glossa" || is_junk_file(e.file_name()) {
+            return false;
+        }
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        !state_ignored(state.as_ref(), e.path(), is_dir)
+    });
     // `WalkBuilder` does not promise an order: it hands back `read_dir` order, which is the
     // filesystem's. On ext4 that is a hash layout that depends on the order the files were
     // CREATED, so two fresh checkouts of the same tree can enumerate one directory differently —
@@ -110,9 +186,10 @@ pub fn collect_chunks(
     root: &Path,
     glob: Option<&str>,
     respect_ignore: bool,
+    state: Option<&ignore::gitignore::Gitignore>,
 ) -> anyhow::Result<Vec<Chunk>> {
     let mut all = Vec::new();
-    walk_files(root, glob, respect_ignore, &mut |path| {
+    walk_files(root, glob, respect_ignore, state, &mut |path| {
         crate::extract::extract_file(path, &mut |c| all.push(c))
     })?;
     Ok(all)
@@ -137,7 +214,7 @@ mod cover_tests {
         std::fs::write(dir.path().join("UPPER.MD"), b"# b\nbeta\n").unwrap();
 
         let mut seen: Vec<String> = Vec::new();
-        walk_files(dir.path(), None, true, &mut |p| {
+        walk_files(dir.path(), None, true, None, &mut |p| {
             seen.push(p.file_name().unwrap().to_string_lossy().into_owned());
             Ok(())
         })
@@ -157,7 +234,7 @@ mod cover_tests {
         std::fs::write(dir.path().join("b.json"), br#"{"key":"jsonvalue"}"#).unwrap();
         std::fs::write(dir.path().join("c.rs"), b"fn beta() {}").unwrap();
         std::fs::write(dir.path().join("d.png"), [0x89, b'P', 0x00, 0x01]).unwrap();
-        let chunks = collect_chunks(dir.path(), None, false).unwrap();
+        let chunks = collect_chunks(dir.path(), None, false, None).unwrap();
         let joined: String = chunks
             .iter()
             .map(|c| c.text.clone())
@@ -180,7 +257,7 @@ mod cover_tests {
         let missing = dir.path().join("no-such-corpus");
 
         let mut seen = 0usize;
-        walk_files(&missing, None, false, &mut |_| {
+        walk_files(&missing, None, false, None, &mut |_| {
             seen += 1;
             Ok(())
         })
@@ -200,7 +277,7 @@ mod cover_tests {
         std::fs::write(dir.path().join("._real.txt"), b"appledouble junk").unwrap();
 
         let mut seen: Vec<String> = Vec::new();
-        walk_files(dir.path(), None, false, &mut |p| {
+        walk_files(dir.path(), None, false, None, &mut |p| {
             seen.push(p.file_name().unwrap().to_string_lossy().into_owned());
             Ok(())
         })
@@ -219,5 +296,148 @@ mod cover_tests {
         ] {
             assert!(!seen.contains(&junk.to_string()), "junk indexed: {junk}");
         }
+    }
+}
+
+/// The type whitelist now lives beside the index, so `kb index` writes nothing into the corpus.
+/// These tests pin the three things that move with it: it still filters, it is rooted at the
+/// CORPUS (not at the state dir, and not at the process's working directory), and a corpus's own
+/// ignore file still decides.
+#[cfg(test)]
+mod state_ignore_tests {
+    use super::*;
+
+    fn corpus_and_state() -> (tempfile::TempDir, tempfile::TempDir) {
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
+    }
+
+    fn write_state_ignore(state: &Path, body: &str) {
+        let g = state.join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(g.join("ignore"), body).unwrap();
+    }
+
+    fn walked(root: &Path, state: &Path) -> Vec<String> {
+        let m = state_ignore(root, state);
+        let mut seen = Vec::new();
+        walk_files(root, None, true, m.as_ref(), &mut |p| {
+            seen.push(p.file_name().unwrap().to_string_lossy().into_owned());
+            Ok(())
+        })
+        .unwrap();
+        seen.sort();
+        seen
+    }
+
+    #[test]
+    fn the_whitelist_filters_from_the_state_dir() {
+        let (corpus, state) = corpus_and_state();
+        std::fs::write(corpus.path().join("a.md"), b"# a\nalpha\n").unwrap();
+        std::fs::write(corpus.path().join("setup.exe"), b"MZ binary").unwrap();
+        write_state_ignore(state.path(), crate::default_ignore::DEFAULT_IGNORE);
+
+        assert_eq!(walked(corpus.path(), state.path()), vec!["a.md"]);
+        assert!(
+            !corpus.path().join(".ignore").exists(),
+            "nothing was written into the corpus"
+        );
+    }
+
+    /// Rooted at the CORPUS. `WalkBuilder::add_ignore` would have rooted it at the process's
+    /// working directory (`ignore-0.4.31/src/walk.rs:790-799`), and a `Gitignore` built from the
+    /// file's own directory would root it at `.glossa/` — under either, an anchored pattern means
+    /// something the author did not write.
+    #[test]
+    fn an_anchored_pattern_anchors_to_the_corpus() {
+        let (corpus, state) = corpus_and_state();
+        std::fs::create_dir_all(corpus.path().join("vendor")).unwrap();
+        std::fs::write(corpus.path().join("vendor").join("x.md"), b"# x\n").unwrap();
+        std::fs::write(corpus.path().join("keep.md"), b"# k\n").unwrap();
+        write_state_ignore(state.path(), "/vendor/\n");
+
+        let m = state_ignore(corpus.path(), state.path()).expect("a file exists");
+        assert_eq!(m.path(), corpus.path(), "pattern root is the corpus");
+        assert_eq!(
+            walked(corpus.path(), state.path()),
+            vec!["keep.md"],
+            "an anchored pattern resolved against the corpus, so vendor/ is dropped"
+        );
+    }
+
+    /// `*` + `!*/` is the whole whitelist idiom: forget that directories must be re-included and
+    /// the walk never descends, which indexes NOTHING. A test that only counted skipped files
+    /// would call that a pass.
+    #[test]
+    fn directories_are_still_descended() {
+        let (corpus, state) = corpus_and_state();
+        std::fs::create_dir_all(corpus.path().join("deep").join("er")).unwrap();
+        std::fs::write(
+            corpus.path().join("deep").join("er").join("buried.md"),
+            b"# b\n",
+        )
+        .unwrap();
+        write_state_ignore(state.path(), crate::default_ignore::DEFAULT_IGNORE);
+
+        assert_eq!(walked(corpus.path(), state.path()), vec!["buried.md"]);
+    }
+
+    #[test]
+    fn the_whitelist_stays_case_insensitive_after_the_move() {
+        let (corpus, state) = corpus_and_state();
+        std::fs::write(corpus.path().join("REPORT.PDF"), b"%PDF-1.4\n").unwrap();
+        write_state_ignore(state.path(), crate::default_ignore::DEFAULT_IGNORE);
+
+        assert_eq!(
+            walked(corpus.path(), state.path()),
+            vec!["REPORT.PDF"],
+            "four certificates went missing from a real corpus on exactly this"
+        );
+    }
+
+    /// The corpus's own file is the user's, and it already had its say: the walk's standard
+    /// filters apply it before our matcher is consulted at all.
+    #[test]
+    fn a_corpus_ignore_file_still_decides() {
+        let (corpus, state) = corpus_and_state();
+        std::fs::write(corpus.path().join("secret.md"), b"# s\n").unwrap();
+        std::fs::write(corpus.path().join("public.md"), b"# p\n").unwrap();
+        std::fs::write(corpus.path().join(".ignore"), "secret.md\n").unwrap();
+        // A permissive state-dir file must not resurrect what the corpus excluded.
+        write_state_ignore(state.path(), "# nothing ignored here\n");
+
+        assert_eq!(walked(corpus.path(), state.path()), vec!["public.md"]);
+    }
+
+    #[test]
+    fn no_file_beside_the_index_is_no_filter() {
+        let (corpus, state) = corpus_and_state();
+        std::fs::write(corpus.path().join("anything.xyz"), b"data").unwrap();
+
+        assert!(state_ignore(corpus.path(), state.path()).is_none());
+        assert_eq!(walked(corpus.path(), state.path()), vec!["anything.xyz"]);
+    }
+
+    /// Finding from review: precedence between the two files is NOT symmetric. A corpus-level
+    /// ignore beats this whitelist (the walker's standard filters run first), but a corpus-level
+    /// `!rule` survived the walker only to be dropped by our own `filter_entry`. The shape that
+    /// bit: a multi-root corpus where a fresh root seeds the SHARED whitelist and a second root
+    /// with its own `.ignore` gets governed by a file written for its neighbour.
+    #[test]
+    fn a_root_with_its_own_ignore_file_is_not_governed_by_the_shared_whitelist() {
+        let (corpus, state) = corpus_and_state();
+        // The corpus re-includes a type the shared whitelist knows nothing about.
+        std::fs::write(corpus.path().join(".ignore"), "*\n!*/\n!*.weird\n").unwrap();
+        std::fs::write(corpus.path().join("kept.weird"), b"data").unwrap();
+        write_state_ignore(state.path(), crate::default_ignore::DEFAULT_IGNORE);
+
+        assert!(
+            state_ignore(corpus.path(), state.path()).is_none(),
+            "a root with its own file steps out of the shared whitelist entirely"
+        );
+        assert_eq!(
+            walked(corpus.path(), state.path()),
+            vec!["kept.weird"],
+            "its own `!rule` decides, as it did before the whitelist moved"
+        );
     }
 }

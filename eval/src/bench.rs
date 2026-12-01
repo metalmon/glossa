@@ -64,12 +64,20 @@ pub const PLANTED_TOKENS: [&str; 4] = ["zylathon", "qorvex", "brimtalve", "dunmo
 /// Write a generated Markdown corpus at `dest`.
 ///
 /// Markdown on purpose: it is the cheapest extractor in the tree, so the numbers reflect dispatch,
-/// chunking and indexing rather than one format's parser. A `.ignore` is seeded from the real
-/// `DEFAULT_IGNORE` so the walk behaves as it does on a customer corpus.
+/// chunking and indexing rather than one format's parser. The whitelist is seeded from the real
+/// `DEFAULT_IGNORE`, in the place a real corpus now keeps it — `<state>/.glossa/ignore`, which for
+/// this co-located corpus is inside `dest`. Seeded at the corpus ROOT instead, the bench would
+/// measure the WALKER's own ignore handling rather than the matcher glossa actually compiles, and
+/// quietly stop representing a customer corpus the day that matcher got slower.
 pub fn generate_corpus(dest: &Path, spec: &CorpusSpec) -> Result<CorpusStats> {
     std::fs::create_dir_all(dest).with_context(|| format!("create {}", dest.display()))?;
-    std::fs::write(dest.join(".ignore"), glossa::default_ignore::DEFAULT_IGNORE)
-        .context("seed .ignore")?;
+    let g = dest.join(".glossa");
+    std::fs::create_dir_all(&g).with_context(|| format!("create {}", g.display()))?;
+    std::fs::write(
+        g.join(glossa::walk::STATE_IGNORE_NAME),
+        glossa::default_ignore::DEFAULT_IGNORE,
+    )
+    .context("seed the type whitelist")?;
 
     // ChaCha8, not StdRng (which this repo uses elsewhere): StdRng's algorithm may change between
     // `rand` major versions, and this corpus must stay byte-identical across phases that may
@@ -1009,7 +1017,7 @@ fn read_refs(corpus: &Path, n: usize) -> Vec<String> {
 /// Largest walked file, which is what the size ladder exists to surface.
 fn largest_file(corpus: &Path) -> Option<u64> {
     let mut largest = 0u64;
-    let _ = glossa::walk::walk_files(corpus, None, true, &mut |p| {
+    let _ = glossa::walk::walk_files(corpus, None, true, None, &mut |p| {
         if let Ok(m) = std::fs::metadata(p) {
             largest = largest.max(m.len());
         }
@@ -1134,7 +1142,19 @@ mod tests {
             "size ladder must reach 16 MiB, got {}",
             st.largest
         );
-        assert!(d.path().join(".ignore").exists());
+        // Where a real corpus keeps it now, which is what makes the bench measure the matcher
+        // glossa compiles rather than the walker's own handling of a corpus-level file.
+        assert!(
+            d.path()
+                .join(".glossa")
+                .join(glossa::walk::STATE_IGNORE_NAME)
+                .exists(),
+            "the whitelist is seeded beside the index"
+        );
+        assert!(
+            !d.path().join(".ignore").exists(),
+            "and not among the documents"
+        );
     }
 
     #[test]

@@ -222,9 +222,13 @@ integration lands — see the scorecard.
 
 ## Indexing hygiene
 
-- On a corpus with no ignore file, `kb index` seeds a default `.ignore` that **whitelists** the file
+- On a corpus with no ignore file, `kb index` seeds a default whitelist BESIDE THE INDEX, at
+  `<state>/.glossa/ignore` — your documents are not written to. With the default co-located state
+  directory that path sits inside the corpus folder, but inside the `.glossa` directory glossa
+  already owns and already skips. It **whitelists** the file
   types glossa can extract (documents, images, common text/code). Installers, archives and temp
-  files are not read. Edit the file to tune it; an existing `.ignore`/`.gitignore` is never touched.
+  files are not read. Edit the file to tune it; a corpus that carries its own `.ignore`/`.gitignore`
+  keeps it, is never touched, and gets no second whitelist beside the index.
   **The seeded list is frozen at seed time** — a corpus seeded on an older release never gets a type
   a later release learns to extract, on any later binary, including `kb index --force`: the file is
   dropped by `*` before any extractor is asked, with no error. Add the line by hand (`!*.rtf`, say)

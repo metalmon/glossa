@@ -4,7 +4,7 @@ use std::path::Path;
 #[test]
 fn collects_chunks_across_office_and_pdf_fixtures() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let chunks = collect_chunks(&fixtures, None, true).unwrap();
+    let chunks = collect_chunks(&fixtures, None, true, None).unwrap();
     assert!(
         chunks.iter().any(|c| c.file_type == "docx"),
         "no docx chunks"
@@ -19,7 +19,7 @@ fn collects_chunks_across_office_and_pdf_fixtures() {
 #[test]
 fn collects_ooxml_chart_chunks() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let chunks = collect_chunks(&fixtures, None, true).unwrap();
+    let chunks = collect_chunks(&fixtures, None, true, None).unwrap();
     // a chart chunk from one of the sample_chart.* fixtures
     assert!(
         chunks
@@ -42,7 +42,7 @@ fn collects_ooxml_chart_chunks() {
 #[test]
 fn collects_odf_chunks() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let chunks = collect_chunks(&fixtures, None, true).unwrap();
+    let chunks = collect_chunks(&fixtures, None, true, None).unwrap();
     assert!(chunks.iter().any(|c| c.file_type == "odt"), "no odt chunks");
     assert!(
         chunks
@@ -55,7 +55,7 @@ fn collects_odf_chunks() {
 #[test]
 fn collects_odf_chart_chunks() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let chunks = collect_chunks(&fixtures, None, true).unwrap();
+    let chunks = collect_chunks(&fixtures, None, true, None).unwrap();
     // The kinds of ods chart this collects: a local-table chart with nothing in the body
     // referencing it (sample_chart.ods, an orphan), a ref-only chart resolved against the sheet's
     // own cells (sample_chart_ref.ods), and an anchored one whose in-body <draw:object> gives the

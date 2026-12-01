@@ -255,6 +255,11 @@ enum Cmd {
     },
     /// Update the index. No flags: incremental over the whole corpus. --force: full rebuild.
     /// --file <rel>: reindex just that one document (picks up an in-place edit).
+    ///
+    /// Which file TYPES get indexed is decided by a whitelist seeded once at
+    /// `<state>/.glossa/ignore` — edit that file to add a type (`!*.myext`) or drop one. A corpus
+    /// that has its own `.ignore`/`.gitignore` is governed by that instead. Nothing is written
+    /// among your documents.
     Index {
         /// Knowledge-base directory (default: nearest indexed root, else the current dir).
         path: Option<PathBuf>,
@@ -1837,7 +1842,15 @@ fn main() -> anyhow::Result<()> {
                     fixed,
                 };
                 let re = compile(&pattern, &opts)?;
-                let chunks = collect_chunks(&rr.root, glob.as_deref(), !no_ignore)?;
+                // `--no-ignore` must bypass the type whitelist too, or it stops meaning what it
+                // says. It used to work by accident: the whitelist lived in the corpus's own
+                // `.ignore`, which `standard_filters(false)` skips. Now that we evaluate the file
+                // ourselves, the bypass has to be explicit — otherwise `--scan --no-ignore` over
+                // `setup.exe` returns nothing, which is the opposite of the flag's documented job.
+                let state = (!no_ignore)
+                    .then(|| glossa::walk::state_ignore(&rr.root, &rr.state_base))
+                    .flatten();
+                let chunks = collect_chunks(&rr.root, glob.as_deref(), !no_ignore, state.as_ref())?;
                 for h in search_chunks(&chunks, &re, limit) {
                     let p = h.doc_path.display().to_string();
                     // Omit the location when empty; the record below carries the chunk ordinal,
@@ -2130,9 +2143,13 @@ fn main() -> anyhow::Result<()> {
                     glossa::ontology_templates::Written::Overwritten => unreachable!("force=false"),
                 }
             }
-            // Seed a default whitelist `.ignore` on a corpus that has none, so a first index doesn't
-            // slurp installers/archives/temp files as text. Never clobbers an existing ignore setup.
-            // Per ROOT, not just the primary one: the whitelist is what keeps the walk off binaries,
+            // Seed a default type whitelist BESIDE THE INDEX (`<state>/.glossa/ignore`) when no
+            // ignore file governs the corpus yet, so a first index doesn't slurp
+            // installers/archives/temp files as text. Never clobbers an existing ignore setup, and
+            // never writes among the documents — that dotfile in the corpus root was the surprise
+            // this replaced.
+            // Still looped per ROOT, not just the primary one: the whitelist is what keeps the
+            // walk off binaries,
             // and a multi-root corpus used to seed only `rr.root`, silently leaving every other root
             // — typically the big shared one — walking everything. A root that cannot be written
             // (a share mounted read-only) says so once: it still indexes, just without the filter.
@@ -2142,21 +2159,25 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     format!("{}={}", r.label, r.path.display())
                 };
-                match glossa::default_ignore::seed_if_absent(&r.path) {
+                match glossa::default_ignore::seed_if_absent(&r.path, &rr.state_base) {
                     Some(p) => eprintln!(
-                        "wrote default {} (whitelist of supported types) — edit it to tune what's indexed",
+                        "wrote default {} (whitelist of supported types) — edit it to tune what's \
+                         indexed; your documents are not written to",
                         p.display()
                     ),
-                    None if !r.path.join(".ignore").exists()
-                        && !r.path.join(".gitignore").exists() =>
-                    {
+                    // Nothing to say when a whitelist already governs this root, wherever it
+                    // lives: the corpus's own file, or the shared one beside the index that an
+                    // earlier root in this same loop just seeded.
+                    None if r.path.join(".ignore").exists()
+                        || r.path.join(".gitignore").exists()
+                        || glossa::walk::state_ignore(&r.path, &rr.state_base).is_some() => {}
+                    None => {
                         glossa::cli_fmt::note(&format!(
-                            "no .ignore could be written under {named} (read-only root?) — that \
-                             root is indexed WITHOUT the default type whitelist; add one from a \
-                             host that can write there to tune what gets indexed"
+                            "no type whitelist could be written beside the index for {named} — \
+                             that root is indexed WITHOUT it, so every file type is read as text; \
+                             check that the state directory is writable"
                         ));
                     }
-                    None => {}
                 }
             }
             let stats = glossa::index::store::index_dir_at(&rr.roots, &rr.state_base, force)?;
