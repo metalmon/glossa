@@ -3045,6 +3045,14 @@ fn scan_scoped_delta_at(
     // 10 (D1): the check sits BETWEEN iterations (before resolving/scanning the next dir), never
     // mid-dir, so a dir is either fully scanned or not touched at all this pass.
     let mut scanned_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // One compiled whitelist per ROOT, not per changed directory. The file is ~90 globs and this
+    // loop runs once per directory a freshen found changed, so compiling it inside was re-parsing
+    // the same file dozens of times for nothing. Keyed by label, which is what `resolve_dir_key`
+    // hands back.
+    let mut state_by_label: std::collections::HashMap<
+        String,
+        Option<ignore::gitignore::Gitignore>,
+    > = std::collections::HashMap::new();
     for key in changed.iter().chain(added.iter()) {
         if let Some(dl) = deadline {
             if std::time::Instant::now() >= dl {
@@ -3063,7 +3071,9 @@ fn scan_scoped_delta_at(
             .find(|r| r.label == label)
             .map(|r| abs_root(&r.path))
             .unwrap_or_else(|| abs_root(&roots[0].path));
-        let state = crate::walk::state_ignore(&root_abs, state_base);
+        let state = state_by_label
+            .entry(label.clone())
+            .or_insert_with(|| crate::walk::state_ignore(&root_abs, state_base));
         scan_dir_delta_into(
             &dir_abs,
             &label,

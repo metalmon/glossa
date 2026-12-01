@@ -255,6 +255,11 @@ enum Cmd {
     },
     /// Update the index. No flags: incremental over the whole corpus. --force: full rebuild.
     /// --file <rel>: reindex just that one document (picks up an in-place edit).
+    ///
+    /// Which file TYPES get indexed is decided by a whitelist seeded once at
+    /// `<state>/.glossa/ignore` — edit that file to add a type (`!*.myext`) or drop one. A corpus
+    /// that has its own `.ignore`/`.gitignore` is governed by that instead. Nothing is written
+    /// among your documents.
     Index {
         /// Knowledge-base directory (default: nearest indexed root, else the current dir).
         path: Option<PathBuf>,
