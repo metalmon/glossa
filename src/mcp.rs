@@ -418,9 +418,10 @@ impl GlossaServer {
     /// (`format!("{tool}:{args_json}")` or equivalent), `ids` the result-ids it surfaced. Only
     /// the retrieval tools (`is_retrieval_tool`) should call this.
     ///
-    /// `ResultRender::Full` passes `body` through unchanged; `ReplaceWith` drops the (redundant)
-    /// body entirely and returns just the neutral marker — the context-bloat fix for an exact
-    /// repeat or a fully-drained plateau; `OnlyNew` appends the marker to `body` (a filtered
+    /// `ResultRender::Full` passes `body` through unchanged; `ReplaceWith` puts the steer FIRST
+    /// and keeps the body after it — a redundant repeat costs a sentence of advice, never the
+    /// results, because a pooled connection cannot tell one agent's loop from another agent's
+    /// identical question; `OnlyNew` appends the marker to `body` (a filtered
     /// re-render is only wired for `search`, which has per-hit ids to filter by — see `search`'s
     /// handler; every other retrieval tool renders a single opaque string with no clean
     /// per-id split, so it falls back to appending here too).
@@ -448,11 +449,26 @@ impl GlossaServer {
             // (already-seen) body. Repeat → next-best-action fan-out; Streak → the unproductive
             // steer; a drained Plateau stays the neutral observation marker. Both surfaces call the
             // same `crate::tools::recovery`, so a reader sees identical feedback in eval and prod.
-            ResultRender::ReplaceWith { marker } => match outcome.kind {
-                Some(SignalKind::Repeat) => self.repeat_recovery(tool, nba_term),
-                Some(SignalKind::Streak) => crate::tools::recovery::unproductive_steer(tool),
-                _ => marker,
-            },
+            // The steer LEADS the body; it never replaces it. Replacing was wrong for the way
+            // these servers are actually used: an MCP connection is pooled per agent alias, so two
+            // subagents sampling the SAME task share one stdio process and one tracker — and
+            // sampling for reliability means the second sample must see the same corpus as the
+            // first. With the body dropped, the second subagent received a recovery message
+            // instead of results and the sample was void. The protocol offers no caller identity
+            // to separate them by, so nothing here can tell "this agent is looping" from "another
+            // agent asked the same good question".
+            //
+            // Leading with the steer keeps the pressure that mattered for a weak model — it reads
+            // the advice before the results — while the cost of a wrong guess drops from "lost the
+            // search results" to "read one unnecessary sentence".
+            ResultRender::ReplaceWith { marker } => {
+                let steer = match outcome.kind {
+                    Some(SignalKind::Repeat) => self.repeat_recovery(tool, nba_term),
+                    Some(SignalKind::Streak) => crate::tools::recovery::unproductive_steer(tool),
+                    _ => marker,
+                };
+                format!("{steer}\n\n{body}")
+            }
         }
     }
 
@@ -3799,13 +3815,25 @@ mod tests {
 
         // A governed exact-repeat gets the shared recovery response (same as the eval loop): a
         // next-best-action fan-out across the complementary tools, or — when nothing complementary
-        // comes back on this tiny corpus — the neutral repeat nudge. Either way the redundant body
-        // is dropped and the reader is pushed off the dead query.
+        // comes back on this tiny corpus — the neutral repeat nudge. It LEADS the body and no
+        // longer replaces it.
+        //
+        // This assertion used to require the body to be ABSENT, which was a deliberate
+        // context-bloat fix. It was overturned by how these servers are deployed: an MCP
+        // connection is pooled per agent alias, so two subagents sampling the same task share one
+        // process and one tracker, and the second sample read a recovery message instead of
+        // results. The protocol carries no caller identity to tell a loop from an identical good
+        // question, so the body has to survive; the steer going first keeps the pressure on a weak
+        // model.
         let out2 = srv.search(Parameters(mk())).await.unwrap();
         let text2 = format!("{out2:?}");
         assert!(
-            text2.contains("already called") && !text2.contains("alpha content here"),
-            "an exact-repeat search must return the recovery response, not the re-dumped body: {text2}"
+            text2.contains("already called"),
+            "an exact-repeat search must carry the recovery response: {text2}"
+        );
+        assert!(
+            text2.contains("alpha content here"),
+            "and must still carry the results, or a second sample is a lost sample: {text2}"
         );
     }
 
@@ -5266,5 +5294,78 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
             "z.pdf"
         );
         assert_eq!(edges.len(), 3, "relink deletes nothing here");
+    }
+
+    /// The sampling case, which is why the steer no longer replaces the body. An MCP connection is
+    /// pooled per agent alias, so two subagents given the SAME task share one stdio process and
+    /// one signal tracker; the second one's identical query reads as a repeat. Sampling for
+    /// reliability only means anything if the second sample sees the same corpus as the first, so
+    /// the results must survive — the advice rides in front of them.
+    #[test]
+    fn a_repeat_leads_with_the_steer_and_still_returns_the_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = GlossaServer::new_for_test(
+            dir.path().to_path_buf(),
+            Profile::Reader,
+            false,
+            ServerFlags {
+                dedup: true,
+                ..ServerFlags::default()
+            },
+        );
+        let body = "a.md#1 · Intro · the valve is closed before service";
+        let ids = vec!["a.md#1".to_string()];
+
+        let first = s.apply_signals(
+            "search",
+            "search:valve",
+            ids.clone(),
+            false,
+            None,
+            body.into(),
+        );
+        assert_eq!(first, body, "nothing to say about a first call");
+
+        let second = s.apply_signals("search", "search:valve", ids, false, None, body.into());
+
+        assert!(
+            second.contains(body),
+            "the results are still there — a second sample is not a lost sample: {second}"
+        );
+        assert!(
+            second.len() > body.len(),
+            "and the steer was added, not swapped in: {second}"
+        );
+        assert!(
+            !second.starts_with(body),
+            "the steer leads, so a weak model reads it before the results: {second}"
+        );
+    }
+
+    /// With `--dedup` off (the default) the tracker is never consulted at all, so no agent can
+    /// affect another's results through it.
+    #[test]
+    fn with_dedup_off_a_repeat_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = GlossaServer::new_for_test(
+            dir.path().to_path_buf(),
+            Profile::Reader,
+            false,
+            ServerFlags::default(),
+        );
+        let body = "a.md#1 · Intro · the valve is closed before service";
+        let ids = vec!["a.md#1".to_string()];
+
+        for _ in 0..3 {
+            let out = s.apply_signals(
+                "search",
+                "search:valve",
+                ids.clone(),
+                false,
+                None,
+                body.into(),
+            );
+            assert_eq!(out, body);
+        }
     }
 }
