@@ -1009,7 +1009,7 @@ fn read_refs(corpus: &Path, n: usize) -> Vec<String> {
 /// Largest walked file, which is what the size ladder exists to surface.
 fn largest_file(corpus: &Path) -> Option<u64> {
     let mut largest = 0u64;
-    let _ = glossa::walk::walk_files(corpus, None, true, &mut |p| {
+    let _ = glossa::walk::walk_files(corpus, None, true, None, &mut |p| {
         if let Ok(m) = std::fs::metadata(p) {
             largest = largest.max(m.len());
         }

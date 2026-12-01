@@ -2143,21 +2143,25 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     format!("{}={}", r.label, r.path.display())
                 };
-                match glossa::default_ignore::seed_if_absent(&r.path) {
+                match glossa::default_ignore::seed_if_absent(&r.path, &rr.state_base) {
                     Some(p) => eprintln!(
-                        "wrote default {} (whitelist of supported types) — edit it to tune what's indexed",
+                        "wrote default {} (whitelist of supported types) — edit it to tune what's \
+                         indexed; nothing is written into the corpus itself",
                         p.display()
                     ),
-                    None if !r.path.join(".ignore").exists()
-                        && !r.path.join(".gitignore").exists() =>
-                    {
+                    // Nothing to say when a whitelist already governs this root, wherever it
+                    // lives: the corpus's own file, or the shared one beside the index that an
+                    // earlier root in this same loop just seeded.
+                    None if r.path.join(".ignore").exists()
+                        || r.path.join(".gitignore").exists()
+                        || glossa::walk::state_ignore(&r.path, &rr.state_base).is_some() => {}
+                    None => {
                         glossa::cli_fmt::note(&format!(
-                            "no .ignore could be written under {named} (read-only root?) — that \
-                             root is indexed WITHOUT the default type whitelist; add one from a \
-                             host that can write there to tune what gets indexed"
+                            "no type whitelist could be written beside the index for {named} — \
+                             that root is indexed WITHOUT it, so every file type is read as text; \
+                             check that the state directory is writable"
                         ));
                     }
-                    None => {}
                 }
             }
             let stats = glossa::index::store::index_dir_at(&rr.roots, &rr.state_base, force)?;

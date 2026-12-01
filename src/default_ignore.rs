@@ -90,18 +90,31 @@ pub const DEFAULT_IGNORE: &str = "\
 !*.swift
 ";
 
-/// Write the default whitelist `.ignore` at `root`, but ONLY when the corpus has no ignore file of
-/// its own (`.ignore` or `.gitignore`) — never clobber a user's existing setup. Returns the written
-/// path, or `None` if one already existed (or the write failed). Idempotent: a second call is a
-/// no-op once `.ignore` exists.
-pub fn seed_if_absent(root: &Path) -> Option<PathBuf> {
-    let dot_ignore = root.join(".ignore");
-    let git_ignore = root.join(".gitignore");
-    if dot_ignore.exists() || git_ignore.exists() {
+/// Write the default whitelist BESIDE THE INDEX (`<state_base>/.glossa/ignore`), but ONLY when
+/// neither it nor an ignore file of the corpus's own (`.ignore`/`.gitignore`) exists. Returns the
+/// written path, or `None` when one already existed or the write failed. Idempotent.
+///
+/// It goes in the state dir because indexing has no business writing into someone's documents —
+/// a dotfile appearing among their files is the surprise this removed, and "glossa only reads your
+/// corpus" should hold for every command rather than for the reader alone. An existing
+/// corpus-level file is still honoured by the walk at higher precedence
+/// (`crate::walk::state_ignore`), so nobody has to move anything they already tuned, and a corpus
+/// that has one gets no second competing whitelist here.
+///
+/// `.glossa/` is per STATE BASE, so a multi-root corpus shares one file. That is the right shape
+/// for a list of TYPES; a root that needs its own exclusions keeps using its own `.ignore`.
+pub fn seed_if_absent(root: &Path, state_base: &Path) -> Option<PathBuf> {
+    if root.join(".ignore").exists() || root.join(".gitignore").exists() {
         return None;
     }
-    std::fs::write(&dot_ignore, DEFAULT_IGNORE).ok()?;
-    Some(dot_ignore)
+    let dir = state_base.join(".glossa");
+    let target = dir.join(crate::walk::STATE_IGNORE_NAME);
+    if target.exists() {
+        return None;
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::write(&target, DEFAULT_IGNORE).ok()?;
+    Some(target)
 }
 
 #[cfg(test)]
@@ -111,8 +124,9 @@ mod tests {
     #[test]
     fn seeds_a_whitelist_ignore_when_none_present() {
         let d = tempfile::tempdir().unwrap();
-        let p = seed_if_absent(d.path()).expect("seeds when no ignore file exists");
-        assert_eq!(p, d.path().join(".ignore"));
+        let state = tempfile::tempdir().unwrap();
+        let p = seed_if_absent(d.path(), state.path()).expect("seeds when no ignore file exists");
+        assert_eq!(p, state.path().join(".glossa").join("ignore"));
         let content = std::fs::read_to_string(&p).unwrap();
         // The gitignore-whitelist idiom must be intact.
         assert!(content.contains("\n*\n"), "ignores everything first");
@@ -150,26 +164,112 @@ mod tests {
     #[test]
     fn is_idempotent_and_never_clobbers_existing() {
         let d = tempfile::tempdir().unwrap();
-        seed_if_absent(d.path()).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let seeded = seed_if_absent(d.path(), state.path()).unwrap();
         // Second call is a no-op — the file already exists.
-        assert!(seed_if_absent(d.path()).is_none());
-        // A user edit must survive a later seed attempt.
-        std::fs::write(d.path().join(".ignore"), "*\n!*.pdf\n").unwrap();
-        assert!(seed_if_absent(d.path()).is_none());
-        assert_eq!(
-            std::fs::read_to_string(d.path().join(".ignore")).unwrap(),
-            "*\n!*.pdf\n"
+        assert!(seed_if_absent(d.path(), state.path()).is_none());
+        // A user edit must survive a later seed attempt, wherever they made it.
+        std::fs::write(&seeded, "*\n!*.pdf\n").unwrap();
+        assert!(seed_if_absent(d.path(), state.path()).is_none());
+        assert_eq!(std::fs::read_to_string(&seeded).unwrap(), "*\n!*.pdf\n");
+    }
+
+    /// Seeding writes BESIDE the index now: `kb index` must leave the corpus exactly as it found
+    /// it. That is the whole point — a dotfile appearing among someone's documents is the surprise
+    /// this removes, and "we only read your files" should be true of every command.
+    #[test]
+    fn seeds_beside_the_index_and_leaves_the_corpus_untouched() {
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), b"# a\n").unwrap();
+
+        let p = seed_if_absent(corpus.path(), state.path()).expect("seeds when nothing exists");
+
+        assert_eq!(p, state.path().join(".glossa").join("ignore"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), DEFAULT_IGNORE);
+        assert!(
+            !corpus.path().join(".ignore").exists(),
+            "the corpus was not written to"
         );
+        let left: Vec<String> = std::fs::read_dir(corpus.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["a.md"], "nothing new appeared in the corpus");
     }
 
     #[test]
-    fn does_not_seed_when_a_gitignore_exists() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(".gitignore"), "target/\n").unwrap();
+    fn seeding_is_idempotent_beside_the_index() {
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        assert!(seed_if_absent(corpus.path(), state.path()).is_some());
         assert!(
-            seed_if_absent(d.path()).is_none(),
-            "respects an existing .gitignore"
+            seed_if_absent(corpus.path(), state.path()).is_none(),
+            "a second index must not rewrite a file the operator may have edited"
         );
-        assert!(!d.path().join(".ignore").exists());
+    }
+
+    /// A corpus that already carries its own ignore file keeps it and gets NO competing second
+    /// file beside the index. Two whitelists for one corpus is a configuration nobody asked for.
+    #[test]
+    fn an_existing_corpus_ignore_file_suppresses_seeding() {
+        for name in [".ignore", ".gitignore"] {
+            let corpus = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            std::fs::write(corpus.path().join(name), "*.tmp\n").unwrap();
+
+            assert!(
+                seed_if_absent(corpus.path(), state.path()).is_none(),
+                "{name} in the corpus must suppress seeding"
+            );
+            assert!(
+                !state.path().join(".glossa").join("ignore").exists(),
+                "and must not produce a second whitelist beside the index"
+            );
+        }
+    }
+
+    /// The case this change improves rather than merely tidies: a corpus on a read-only share used
+    /// to get no whitelist at all, so the first index walked every installer and archive in it.
+    /// The state dir is ours and is writable, so now it gets one.
+    #[test]
+    fn a_read_only_corpus_still_gets_a_whitelist_beside_the_index() {
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut perms = std::fs::metadata(corpus.path()).unwrap().permissions();
+        perms.set_readonly(true);
+        // Best effort: on some filesystems a directory cannot be made read-only for the owner. The
+        // assertion below does not depend on it — seeding never touches the corpus either way.
+        let _ = std::fs::set_permissions(corpus.path(), perms);
+
+        let p = seed_if_absent(corpus.path(), state.path());
+
+        assert!(
+            p.is_some(),
+            "the whitelist lands in the state dir regardless"
+        );
+        let mut perms = std::fs::metadata(corpus.path()).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(corpus.path(), perms);
+    }
+
+    /// Multi-root: `.glossa/` is per state base, so N per-root files collapse into one shared
+    /// whitelist. For a list of TYPES that is right, and a root that needs its own still has one —
+    /// its corpus-level `.ignore`, which the walk honours at higher precedence.
+    #[test]
+    fn a_second_root_shares_the_one_whitelist() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+
+        let first = seed_if_absent(a.path(), state.path()).expect("first root seeds");
+        let second = seed_if_absent(b.path(), state.path());
+
+        assert!(
+            second.is_none(),
+            "the second root finds the shared whitelist already there, and does not rewrite it"
+        );
+        assert_eq!(first, state.path().join(".glossa").join("ignore"));
     }
 }
