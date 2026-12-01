@@ -334,6 +334,19 @@ pub fn resolve_reranker(cfg: &RerankConfig) -> Option<Box<dyn Reranker>> {
         return None;
     }
     let dir = cfg.model_dir.as_ref()?;
+    // Must run before anything touches `ort` — the same pre-check the NLI gate makes, and for the
+    // same reason: a dylib path that names nothing panics inside `ort`'s lazy init and the next
+    // touch aborts, which would take `kb search` down instead of merely costing it the reranker.
+    // Fail open to BM25 order, which is what every other reranker load failure does here.
+    if let Some(bad) = crate::gate::ort_dylib_unavailable() {
+        eprintln!(
+            "[rerank] ORT_DYLIB_PATH names a file that does not exist ({}) and no ONNX Runtime \
+             sits beside the binary; skipping the reranker rather than risking the process — \
+             results keep their lexical order",
+            bad.display()
+        );
+        return None;
+    }
     match glossa_nli::InProcessReranker::load(
         dir,
         &cfg.execution_providers,

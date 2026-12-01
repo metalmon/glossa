@@ -322,10 +322,16 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides) -> Result<()> {
         .as_ref()
         .is_some_and(|d| model_weights_present(d) && d.join("tokenizer.json").is_file());
 
+    let scorer = glossa::gate::resolve_scorer(&cfg);
+
+    // Read the variable AFTER resolving the scorer, never before: resolving repairs a value that
+    // names nothing by repointing it at the runtime beside the binary
+    // (`glossa::gate::ort_dylib_unavailable`). Read first, the report says `(MISSING)` about a path
+    // nothing is using while the scorer sits there loaded — an operator chasing that spends their
+    // time on a problem that is already solved.
     let dylib_path = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
     let dylib_set = dylib_path.as_ref().is_some_and(|p| p.exists());
 
-    let scorer = glossa::gate::resolve_scorer(&cfg);
     let scorer_built = scorer.is_some();
     let probe = match &scorer {
         None => Probe::NotRun,
@@ -470,27 +476,42 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides) -> Result<()> {
         feature = "nli-burn-cpu",
     ))]
     if let Some(md) = cfg.model_dir.as_ref().filter(|d| model_weights_present(d)) {
-        match glossa_nli::probe_gpu_ep(
-            md,
-            cfg.entail_index,
-            &cfg.execution_providers,
-            cfg.execution_provider_device,
-            cfg.execution_provider_mem_limit_mb,
-        ) {
-            Ok(Some(ep)) => println!("ep_active      = {ep} (initialized)"),
-            Ok(None) => println!("ep_active      = cpu (no GPU EP configured)"),
-            Err(e) => {
-                // On failure the probe can't return the EP name, so label it from the requested
-                // provider list (first non-cpu entry) to match "cuda REQUESTED but FAILED".
-                let requested = cfg
-                    .execution_providers
-                    .iter()
-                    .find(|p| p.as_str() != "cpu")
-                    .map(String::as_str)
-                    .unwrap_or("gpu");
-                println!(
-                    "ep_active      = {requested} REQUESTED but FAILED to init -> running on CPU: {e}"
-                );
+        // The probe is a SECOND entry into `ort`, and it runs after the report above has already
+        // said the scorer could not load. Without this guard it touches a dangling dylib path and
+        // takes the process with it: `ort`'s lazy init panics, the next touch panics where
+        // unwinding is forbidden, and the abort kills the very command an operator runs to find
+        // out what is wrong. (Measured: `kbx nli check` printed its whole report and then aborted.)
+        if let Some(bad) = glossa::gate::ort_dylib_unavailable() {
+            println!(
+                "ep_active      = (not probed — ORT_DYLIB_PATH names {} and no ONNX Runtime sits \
+                 beside the binary; probing would abort this process)",
+                bad.display()
+            );
+        } else {
+            match glossa_nli::probe_gpu_ep(
+                md,
+                cfg.entail_index,
+                &cfg.execution_providers,
+                cfg.execution_provider_device,
+                cfg.execution_provider_mem_limit_mb,
+            ) {
+                Ok(Some(ep)) => println!("ep_active      = {ep} (initialized)"),
+                Ok(None) => println!("ep_active      = cpu (no GPU EP configured)"),
+                Err(e) => {
+                    // On failure the probe can't return the EP name, so label it from the
+                    // requested provider list (first non-cpu entry) to match "cuda REQUESTED
+                    // but FAILED".
+                    let requested = cfg
+                        .execution_providers
+                        .iter()
+                        .find(|p| p.as_str() != "cpu")
+                        .map(String::as_str)
+                        .unwrap_or("gpu");
+                    println!(
+                        "ep_active      = {requested} REQUESTED but FAILED to init -> running \
+                         on CPU: {e}"
+                    );
+                }
             }
         }
     }
@@ -555,6 +576,16 @@ pub fn nli_fit(
                 "no [verify.nli].model_dir in this corpus: run `kbx nli download` and `kbx nli set` first"
             );
         };
+        // Same guard as the probe in `check`: a dangling dylib path aborts the process rather
+        // than erroring, so it must never reach `ort`. Treated as "no GPU bound", which is what
+        // an unprobeable runtime means for the fit.
+        if let Some(bad) = glossa::gate::ort_dylib_unavailable() {
+            anyhow::bail!(
+                "ORT_DYLIB_PATH names {} and no ONNX Runtime sits beside the binary, so the \
+                 execution provider cannot be probed; fix the runtime path before fitting",
+                bad.display()
+            );
+        }
         let ep_bound = matches!(
             glossa_nli::probe_gpu_ep(
                 &model_dir,

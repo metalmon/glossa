@@ -154,6 +154,18 @@ mod engine {
         /// `Mutex<Session>` serializes inference, request parallelism comes from batching, and a
         /// single GPU gains nothing from a second in-process session (see [`ServerState`]).
         pub fn warm(&self) -> Result<()> {
+            // Before any touch of `ort`: a dangling `ORT_DYLIB_PATH` makes its lazy init panic and
+            // the next touch abort, so a server started on such a machine would die instead of
+            // reporting. Failing the load here propagates and stops the server with a readable
+            // reason, which is what the caller is built to handle. (A value that merely needs
+            // correcting is already repaired by this call — see `ort_dylib_unavailable`.)
+            if let Some(bad) = glossa::gate::ort_dylib_unavailable() {
+                anyhow::bail!(
+                    "ORT_DYLIB_PATH names {}, which does not exist, and no ONNX Runtime sits \
+                     beside the binary; loading a model would abort the process",
+                    bad.display()
+                );
+            }
             if let Some(d) = &self.nli_dir {
                 let ep = probe_gpu_ep(
                     d,

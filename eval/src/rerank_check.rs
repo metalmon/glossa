@@ -98,6 +98,23 @@ pub fn rerank_check(
         // `.error_on_failure()`), so a GPU build that can't load its runtime silently runs on CPU
         // with no signal. This STRICT probe reports whether the configured GPU EP ACTUALLY
         // initialized — mirrors `nli_check`'s `probe_gpu_ep` block exactly.
+        // Guarded for the same reason as `nli_check`'s probe: a dangling `ORT_DYLIB_PATH` makes
+        // `ort`'s lazy init panic and the next touch abort, which would kill this command — the
+        // one an operator runs to find out why reranking looks inert. (Measured: `kbx rerank
+        // check` aborted here.)
+        // Everything below this point enters `ort` — the probe, and then the scoring run itself —
+        // so an unusable runtime has to stop here with a verdict rather than be discovered by the
+        // process dying. The verdict is the whole point of the command.
+        if let Some(bad) = glossa::gate::ort_dylib_unavailable() {
+            println!(
+                "ep_active      = (not probed — probing would abort this process)\n\
+                 => not ready: ORT_DYLIB_PATH names {}, which does not exist, and no ONNX Runtime \
+                 sits beside the binary. Point it at a real onnxruntime library, or put one next \
+                 to the binary and it will be used automatically.",
+                bad.display()
+            );
+            return Ok(());
+        }
         match glossa_nli::probe_rerank_ep(&model_dir, &ep, gpu_id, gpu_mem_mb) {
             Ok(Some(name)) => println!("ep_active      = {name} (initialized)"),
             Ok(None) => println!("ep_active      = cpu (no GPU EP configured)"),
