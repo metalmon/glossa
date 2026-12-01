@@ -423,6 +423,56 @@ mod tests {
         assert_eq!(marks[0].titles[0].chars().count(), MAX_TITLE_CHARS);
     }
 
+    /// A cyclic `/Next` must not hang the reader. These four tests guard a property of the
+    /// DEPENDENCY, deliberately kept on our side of the boundary: the outline reader walks
+    /// `/First` and `/Next` chains, and before the fork gained a visited set a cyclic chain looped
+    /// for ever while a cyclic `/First` overflowed the stack — which ABORTS the process, so
+    /// `PdfExtractor`'s `catch_unwind` could not save an index run from one corrupt file. We keep
+    /// the tests here because we are the ones who have to survive it, whatever the fork does next.
+    #[test]
+    fn a_cyclic_next_chain_terminates() {
+        let d = doc(fixture::pdf_with_raw_outline(
+            "5 0 R",
+            &["<< /Title (A) /Dest [3 0 R /Fit] /Next 5 0 R >>"],
+        ));
+        assert_eq!(flatten_outline(&d), vec![bm(1, &["A"])]);
+    }
+
+    #[test]
+    fn a_cyclic_first_chain_terminates() {
+        let d = doc(fixture::pdf_with_raw_outline(
+            "5 0 R",
+            &["<< /Title (A) /Dest [3 0 R /Fit] /First 5 0 R >>"],
+        ));
+        assert_eq!(flatten_outline(&d), vec![bm(1, &["A"])]);
+    }
+
+    #[test]
+    fn two_items_pointing_first_at_each_other_terminate() {
+        // The cycle spans LEVELS, so a per-chain guard would not catch it.
+        let d = doc(fixture::pdf_with_raw_outline(
+            "5 0 R",
+            &[
+                "<< /Title (A) /Dest [3 0 R /Fit] /First 6 0 R >>",
+                "<< /Title (B) /Dest [3 0 R /Fit] /First 5 0 R >>",
+            ],
+        ));
+        // Both titles resolve to page 1, so one entry survives per page: the deeper one.
+        assert_eq!(flatten_outline(&d), vec![bm(1, &["A", "B"])]);
+    }
+
+    #[test]
+    fn a_self_referential_destination_terminates() {
+        let d = doc(fixture::pdf_with_raw_outline(
+            "5 0 R",
+            &["<< /Title (A) /Dest 6 0 R >>", "6 0 R"],
+        ));
+        assert!(
+            flatten_outline(&d).is_empty(),
+            "no page resolved, and no stack died trying"
+        );
+    }
+
     /// Measures spec §8's three numbers over a real corpus with OUR reader, which is what gates
     /// the design: §1's 79% was measured with PyMuPDF's `get_toc`, and two parsers need not agree
     /// on the same files. A no-op unless `GLOSSA_OUTLINE_SCAN=<dir>` names a directory to walk.
@@ -574,6 +624,20 @@ pub(crate) mod fixture {
             self.children = children;
             self
         }
+    }
+
+    /// A one-page PDF whose outline objects are given RAW, so a fixture can express what the
+    /// `Mark` tree cannot: a cycle. Object 1 is the catalog, 2 the page tree, 3 the page, 4 the
+    /// outline root pointing at `root_first`; `items` start at object 5.
+    pub(crate) fn pdf_with_raw_outline(root_first: &str, items: &[&str]) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <<>> >>".to_string(),
+            format!("<< /Type /Outlines /First {root_first} >>"),
+        ];
+        objects.extend(items.iter().map(|s| s.to_string()));
+        assemble(&objects)
     }
 
     /// A `page_count`-page PDF whose catalog carries `marks` as its outline, and `named` as its

@@ -180,4 +180,4 @@ members = ["eval", "constraint", "glossa-nli"]
 # Pinned by `rev`, never a branch: a moving patch source would make `--locked` builds
 # irreproducible.
 [patch.crates-io]
-pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "504047dcc8e78e3ad143f08022322124ca3d9c23" }
+pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "d9ed0ef76a3d5165cd91874a9c363fc7ee6835b9" }
