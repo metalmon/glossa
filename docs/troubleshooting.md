@@ -93,7 +93,8 @@ the file telling you what it really is:
 manifest, so the next run treats it as unchanged. After an upgrade that can read something it
 previously could not, bring those documents back with `kb index --force` — a freshen will not do it.
 
-And if a whole *type* is missing rather than one file, check the whitelist: `.ignore` is seeded once
+And if a whole *type* is missing rather than one file, check the whitelist at
+`<state>/.glossa/ignore` (a corpus may also have its own `.ignore`, which wins): it is seeded once
 and never rewritten, so a corpus created before a release added a type needs the line by hand
 (`!*.rtf`, for instance). A type with no line is dropped by `*` before any extractor is asked, which
 produces no error at all.

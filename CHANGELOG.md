@@ -8,6 +8,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **`kb index` no longer writes anything into your corpus.** The default type whitelist used to be
+  seeded as a `.ignore` file among your documents, which surprised people — reasonably, since
+  everything else glossa keeps lives beside the index. It now goes to `<state>/.glossa/ignore` and
+  is still the one editable place that decides which file types are read.
+
+  **Nothing to migrate.** A corpus that already carries its own `.ignore` or `.gitignore` keeps it,
+  it still wins where the two disagree, and no second whitelist is written beside the index for it.
+
+  One case gets better rather than merely tidier: a corpus on a read-only share used to fail
+  seeding and then be indexed with no whitelist at all, reading every installer and archive in it
+  as text. The state directory is writable, so it now gets one.
+
 - **Byte-identical chunks share one slot of the result window.** The same document filed in two
   folders used to answer a query twice with the same words. The better-ranked copy now keeps the
   slot and names the others, and the freed slot goes to the next distinct document — so a window
