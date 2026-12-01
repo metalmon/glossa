@@ -201,8 +201,8 @@ Reorders the fetched candidate pool with a cross-encoder; off unless explicitly 
 
 **What the cross-encoder is given.** Each candidate is scored as its own provenance followed by its
 text: `<folder> / <folder> / <file stem>`, then ` > <location>` when the chunker recorded one — a
-heading breadcrumb for Markdown and Office, a row range for CSV, `(image)` for an image indexed by
-name — then a blank line, then the chunk body **verbatim**. The body is never altered: `read`,
+heading breadcrumb for Markdown, Office and a PDF whose author wrote a bookmark tree, a row range
+for CSV, `(image)` for an image indexed by name — then a blank line, then the chunk body **verbatim**. The body is never altered: `read`,
 snippets and offsets all resolve to the stored text, and this string exists only to be scored. The
 provenance is there because a page-per-chunk PDF otherwise reaches the scorer as bare prose with no
 hint of which manual it belongs to; it is measurably worth a few points of retrieval coverage, and

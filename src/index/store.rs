@@ -8398,4 +8398,106 @@ mod store_root_tests {
             .iter()
             .any(|h| h.path == "b.md"));
     }
+
+    /// Builds a one-root index over a single PDF and returns its graph edges plus a label lookup.
+    ///
+    /// The point of the pair: a `PARENT` edge proves only that SOMETHING is the parent. Which
+    /// node it is, is the claim worth pinning, and a Section node's label is its heading path
+    /// (`crate::graph::build::build_section`), so the labels say whether the hierarchy is the
+    /// document's own.
+    fn index_one_pdf(bytes: &[u8]) -> (Vec<crate::graph::store::Edge>, Vec<(String, String)>) {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("manual.pdf"), bytes).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+
+        let graph = crate::graph::store::GraphStore::open(state.path()).unwrap();
+        let edges = graph.all_edges().unwrap();
+        let labels = edges
+            .iter()
+            .filter(|e| e.edge_type == "PARENT")
+            .map(|e| {
+                let label = |id: &str| {
+                    graph
+                        .get_node(id)
+                        .unwrap()
+                        .map(|n| n.label)
+                        .unwrap_or_else(|| format!("<no node {id}>"))
+                };
+                (label(&e.from), label(&e.to))
+            })
+            .collect();
+        (edges, labels)
+    }
+
+    /// The statement of intent for the outline work: before it, `kb index` built nine `PARENT`
+    /// edges across a 2349-chunk corpus, because PDFs carried no `location` structure for
+    /// `nearest_ancestor` to walk. A document that brought its own bookmark tree now gets one.
+    #[test]
+    fn an_outlined_pdf_gets_a_section_hierarchy_in_the_graph() {
+        use crate::extract::pdf_outline::fixture::{pdf_with_outline, Mark};
+        // "A" on page 1, "A.1" on page 2, so the depth-1 location is itself emitted and can be
+        // somebody's parent.
+        let bytes = pdf_with_outline(3, &[Mark::at("A", 0).with(vec![Mark::at("A.1", 1)])], &[]);
+
+        let (edges, parents) = index_one_pdf(&bytes);
+
+        assert!(
+            edges.iter().any(|e| e.edge_type == "PARENT"),
+            "expected a hierarchy: {:?}",
+            edges.iter().map(|e| &e.edge_type).collect::<Vec<_>>()
+        );
+        // Pages 2 and 3 both sit under "A > A.1"; `nearest_ancestor` takes STRICT prefixes only,
+        // so both attach to the chapter page rather than to each other.
+        assert_eq!(
+            parents,
+            vec![
+                ("A > A.1".to_string(), "A".to_string()),
+                ("A > A.1".to_string(), "A".to_string()),
+            ],
+            "the parent must be the chapter node, not just any node"
+        );
+    }
+
+    #[test]
+    fn a_pdf_without_an_outline_gets_no_hierarchy() {
+        let (edges, parents) = index_one_pdf(&blank_pdf_bytes(3));
+
+        assert!(parents.is_empty(), "no outline, no hierarchy: {parents:?}");
+        assert!(
+            !edges.is_empty(),
+            "the document is still indexed and still has CONTAINS edges"
+        );
+    }
+
+    /// Spec §4's shallow case, asserted rather than hoped: a chapter whose first subsection starts
+    /// on the same page means the depth-1 location is never emitted, so nothing exists for the
+    /// deeper pages to attach to and the document gets no hierarchy at all. Shallower than ideal,
+    /// never wrong — and the alternative (synthesising a node per prefix) is unavailable, because
+    /// Section ids are ordinals.
+    #[test]
+    fn a_chapter_sharing_its_page_with_its_first_subsection_attaches_higher() {
+        use crate::extract::pdf_outline::fixture::{pdf_with_outline, Mark};
+        let bytes = pdf_with_outline(2, &[Mark::at("A", 0).with(vec![Mark::at("A.1", 0)])], &[]);
+
+        let (edges, parents) = index_one_pdf(&bytes);
+
+        assert!(
+            parents.is_empty(),
+            "the depth-1 location was never emitted, so there is no ancestor: {parents:?}"
+        );
+        assert!(
+            !edges.is_empty(),
+            "and the guard against the empty-graph trap: the document IS indexed"
+        );
+    }
+
+    fn blank_pdf_bytes(page_count: usize) -> Vec<u8> {
+        crate::extract::pdf_outline::fixture::pdf_with_outline(page_count, &[], &[])
+    }
 }

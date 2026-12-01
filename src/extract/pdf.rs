@@ -53,7 +53,10 @@ impl Extractor for PdfExtractor {
     fn extract(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<Vec<Chunk>> {
         use pdf_oxide::PdfDocument;
 
-        // Any PDF parser can panic on a malformed file; catch it so indexing never aborts.
+        // Any PDF parser can panic on a malformed file; catch it so indexing survives. One class
+        // escapes this: the outline reader walks `/First` and `/Next` chains with no
+        // visited set, so a cyclic `/Next` loops for ever and a cyclic `/First` overflows the stack —
+        // and a stack overflow aborts rather than unwinding. See `MAX_DEPTH` in `pdf_outline.rs`.
         let owned = bytes.to_vec();
         let path_buf = path.to_path_buf();
         let caught =
@@ -66,6 +69,14 @@ impl Extractor for PdfExtractor {
                 if page_count == 0 {
                     return Vec::new();
                 }
+
+                // The author's own bookmark tree, read once per file: a page's heading path is
+                // whichever outline entry it falls under. A document with no outline yields an
+                // empty map, and every chunk below keeps the empty label it has always had.
+                let paths = crate::extract::pdf_outline::paths_by_ord(
+                    &crate::extract::pdf_outline::flatten_outline(&doc),
+                    page_count,
+                );
 
                 let mut out = Vec::with_capacity(page_count as usize);
                 let mut refused = 0usize;
@@ -80,10 +91,10 @@ impl Extractor for PdfExtractor {
                         text.clear();
                         refused += 1;
                     }
-                    out.push(Chunk::labelled(
+                    out.push(Chunk::nested(
                         path_buf.clone(),
                         "pdf".into(),
-                        String::new(),
+                        paths.get(&(i as u32 + 1)).cloned().unwrap_or_default(),
                         text,
                     ));
                 }
@@ -182,41 +193,10 @@ mod tests {
         assert!(text_is_glyph_soup(&over));
     }
 
+    /// A parseable PDF with physical pages and no text layer or outline — the no-outline shape
+    /// every assertion below was written against.
     fn blank_pdf(page_count: usize) -> Vec<u8> {
-        let mut objects = vec![
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            format!(
-                "<< /Type /Pages /Kids [{}] /Count {page_count} >>",
-                (0..page_count)
-                    .map(|i| format!("{} 0 R", i + 3))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-        ];
-        objects.extend((0..page_count).map(|_| {
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <<>> >>".to_string()
-        }));
-
-        let mut bytes = b"%PDF-1.4\n".to_vec();
-        let mut offsets = vec![0usize];
-        for (i, object) in objects.iter().enumerate() {
-            offsets.push(bytes.len());
-            bytes.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
-        }
-        let xref = bytes.len();
-        bytes.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-        bytes.extend_from_slice(b"0000000000 65535 f \n");
-        for offset in offsets.iter().skip(1) {
-            bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        bytes.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        bytes
+        crate::extract::pdf_outline::fixture::pdf_with_outline(page_count, &[], &[])
     }
 
     #[test]
@@ -382,5 +362,69 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn an_outlined_pdf_chunk_carries_its_heading_path() {
+        use crate::extract::pdf_outline::fixture::{pdf_with_outline, Mark};
+        let bytes = pdf_with_outline(3, &[Mark::at("A", 0).with(vec![Mark::at("A.1", 1)])], &[]);
+
+        let chunks = PdfExtractor
+            .extract(Path::new("manual.pdf"), &bytes)
+            .unwrap();
+
+        assert_eq!(chunks[0].location.display(), "A");
+        assert_eq!(chunks[1].location.display(), "A > A.1");
+        assert!(chunks[1].location.is_nested(), "{:?}", chunks[1].location);
+        assert_eq!(
+            chunks[2].location.display(),
+            "A > A.1",
+            "a page with no bookmark of its own stays in the section it falls under"
+        );
+    }
+
+    #[test]
+    fn a_pdf_without_an_outline_is_unchanged() {
+        // The regression guard for the two thirds of documents this feature must not touch:
+        // `Chunk::nested` returns `Label("")` for an empty path, which is exactly today's value.
+        let chunks = PdfExtractor
+            .extract(Path::new("bare.pdf"), &blank_pdf(3))
+            .unwrap();
+
+        assert_eq!(chunks.len(), 3);
+        for chunk in &chunks {
+            assert!(
+                chunk.location.display().is_empty() && !chunk.location.is_nested(),
+                "{:?}",
+                chunk.location
+            );
+        }
+    }
+
+    #[test]
+    fn a_scan_only_pdf_with_an_outline_gets_paths_on_empty_chunks() {
+        // Spec §1: a scanned manual becomes navigable before any OCR exists. These fixture pages
+        // have no text layer at all, so the chunks are empty and still placed.
+        use crate::extract::pdf_outline::fixture::{pdf_with_outline, Mark};
+        let bytes = pdf_with_outline(2, &[Mark::at("Appendix A", 0)], &[]);
+
+        let chunks = PdfExtractor.extract(Path::new("scan.pdf"), &bytes).unwrap();
+
+        assert_eq!(chunks.len(), 2, "one chunk per physical page: {chunks:?}");
+        assert!(chunks.iter().all(|c| c.text.is_empty()), "{chunks:?}");
+        assert_eq!(chunks[0].location.display(), "Appendix A");
+        assert_eq!(chunks[1].location.display(), "Appendix A");
+    }
+
+    #[test]
+    fn an_unparseable_pdf_keeps_its_no_text_label() {
+        // The layer-3 fallback is ONE chunk for the whole document, so "a chunk is a page" is
+        // false there and it never receives a path.
+        let chunks = PdfExtractor
+            .extract(Path::new("broken.pdf"), b"not a pdf at all")
+            .unwrap();
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].location.display(), "(no-text)");
     }
 }

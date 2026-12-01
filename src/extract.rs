@@ -28,6 +28,7 @@ pub mod office_chunk;
 pub mod office_table;
 pub mod ooxml_chart;
 pub mod pdf;
+pub mod pdf_outline;
 pub mod rtf;
 pub mod rtf_chart;
 pub mod text;

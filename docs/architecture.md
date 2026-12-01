@@ -35,7 +35,7 @@ flowchart TB
 Each document is split into **chunks** with stable locations:
 
 - Markdown / Office: heading-based sections
-- PDF: one chunk per page (`p.N`); blank pages are indexed with an empty body so every physical page `1..N` is addressable via `read(path, n)`
+- PDF: one chunk per page, addressed by its ordinal (`path#N`); where the document carries an authored outline (bookmarks), the chunk also carries the heading path that page falls under, which is what gives PDFs a `PARENT`/`CHILD` hierarchy in the graph. Blank pages are indexed with an empty body so every physical page `1..N` is addressable via `read(path, n)`
 - Plain text: streaming segments
 
 Every chunk carries a corpus-relative path and location string. Search and `read` address a chunk by its number `n`, written `path#n` — the leading token of every `search` hit line (`path#n · heading · snippet`) and the value a reasoning node's `source_path` takes, from which its `MENTIONS` edge is derived.
