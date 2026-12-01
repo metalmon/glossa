@@ -117,8 +117,15 @@ const ELIDED_PREFIX: &str = "[older tool output elided";
 /// and until they were added trim-and-retry never fired on either of them — every overflow became
 /// a dropped case instead (39 in one 4B run, 9 in the 35B baseline).
 ///
-/// For our own server the marker is the machine-readable `"code":"context_limit"` rather than the
-/// prose beside it, because the prose is theirs to reword and we would not notice.
+/// Both markers for the local reader are needed because it rejects an overflow in TWO places, with
+/// different wording: `predict stream returned an error … Context size has been exceeded` when
+/// generation runs out of room, and `predict request returned 400 … exceeds the available context
+/// size` when the prompt is already too big on arrival. Only the second carries an error code.
+///
+/// Where a code exists it is the marker, not the prose beside it — the prose is the endpoint's to
+/// reword and we would not notice. `exceed_context_size` is matched bare rather than as
+/// `"type":"exceed_context_size"` so a change in JSON spacing cannot slip past it; a snake_case
+/// error code cannot occur in a sentence by accident.
 fn is_context_overflow(err: &anyhow::Error) -> bool {
     let s = format!("{err:#}").to_lowercase();
     [
@@ -128,6 +135,7 @@ fn is_context_overflow(err: &anyhow::Error) -> bool {
         "prompt is too long",
         "too many tokens",
         "context size has been exceeded",
+        "exceed_context_size",
         r#""code":"context_limit""#,
     ]
     .iter()
@@ -1393,6 +1401,11 @@ mod tests {
         // The local reader. Its wording is nested inside an engine error inside a 400 body.
         assert!(is_context_overflow(&anyhow::Error::msg(
             r#"chat endpoint returned 400 Bad Request: {"error":"Engine protocol predict stream returned an error: {\"code\":500,\"message\":\"Context size has been exceeded.\",\"type\":\"server_error\"}"}"#
+        )));
+        // The local reader again, rejecting on ARRIVAL rather than mid-generation — a different
+        // error with different wording, which the first marker does not cover.
+        assert!(is_context_overflow(&anyhow::Error::msg(
+            r#"{"error":"Engine protocol predict request returned 400: {\"error\":{\"code\":400,\"message\":\"request (115516 tokens) exceeds the available context size (98304 tokens), try increasing it\",\"type\":\"exceed_context_size\"}"}"#
         )));
         // Our own server. Matched on the machine-readable code, never the prose beside it: the
         // message is theirs to reword and we would not notice.
