@@ -6,6 +6,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Byte-identical chunks share one slot of the result window.** The same document filed in two
+  folders used to answer a query twice with the same words. The better-ranked copy now keeps the
+  slot and names the others, and the freed slot goes to the next distinct document — so a window
+  of ten shows ten different answers rather than eight. Measured at 22 slots of 277 on a corpus of
+  near-identical forms, and 0 of 3949 on a corpus of distinct documents: it does nothing where
+  duplicates do not occur.
+
+  Exact identity only, after collapsing whitespace runs: no case folding, no punctuation
+  stripping, no similarity. Collapsing near-duplicates was measured and lost badly (FCR 36.0 →
+  24.0 at a window of 10) because it threw away adjacent pages and quote-plus-source pairs, which
+  are legitimately different places.
+
+  Empty chunks never collapse — a scanned PDF keeps one empty chunk per physical page, and every
+  page stays addressable. The dropped paths travel on the hit itself, so anything reading results
+  programmatically still sees every place the text lives; `kb search` prints them as a `same text:`
+  line, and `--format rg` is unchanged.
+
 ### Added
 
 - **A PDF chunk now carries the heading path its own author wrote.** Where a document holds an
