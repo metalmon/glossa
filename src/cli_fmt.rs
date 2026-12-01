@@ -183,6 +183,10 @@ pub struct DisplayHit {
     /// search and `--scan` carry one (per-document, 1-based); `None` only when a caller has no
     /// chunk to address at all.
     pub ord: Option<u64>,
+    /// Other places holding byte-identical text that this hit stands in for, as `path#ord` tokens
+    /// (see `RankedHit::same_text`). Rendered in the PRETTY view only: `--format rg` is a
+    /// grep-compatibility contract, so an extra line there would break a downstream `| wc -l`.
+    pub same_text: Vec<String>,
 }
 
 /// Render results as two-line entries — `#N  score  path  · loc`, then the snippet indented below —
@@ -222,7 +226,14 @@ pub fn render_search_pretty(hits: &[DisplayHit], reverse: bool, query: &str) -> 
             l2.push_str("  ");
         }
         l2.push_str(&highlight(h.snippet.trim(), &terms));
-        format!("{l1}\n{l2}\n\n")
+        // Line 3, only when this hit collapsed byte-identical copies: the same words live in those
+        // places too, and a reader deciding WHICH to cite needs to know they exist. Without it the
+        // window silently shows one of several equally correct answers.
+        if h.same_text.is_empty() {
+            return format!("{l1}\n{l2}\n\n");
+        }
+        let also = dim(&format!("    same text: {}", h.same_text.join(", ")));
+        format!("{l1}\n{l2}\n{also}\n\n")
     };
 
     let mut out = String::new();
@@ -567,6 +578,7 @@ mod tests {
                 snippet: " hello ".into(),
                 score: None,
                 ord: None,
+                same_text: Vec::new(),
             },
             DisplayHit {
                 file: "deep\\longname.pdf".into(),
@@ -574,6 +586,7 @@ mod tests {
                 snippet: "world".into(),
                 score: Some(1.234),
                 ord: Some(7),
+                same_text: Vec::new(),
             },
         ];
         let s = render_search_pretty(&hits, false, "hello");
@@ -611,6 +624,7 @@ mod tests {
                 snippet: "a".into(),
                 score: Some(9.0),
                 ord: None,
+                same_text: Vec::new(),
             },
             DisplayHit {
                 file: "worst.md".into(),
@@ -618,6 +632,7 @@ mod tests {
                 snippet: "b".into(),
                 score: Some(1.0),
                 ord: None,
+                same_text: Vec::new(),
             },
         ];
         let s = render_search_pretty(&hits, true, "");
@@ -764,5 +779,44 @@ mod tests {
     fn a_two_column_record_from_an_older_build_is_refused() {
         assert_eq!(nth_record("a.md\tp.1\n", 1), None);
         assert_eq!(nth_record("a.md\t7\n", 1), None);
+    }
+
+    /// A hit that stands in for identical copies names them — and only in the pretty view. The
+    /// `--format rg` path never renders a `DisplayHit` at all (it prints its own lines), so this
+    /// test plus `tests/cli_it.rs`'s grep-compatibility pins cover both sides of the contract.
+    #[test]
+    fn render_search_pretty_names_the_places_holding_the_same_text() {
+        let hits = vec![DisplayHit {
+            file: "one/form.md".into(),
+            location: String::new(),
+            snippet: "swap the valve".into(),
+            score: None,
+            ord: Some(1),
+            same_text: vec!["two/form.md#1".into(), "three/form.md#1".into()],
+        }];
+        let out = render_search_pretty(&hits, false, "swap");
+
+        assert!(
+            out.contains("same text: two/form.md#1, three/form.md#1"),
+            "the dropped copies are named: {out}"
+        );
+    }
+
+    #[test]
+    fn render_search_pretty_says_nothing_when_nothing_collapsed() {
+        let hits = vec![DisplayHit {
+            file: "a.md".into(),
+            location: String::new(),
+            snippet: "hello".into(),
+            score: None,
+            ord: Some(1),
+            same_text: Vec::new(),
+        }];
+        let out = render_search_pretty(&hits, false, "hello");
+
+        assert!(
+            !out.contains("same text"),
+            "no line for the ordinary hit: {out}"
+        );
     }
 }

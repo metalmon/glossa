@@ -409,6 +409,15 @@ pub struct RankedHit {
     /// was reranked by a scorer that emits logits (see `retrieve::rerank`). ABSOLUTE: comparable
     /// across queries, and what a threshold is calibrated against.
     pub rel_rerank: Option<f32>,
+    /// Other chunks with BYTE-IDENTICAL text that this hit stands in for, as `path#ord` tokens.
+    ///
+    /// The same document filed in two folders used to occupy two slots of the result window with
+    /// the same words. Collapsing them frees the slot, but the dropped copies are still answers to
+    /// the query, so they travel HERE rather than only in rendered text: a consumer that reads the
+    /// struct — `eval/src/fcr.rs` assembling the path set, anything resolving a citation — must be
+    /// able to see them, or collapsing silently costs a reference it was never asked to drop.
+    /// Empty for the ordinary hit that collapsed nothing.
+    pub same_text: Vec<String>,
 }
 
 /// Fill `rel_bm25` over one BM25 list: each score divided by the list's maximum. A list whose
@@ -580,6 +589,7 @@ impl DocIndex {
                 score,
                 rel_bm25: 0.0, // filled below, once the whole list is known
                 rel_rerank: None,
+                same_text: Vec::new(),
             });
         }
         fill_rel_bm25(&mut hits);
@@ -671,6 +681,7 @@ impl DocIndex {
                 score,
                 rel_bm25: 0.0, // filled below, once the whole list is known
                 rel_rerank: None,
+                same_text: Vec::new(),
             });
         }
         fill_rel_bm25(&mut hits);
@@ -5398,6 +5409,7 @@ mod search_tests {
             score: 17.7,
             rel_bm25: 1.0,
             rel_rerank: None,
+            same_text: Vec::new(),
         };
         let line = pdf.display_line();
         assert!(line.starts_with("d.pdf#350"), "copy-ready key: {line}");
@@ -5413,6 +5425,7 @@ mod search_tests {
             score: 3.0,
             rel_bm25: 1.0,
             rel_rerank: None,
+            same_text: Vec::new(),
         };
         assert!(
             md.display_line().contains("Introduction"),
@@ -5430,6 +5443,7 @@ mod search_tests {
             score,
             rel_bm25: 0.0,
             rel_rerank: None,
+            same_text: Vec::new(),
         }
     }
 

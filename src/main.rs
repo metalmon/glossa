@@ -1818,6 +1818,7 @@ fn main() -> anyhow::Result<()> {
                         snippet: h.snippet.clone(),
                         score: Some(h.score),
                         ord: Some(h.ord),
+                        same_text: h.same_text.clone(),
                     });
                     // Persist the chunk ordinal AND how it was found, so `kb read <#>` resolves it
                     // through the same core as the MCP `read` tool (`path#ord`), never by guessing
@@ -1861,6 +1862,8 @@ fn main() -> anyhow::Result<()> {
                         snippet: h.snippet.clone(),
                         score: None,
                         ord: Some(h.ord),
+                        // `--scan` re-extracts from disk and collapses nothing.
+                        same_text: Vec::new(),
                     });
                     // A scan hit is read back by re-extracting the file and taking its Nth chunk
                     // (`nth_chunk`), never through the index — see the `kb read <#>` arm below.

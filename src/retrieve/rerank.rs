@@ -64,6 +64,15 @@ pub enum RerankOutcome {
 /// dominates the input even for a pathologically deep heading breadcrumb.
 const MAX_PROVENANCE_CHARS: usize = 200;
 
+/// Extra candidates fetched beyond the window on the NO-reranker path, so a slot freed by a
+/// collapsed duplicate can be refilled rather than lost. The reranked path needs none: it already
+/// fetches `pool_size` (20–50 in practice) and trims afterwards.
+///
+/// Small on purpose. Duplicates are rare — 22 window slots of 277 on a forms corpus, and 0 of 3949
+/// on a document corpus — so the point is to cover the ordinary case of a document filed twice,
+/// not to guarantee a full window against a corpus that is mostly copies.
+const DEDUP_BACKFILL_MARGIN: usize = 5;
+
 /// The text the cross-encoder scores for one hit: the chunk's own provenance, then its body.
 ///
 /// Shape: `<folder> / <folder> / <file stem>`, then ` > <location>` when the chunker recorded one,
@@ -136,16 +145,23 @@ pub fn rerank_hits(
     top_n: usize,
 ) -> (Vec<RankedHit>, RerankOutcome) {
     // Chunk text from the index's stored body (no disk re-parse). An unresolvable chunk gets "" and
-    // sinks; it never panics.
-    let texts: Vec<String> = pool
+    // sinks; it never panics. The bodies are kept as well as the passages: the passage carries a
+    // provenance prefix, so the SAME document filed in two folders produces two different
+    // passages — only the bodies can tell that it is one text (see [`collapse_same_text`]).
+    let bodies: Vec<String> = pool
         .iter()
         .map(|h| {
             idx.read_chunk_by_ord(&h.path, h.ord)
                 .ok()
                 .flatten()
-                .map(|c| rerank_passage(&h.path, &h.location, &c.body))
+                .map(|c| c.body)
                 .unwrap_or_default()
         })
+        .collect();
+    let texts: Vec<String> = pool
+        .iter()
+        .zip(&bodies)
+        .map(|(h, body)| rerank_passage(&h.path, &h.location, body))
         .collect();
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
     let reason = match rr.rerank(query, &refs) {
@@ -154,17 +170,20 @@ pub fn rerank_hits(
             let mut order: Vec<usize> = (0..pool.len()).collect();
             // Descending by score; stable so equal scores keep BM25 order.
             order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-            let hits = order
+            // Collapse over the WHOLE ranked pool before trimming, so a slot freed by a duplicate
+            // is taken by the next distinct document rather than left empty.
+            let ranked: Vec<(RankedHit, String)> = order
                 .into_iter()
-                .take(top_n)
                 .map(|i| {
                     let mut h = pool[i].clone();
                     h.score = scores[i]; // rerank logit becomes the reported score
                                          // rel_bm25 is NOT touched: it is the pool's reading and stays so.
                     h.rel_rerank = logits.then(|| sigmoid(scores[i]));
-                    h
+                    (h, bodies[i].clone())
                 })
                 .collect();
+            let mut hits = collapse_same_text(ranked);
+            hits.truncate(top_n);
             return (hits, RerankOutcome::Applied);
         }
         // A non-finite score would sort unpredictably (`total_cmp` orders NaN, but not usefully)
@@ -187,9 +206,51 @@ pub fn rerank_hits(
         ),
         Err(e) => e.to_string(),
     };
-    // Fail-open: BM25 order, with the cause carried out rather than dropped.
-    let hits = pool.into_iter().take(top_n).collect();
+    // Fail-open: BM25 order, with the cause carried out rather than dropped. Duplicates still
+    // collapse — that is not the reranker's doing and does not depend on it having worked.
+    let mut hits = collapse_same_text(pool.into_iter().zip(bodies).collect());
+    hits.truncate(top_n);
     (hits, RerankOutcome::FailedOpen(reason))
+}
+
+/// Normalised form two chunks must share to count as the same text: whitespace runs collapsed to
+/// one space and the ends trimmed. Nothing else — no case folding, no punctuation stripping, no
+/// similarity. At 100% identity not a word is lost by keeping one copy, which is why this needs no
+/// threshold and carries no constant; collapsing NEAR-duplicates was measured and lost badly
+/// (FCR 36.0 -> 24.0 at K=10), because it threw away adjacent pages and quote-plus-source pairs.
+fn same_text_key(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Keep the first of each group of byte-identical chunks, recording the dropped ones on the
+/// survivor's [`RankedHit::same_text`].
+///
+/// The same document filed in two folders answers a query twice with the same words, and the
+/// second copy costs a slot of the window that a different document could have used. Order is
+/// preserved and nothing is reordered: the FIRST occurrence wins, which is the better-ranked one.
+///
+/// EMPTY text never collapses. A scan-only PDF keeps one empty chunk per physical page (so every
+/// page stays addressable for OCR and `page_image`), and an office file can hold several blank
+/// sections; treating those as "the same text" would collapse a scanned manual to a single page
+/// and lose the rest from every result it appears in.
+fn collapse_same_text(ranked: Vec<(RankedHit, String)>) -> Vec<RankedHit> {
+    let mut out: Vec<RankedHit> = Vec::with_capacity(ranked.len());
+    let mut first_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (hit, text) in ranked {
+        let key = same_text_key(&text);
+        if key.is_empty() {
+            out.push(hit);
+            continue;
+        }
+        match first_at.get(&key) {
+            Some(&i) => out[i].same_text.push(format!("{}#{}", hit.path, hit.ord)),
+            None => {
+                first_at.insert(key, out.len());
+                out.push(hit);
+            }
+        }
+    }
+    out
 }
 
 /// Fetch + (optionally) rerank. With `reranker = None` this is `search_filtered(limit)` verbatim
@@ -242,8 +303,31 @@ pub fn retrieve_with(
             ))
         }
         None => {
-            let hits = idx.search_filtered(query, limit.max(1), glob, file_type, scope)?;
-            let n = hits.len();
+            // Fetch a little deeper than the window so a slot freed by a duplicate can be
+            // backfilled: taking exactly `limit` would make collapsing SHORTEN the result
+            // instead of improving it. `rel_bm25` is unaffected — it divides by the list maximum,
+            // and the maximum is the top hit either way.
+            let want = limit.max(1);
+            let pool = idx.search_filtered(
+                query,
+                want.saturating_add(DEDUP_BACKFILL_MARGIN),
+                glob,
+                file_type,
+                scope,
+            )?;
+            let n = pool.len();
+            let bodies: Vec<String> = pool
+                .iter()
+                .map(|h| {
+                    idx.read_chunk_by_ord(&h.path, h.ord)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.body)
+                        .unwrap_or_default()
+                })
+                .collect();
+            let mut hits = collapse_same_text(pool.into_iter().zip(bodies).collect());
+            hits.truncate(want);
             Ok((
                 hits,
                 RerankInfo {
@@ -929,5 +1013,123 @@ mod tests {
             "BM25 order kept"
         );
         assert!(out.iter().all(|h| h.rel_rerank.is_none()));
+    }
+
+    /// The measured case: one document filed in two folders answers with the same words, costing a
+    /// slot of the window that a different document could have used. 22 of 277 slots on a real
+    /// forms corpus; 0 of 3949 on the kb-abac question set, so there is nothing to regress there.
+    #[test]
+    fn identical_text_keeps_one_slot_and_carries_the_other_path() {
+        let hit = |path: &str, ord: u64| RankedHit {
+            path: path.to_string(),
+            location: String::new(),
+            file_type: "md".into(),
+            ord,
+            snippet: String::new(),
+            score: 1.0,
+            rel_bm25: 1.0,
+            rel_rerank: None,
+            same_text: Vec::new(),
+        };
+        let out = collapse_same_text(vec![
+            (hit("a/form.md", 1), "the  same\nwords".to_string()),
+            (hit("b/form.md", 1), "the same words".to_string()),
+            (hit("c/other.md", 2), "something else".to_string()),
+        ]);
+
+        assert_eq!(out.len(), 2, "the copy is gone: {out:?}");
+        assert_eq!(out[0].path, "a/form.md", "the better-ranked copy survives");
+        assert_eq!(
+            out[0].same_text,
+            vec!["b/form.md#1"],
+            "and answers for the one it stands in for"
+        );
+        assert_eq!(out[1].path, "c/other.md", "the unrelated hit is untouched");
+        assert!(out[1].same_text.is_empty());
+    }
+
+    /// The edge that would have been a data-loss bug: a scan-only PDF keeps ONE EMPTY chunk per
+    /// physical page, so empty text must never be treated as "the same text" — collapsing it would
+    /// reduce a scanned manual to a single page in every result it appears in.
+    #[test]
+    fn empty_chunks_never_collapse_into_each_other() {
+        let page = |ord: u64| RankedHit {
+            path: "scan.pdf".to_string(),
+            location: String::new(),
+            file_type: "pdf".into(),
+            ord,
+            snippet: String::new(),
+            score: 1.0,
+            rel_bm25: 1.0,
+            rel_rerank: None,
+            same_text: Vec::new(),
+        };
+        let out = collapse_same_text(vec![
+            (page(1), String::new()),
+            (page(2), "   \n  ".to_string()),
+            (page(3), String::new()),
+        ]);
+
+        assert_eq!(out.len(), 3, "every physical page stays addressable");
+        assert!(out.iter().all(|h| h.same_text.is_empty()));
+    }
+
+    #[test]
+    fn the_normalisation_is_whitespace_only() {
+        assert_eq!(same_text_key(" a \n b\t c "), "a b c");
+        assert_ne!(
+            same_text_key("Case"),
+            same_text_key("case"),
+            "no case folding: different text is different"
+        );
+        assert_ne!(
+            same_text_key("a, b"),
+            same_text_key("a b"),
+            "no punctuation stripping either"
+        );
+    }
+
+    /// Acceptance, end to end through the production entry: two files whose text is identical plus
+    /// one unrelated file. The window must spend one slot on the pair, name the dropped copy on the
+    /// survivor's struct, and give the freed slot to the third document.
+    #[test]
+    fn retrieve_collapses_a_duplicate_and_backfills_the_freed_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = DocIndex::open_or_create(dir.path()).unwrap();
+        let doc = |path: &str, text: &str| {
+            Chunk::nested(PathBuf::from(path), "md".into(), vec![], text.into())
+        };
+        idx.write_chunks(&[
+            doc("one/form.md", "swap the valve before service"),
+            doc("two/form.md", "swap the valve before service"),
+            doc("three/other.md", "swap the filter after service"),
+        ])
+        .unwrap();
+
+        // Window of 2: without collapsing, the two copies fill it and the third document — a
+        // different answer to the same query — never appears.
+        let (hits, info) =
+            retrieve_with(&idx, "swap service", 2, None, None, None, None, 0).unwrap();
+
+        assert!(!info.reranked, "this is the plain BM25 path");
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(hits.len(), 2, "the window is still full: {paths:?}");
+        assert_eq!(
+            paths.iter().filter(|p| p.ends_with("form.md")).count(),
+            1,
+            "one slot for the pair, not two: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"three/other.md"),
+            "the freed slot went to the third document: {paths:?}"
+        );
+        let survivor = hits.iter().find(|h| h.path.ends_with("form.md")).unwrap();
+        assert_eq!(
+            survivor.same_text.len(),
+            1,
+            "the dropped copy travels on the struct, not only in rendered text: {:?}",
+            survivor.same_text
+        );
+        assert!(survivor.same_text[0].ends_with("form.md#1"));
     }
 }

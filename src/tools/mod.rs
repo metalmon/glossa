@@ -4196,7 +4196,11 @@ closure = [["CAUSED_BY", "RESOLVED_BY", "RESOLVED_BY"]]
                 PathBuf::from("docB.md"),
                 "md".into(),
                 vec!["S1".into()],
-                "response timeout param".into(),
+                // Deliberately NOT the same text as docA: byte-identical chunks now share one
+                // slot of the window and name each other (`retrieve::rerank::collapse_same_text`),
+                // which would make the baseline below read 1. This test is about `scope`, so its
+                // fixture must not also be a duplicate-collapsing fixture.
+                "response timeout parameter default".into(),
             ),
         ])
         .unwrap();
@@ -5409,6 +5413,7 @@ strict = true
             score: 6.02,
             rel_bm25: 0.75,
             rel_rerank: None,
+            same_text: Vec::new(),
         };
         let j = hit_json(&plain);
         assert_eq!(j["path"], "d.md");
@@ -5420,6 +5425,7 @@ strict = true
 
         let reranked = RankedHit {
             rel_rerank: Some(0.9994),
+            same_text: Vec::new(),
             ..plain
         };
         assert_eq!(hit_json(&reranked)["rel_rerank"], 0.9994_f32 as f64);

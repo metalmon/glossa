@@ -5008,6 +5008,7 @@ mod tests {
                 score: 1.0,
                 rel_bm25: 1.0,
                 rel_rerank: None,
+                same_text: Vec::new(),
             },
             RankedHit {
                 path: "d.pdf".into(),
@@ -5018,6 +5019,7 @@ mod tests {
                 score: 1.0,
                 rel_bm25: 1.0,
                 rel_rerank: None,
+                same_text: Vec::new(),
             },
         ];
         let ids = search_signal_ids(&hits);

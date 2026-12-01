@@ -2269,6 +2269,7 @@ mod tests {
             score: 1.0,
             rel_bm25: 1.0,
             rel_rerank: None,
+            same_text: Vec::new(),
         };
         let office = glossa::index::store::RankedHit {
             path: "d.md".into(),
@@ -2279,6 +2280,7 @@ mod tests {
             score: 1.0,
             rel_bm25: 1.0,
             rel_rerank: None,
+            same_text: Vec::new(),
         };
         assert!(search_hit_hits(&[pdf], &gold));
         assert!(search_hit_hits(&[office], &gold));

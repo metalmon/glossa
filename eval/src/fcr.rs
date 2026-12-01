@@ -380,8 +380,16 @@ pub fn run_fcr(args: FcrArgs) -> anyhow::Result<()> {
                     if let Some(reason) = info.fallback {
                         rerank_fallback = Some(reason);
                     }
+                    // A hit that collapsed byte-identical copies stands in for them, so they are
+                    // retrieved too and must count: `source` in the dataset is CONJUNCTIVE, and a
+                    // silently dropped second path costs a reference and depresses FCR for a
+                    // reason that has nothing to do with retrieval. This is the whole reason the
+                    // dropped paths travel on the hit struct rather than only in rendered text.
                     hits.iter()
-                        .map(|h| format!("{}#{}", h.path, h.ord))
+                        .flat_map(|h| {
+                            std::iter::once(format!("{}#{}", h.path, h.ord))
+                                .chain(h.same_text.iter().cloned())
+                        })
                         .collect()
                 }
                 // One failed query must not abort a whole run, so it scores as zero coverage — the
