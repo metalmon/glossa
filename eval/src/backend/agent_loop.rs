@@ -108,6 +108,17 @@ const ELIDED_PREFIX: &str = "[older tool output elided";
 /// True when `err` is a context-window rejection (input too large) — the ONLY error that truncation
 /// can fix. Matches the phrasings real providers emit (case-insensitive). Deliberately narrow: a
 /// rate-limit / network / other 5xx must NOT match (truncating wouldn't help; it should propagate).
+/// Whether a request failed because it did not fit the model's context — the one failure that
+/// trimming and retrying can fix.
+///
+/// The markers are endpoint wordings, not a search for the word "context": a chatty 500 that
+/// happens to mention one would otherwise burn the trim rounds before the real error propagates.
+/// The first five are the OpenAI-style phrasings; the last two are the endpoints we actually run,
+/// and until they were added trim-and-retry never fired on either of them — every overflow became
+/// a dropped case instead (39 in one 4B run, 9 in the 35B baseline).
+///
+/// For our own server the marker is the machine-readable `"code":"context_limit"` rather than the
+/// prose beside it, because the prose is theirs to reword and we would not notice.
 fn is_context_overflow(err: &anyhow::Error) -> bool {
     let s = format!("{err:#}").to_lowercase();
     [
@@ -116,6 +127,8 @@ fn is_context_overflow(err: &anyhow::Error) -> bool {
         "reduce the length",
         "prompt is too long",
         "too many tokens",
+        "context size has been exceeded",
+        r#""code":"context_limit""#,
     ]
     .iter()
     .any(|m| s.contains(m))
@@ -1368,6 +1381,35 @@ mod tests {
         )));
         assert!(!is_context_overflow(&anyhow::anyhow!(
             "connection reset by peer"
+        )));
+    }
+
+    /// The five OpenAI-style phrasings above are the ones we never meet. These two strings are
+    /// copied verbatim from `cases/*.json` of real runs, one per endpoint we actually serve — the
+    /// matcher missed BOTH, so trim-and-retry never fired and every overflow became a dropped
+    /// case: 39 of them in one 4B run, 9 still outstanding in the 35B baseline.
+    #[test]
+    fn is_context_overflow_matches_the_endpoints_we_actually_run() {
+        // The local reader. Its wording is nested inside an engine error inside a 400 body.
+        assert!(is_context_overflow(&anyhow::Error::msg(
+            r#"chat endpoint returned 400 Bad Request: {"error":"Engine protocol predict stream returned an error: {\"code\":500,\"message\":\"Context size has been exceeded.\",\"type\":\"server_error\"}"}"#
+        )));
+        // Our own server. Matched on the machine-readable code, never the prose beside it: the
+        // message is theirs to reword and we would not notice.
+        assert!(is_context_overflow(&anyhow::Error::msg(
+            r#"chat endpoint returned 400 Bad Request: {"success":false,"data":null,"error":{"code":"context_limit","message":"The full request and output reserve exceed the configured model context","repairable":true,"retryable":false,"details":{"prompt_tokens":57547,"output_tokens":12288,"context_limit":65536,"prompt_budget":53248,"allowed_max_output":7989,"exact":true}}}"#
+        )));
+    }
+
+    /// A chatty failure that merely says "context" must not enter the trim loop: trimming cannot
+    /// fix it, and the loop would burn rounds before letting the real error propagate.
+    #[test]
+    fn the_word_context_alone_is_not_an_overflow() {
+        assert!(!is_context_overflow(&anyhow::Error::msg(
+            r#"chat endpoint returned 500: {"error":{"code":"internal","message":"failed to build request context for model"}}"#
+        )));
+        assert!(!is_context_overflow(&anyhow::anyhow!(
+            "context deadline exceeded"
         )));
     }
 
