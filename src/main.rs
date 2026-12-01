@@ -1837,7 +1837,8 @@ fn main() -> anyhow::Result<()> {
                     fixed,
                 };
                 let re = compile(&pattern, &opts)?;
-                let chunks = collect_chunks(&rr.root, glob.as_deref(), !no_ignore)?;
+                let state = glossa::walk::state_ignore(&rr.root, &rr.state_base);
+                let chunks = collect_chunks(&rr.root, glob.as_deref(), !no_ignore, state.as_ref())?;
                 for h in search_chunks(&chunks, &re, limit) {
                     let p = h.doc_path.display().to_string();
                     // Omit the location when empty; the record below carries the chunk ordinal,

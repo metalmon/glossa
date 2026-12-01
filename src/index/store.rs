@@ -1707,11 +1707,13 @@ pub fn dir_mtime_map_at(
         } else {
             format!("c:{}", r.label)
         };
-        collect_dir_mtimes(&root, true, &prefix, &mut map);
+        let state = crate::walk::state_ignore(&root, state_base);
+        collect_dir_mtimes(&root, true, &prefix, state.as_ref(), &mut map);
     }
     let notes_root = state_base.join(".glossa").join("notes");
     if notes_root.is_dir() {
-        collect_dir_mtimes(&notes_root, false, "n", &mut map);
+        // Notes are our own tree; the corpus whitelist does not apply to them.
+        collect_dir_mtimes(&notes_root, false, "n", None, &mut map);
     }
     Ok(map)
 }
@@ -1741,11 +1743,22 @@ fn collect_dir_mtimes(
     base: &Path,
     respect_ignore: bool,
     key_prefix: &str,
+    state: Option<&ignore::gitignore::Gitignore>,
     map: &mut BTreeMap<String, u128>,
 ) {
     let mut wb = WalkBuilder::new(base);
     crate::walk::configure_ignore(&mut wb, respect_ignore);
-    wb.filter_entry(|e| e.file_name() != ".glossa");
+    // Same matcher as the full walk: a directory this one still descends while the full walk
+    // drops its files can settle as unchanged with nothing in it.
+    let st = state.cloned();
+    wb.filter_entry(move |e| {
+        e.file_name() != ".glossa"
+            && !crate::walk::state_ignored(
+                st.as_ref(),
+                e.path(),
+                e.file_type().map(|t| t.is_dir()).unwrap_or(false),
+            )
+    });
     for result in wb.build() {
         let entry = match result {
             Ok(e) => e,
@@ -1812,7 +1825,12 @@ pub fn scan_delta_at(
             let (label, _) = split_doc_key(k, roots);
             label == r.label
         });
-        crate::walk::walk_files(&root_abs, None, true, &mut |path| {
+        // The type whitelist that lives beside the index, rooted at THIS root — compiled once per
+        // root rather than per entry. All three walks (this one, `collect_dir_mtimes` and
+        // `scan_dir_delta_into`) must be given the same matcher or they disagree about which files
+        // exist, which is the failure the `configure_ignore` doc comment describes.
+        let state = crate::walk::state_ignore(&root_abs, state_base);
+        crate::walk::walk_files(&root_abs, None, true, state.as_ref(), &mut |path| {
             let key = doc_key(&r.label, &root_abs, path);
             let sig = match file_sig(path) {
                 Ok(s) => s,
@@ -1885,7 +1903,7 @@ fn scan_notes_delta(dir: &Path, manifest: &Manifest, d: &mut Delta) -> anyhow::R
         d.notes_removed = manifest.notes.keys().cloned().collect();
         return Ok(());
     }
-    crate::walk::walk_files(&notes_root, None, false, &mut |path| {
+    crate::walk::walk_files(&notes_root, None, false, None, &mut |path| {
         let rel = path
             .strip_prefix(&notes_root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -1943,7 +1961,7 @@ pub fn orphan_notes_at(
     let notes_root = state_base.join(".glossa").join("notes");
     let mut orphans = Vec::new();
     if notes_root.is_dir() {
-        crate::walk::walk_files(&notes_root, None, false, &mut |path| {
+        crate::walk::walk_files(&notes_root, None, false, None, &mut |path| {
             let rel = path
                 .strip_prefix(&notes_root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -2929,6 +2947,7 @@ fn scan_dir_delta_into(
     label: &str,
     root_abs: &Path,
     manifest: &Manifest,
+    state: Option<&ignore::gitignore::Gitignore>,
     d: &mut Delta,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
@@ -2940,7 +2959,18 @@ fn scan_dir_delta_into(
     // walk indexes is deleted again by the next freshen of its directory.
     crate::walk::configure_ignore(&mut wb, true);
     wb.max_depth(Some(1));
-    wb.filter_entry(|e| e.file_name() != ".glossa" && !crate::walk::is_junk_file(e.file_name()));
+    // Same matcher as the full walk — see this function's doc comment: when this scan's rules
+    // differ, "scanned this dir, did not see it" reads as REMOVED and deletes an indexed file.
+    let st = state.cloned();
+    wb.filter_entry(move |e| {
+        e.file_name() != ".glossa"
+            && !crate::walk::is_junk_file(e.file_name())
+            && !crate::walk::state_ignored(
+                st.as_ref(),
+                e.path(),
+                e.file_type().map(|t| t.is_dir()).unwrap_or(false),
+            )
+    });
     for result in wb.build() {
         let entry = match result {
             Ok(e) => e,
@@ -3033,7 +3063,15 @@ fn scan_scoped_delta_at(
             .find(|r| r.label == label)
             .map(|r| abs_root(&r.path))
             .unwrap_or_else(|| abs_root(&roots[0].path));
-        scan_dir_delta_into(&dir_abs, &label, &root_abs, manifest, &mut d)?;
+        let state = crate::walk::state_ignore(&root_abs, state_base);
+        scan_dir_delta_into(
+            &dir_abs,
+            &label,
+            &root_abs,
+            manifest,
+            state.as_ref(),
+            &mut d,
+        )?;
         scanned_keys.insert(key.as_str());
     }
     for k in changed.iter().chain(added.iter()) {
