@@ -81,16 +81,55 @@ fn warn_if_compute_knobs_inert(cfg: &VerifyConfig) {
 /// machine that hit this bug: `scorer = loaded`, `ep_active = cuda`). A naive `is_file()` on a bare
 /// name would resolve it against the current directory and wrongly reject that install.
 pub fn ort_dylib_unavailable() -> Option<std::path::PathBuf> {
+    ort_dylib_unavailable_beside(ort_dylib_beside_exe())
+}
+
+/// [`ort_dylib_unavailable`], with the fallback runtime supplied rather than discovered, so the
+/// repair below is testable without a real dylib next to the test binary.
+fn ort_dylib_unavailable_beside(beside: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
     let val = std::env::var("ORT_DYLIB_PATH").ok()?;
     if !val.contains('/') && !val.contains('\\') {
         return None; // bare name: ort's own search order handles it, don't second-guess it
     }
     let path = std::path::PathBuf::from(val);
     if path.is_file() {
-        None
-    } else {
-        Some(path)
+        return None;
     }
+    // The value names nothing. On a machine where another product's installer injects it — the
+    // case this exists for — obeying it costs us the engine for no reason: our own deployment
+    // ships the runtime beside the binary, which is exactly what `ort` would have found had the
+    // variable been unset. Repoint it and carry on.
+    //
+    // The variable is what `ort` reads at lazy init, so the repair has to land there. It is this
+    // process's own environment, never anything persisted, and it is self-limiting: once set, the
+    // path exists and this branch cannot fire again.
+    // No fallback runtime: the value stands as unavailable. `None` here would mean "usable", and
+    // a caller trusting that would let `ort` touch the bad path — the abort this guard prevents.
+    let Some(beside) = beside else {
+        return Some(path);
+    };
+    eprintln!(
+        "[nli] ORT_DYLIB_PATH names a file that does not exist ({}); using the ONNX Runtime \
+         beside the binary instead ({})",
+        path.display(),
+        beside.display()
+    );
+    std::env::set_var("ORT_DYLIB_PATH", &beside);
+    None
+}
+
+/// The ONNX Runtime shipped next to our own executable — where every deployment of ours puts it,
+/// and what `ort` resolves a bare name to through the platform's own search order.
+fn ort_dylib_beside_exe() -> Option<std::path::PathBuf> {
+    let name = if cfg!(target_os = "windows") {
+        "onnxruntime.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
+    };
+    let path = std::env::current_exe().ok()?.parent()?.join(name);
+    path.is_file().then_some(path)
 }
 
 /// Build the runtime NLI scorer from `[verify.nli]`, or `None` (=> AC-only, fail-open — spec 4).
@@ -349,6 +388,7 @@ pub(crate) fn reader_reason_short(o: &GateOutcome) -> &'static str {
 #[cfg(test)]
 mod resolve_scorer_tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn base_cfg() -> VerifyConfig {
         VerifyConfig {
@@ -470,7 +510,58 @@ mod resolve_scorer_tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("deleted-dir").join("onnxruntime.dll");
         with_ort_dylib_path(Some(missing.to_str().unwrap()), || {
-            assert_eq!(ort_dylib_unavailable(), Some(missing.clone()));
+            assert_eq!(
+                ort_dylib_unavailable_beside(None),
+                Some(missing.clone()),
+                "nothing beside the binary to fall back to"
+            );
+        });
+    }
+
+    /// The case this machine actually hit: the value is injected by ANOTHER product's installer
+    /// and names a directory that no longer exists, while our own deployment carries the runtime
+    /// next to the binary. Losing the engine over someone else's stale variable is not acceptable,
+    /// so the dangling value is replaced rather than obeyed.
+    #[test]
+    fn a_dangling_dylib_path_is_repaired_from_the_runtime_beside_the_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let beside = dir.path().join("onnxruntime.dll");
+        std::fs::write(&beside, b"not a real dylib, just needs to exist").unwrap();
+        let missing = dir.path().join("deleted-dir").join("onnxruntime.dll");
+
+        with_ort_dylib_path(Some(missing.to_str().unwrap()), || {
+            assert_eq!(
+                ort_dylib_unavailable_beside(Some(beside.clone())),
+                None,
+                "usable after the repair, so no caller sees it as unavailable"
+            );
+            // `ort` reads the variable itself at lazy init, so the repair has to land THERE and
+            // not merely be returned to us.
+            assert_eq!(
+                std::env::var("ORT_DYLIB_PATH").ok().map(PathBuf::from),
+                Some(beside.clone()),
+                "the variable now names the runtime we found"
+            );
+        });
+    }
+
+    /// A value that is merely wrong must not be overwritten when it is WORKING: repair fires only
+    /// for a path that names nothing.
+    #[test]
+    fn an_existing_dylib_path_is_never_replaced_by_the_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured = dir.path().join("configured.dll");
+        std::fs::write(&configured, b"exists").unwrap();
+        let beside = dir.path().join("onnxruntime.dll");
+        std::fs::write(&beside, b"also exists").unwrap();
+
+        with_ort_dylib_path(Some(configured.to_str().unwrap()), || {
+            assert_eq!(ort_dylib_unavailable_beside(Some(beside)), None);
+            assert_eq!(
+                std::env::var("ORT_DYLIB_PATH").ok().map(PathBuf::from),
+                Some(configured.clone()),
+                "the operator's own working choice stands"
+            );
         });
     }
 
