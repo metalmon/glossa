@@ -6902,8 +6902,14 @@ mod tests {
     #[test]
     fn scoped_rescan_agrees_with_the_full_walk_on_an_uppercase_extension() {
         let dir = tempfile::tempdir().unwrap();
+        // The whitelist where it actually lives now. Written to the corpus root this test passed
+        // without touching the new code path at all: the walker reads a corpus-level file itself,
+        // so none of the three walks had to agree about OUR matcher — which is the thing whose
+        // disagreement deletes indexed files.
+        let g = dir.path().join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
         std::fs::write(
-            dir.path().join(".ignore"),
+            g.join(crate::walk::STATE_IGNORE_NAME),
             crate::default_ignore::DEFAULT_IGNORE,
         )
         .unwrap();

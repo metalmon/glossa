@@ -8,10 +8,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **`kb index` no longer writes anything into your corpus.** The default type whitelist used to be
-  seeded as a `.ignore` file among your documents, which surprised people — reasonably, since
-  everything else glossa keeps lives beside the index. It now goes to `<state>/.glossa/ignore` and
-  is still the one editable place that decides which file types are read.
+- **`kb index` no longer drops a file among your documents.** The default type whitelist used to be
+  seeded as a `.ignore` at the top of the corpus, which surprised people — reasonably, since
+  everything else glossa keeps lives in its own `.glossa` directory. It now goes to
+  `<state>/.glossa/ignore`, next to the index, and is still the one editable place that decides
+  which file types are read. (With the default co-located state directory that path is inside the
+  corpus folder — but inside the `.glossa` directory glossa already owns and already skips, not
+  among your files.)
 
   **Nothing to migrate.** A corpus that already carries its own `.ignore` or `.gitignore` keeps it,
   it still wins where the two disagree, and no second whitelist is written beside the index for it.

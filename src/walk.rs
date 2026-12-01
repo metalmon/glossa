@@ -66,6 +66,17 @@ pub const STATE_IGNORE_NAME: &str = "ignore";
 /// something different depending on where `kb` was launched from. Rooting it at the file's own
 /// directory would be just as wrong in a quieter way: `/vendor/` would then address `.glossa/`.
 pub fn state_ignore(root: &Path, state_base: &Path) -> Option<ignore::gitignore::Gitignore> {
+    // A root that carries its own ignore file is governed by THAT file alone. Precedence between
+    // the two is not symmetric and cannot be made so here: the walker's standard filters run
+    // first, so a corpus-level IGNORE does beat this whitelist — but a corpus-level `!rule`
+    // survives the walker only to be dropped by our own `filter_entry` afterwards. Reachable, and
+    // it bit a real shape: in a multi-root corpus a fresh root seeds the SHARED file, and a second
+    // root with its own `.ignore` (which `seed_if_absent` correctly declines to overwrite) would
+    // then be type-whitelisted by a file written for its neighbour. Stepping aside restores what
+    // was promised — a root with its own ignore file keeps using it, and it still wins.
+    if root.join(".ignore").exists() || root.join(".gitignore").exists() {
+        return None;
+    }
     let file = state_base.join(".glossa").join(STATE_IGNORE_NAME);
     if !file.is_file() {
         return None;
@@ -404,5 +415,29 @@ mod state_ignore_tests {
 
         assert!(state_ignore(corpus.path(), state.path()).is_none());
         assert_eq!(walked(corpus.path(), state.path()), vec!["anything.xyz"]);
+    }
+
+    /// Finding from review: precedence between the two files is NOT symmetric. A corpus-level
+    /// ignore beats this whitelist (the walker's standard filters run first), but a corpus-level
+    /// `!rule` survived the walker only to be dropped by our own `filter_entry`. The shape that
+    /// bit: a multi-root corpus where a fresh root seeds the SHARED whitelist and a second root
+    /// with its own `.ignore` gets governed by a file written for its neighbour.
+    #[test]
+    fn a_root_with_its_own_ignore_file_is_not_governed_by_the_shared_whitelist() {
+        let (corpus, state) = corpus_and_state();
+        // The corpus re-includes a type the shared whitelist knows nothing about.
+        std::fs::write(corpus.path().join(".ignore"), "*\n!*/\n!*.weird\n").unwrap();
+        std::fs::write(corpus.path().join("kept.weird"), b"data").unwrap();
+        write_state_ignore(state.path(), crate::default_ignore::DEFAULT_IGNORE);
+
+        assert!(
+            state_ignore(corpus.path(), state.path()).is_none(),
+            "a root with its own file steps out of the shared whitelist entirely"
+        );
+        assert_eq!(
+            walked(corpus.path(), state.path()),
+            vec!["kept.weird"],
+            "its own `!rule` decides, as it did before the whitelist moved"
+        );
     }
 }

@@ -1837,7 +1837,14 @@ fn main() -> anyhow::Result<()> {
                     fixed,
                 };
                 let re = compile(&pattern, &opts)?;
-                let state = glossa::walk::state_ignore(&rr.root, &rr.state_base);
+                // `--no-ignore` must bypass the type whitelist too, or it stops meaning what it
+                // says. It used to work by accident: the whitelist lived in the corpus's own
+                // `.ignore`, which `standard_filters(false)` skips. Now that we evaluate the file
+                // ourselves, the bypass has to be explicit — otherwise `--scan --no-ignore` over
+                // `setup.exe` returns nothing, which is the opposite of the flag's documented job.
+                let state = (!no_ignore)
+                    .then(|| glossa::walk::state_ignore(&rr.root, &rr.state_base))
+                    .flatten();
                 let chunks = collect_chunks(&rr.root, glob.as_deref(), !no_ignore, state.as_ref())?;
                 for h in search_chunks(&chunks, &re, limit) {
                     let p = h.doc_path.display().to_string();
@@ -2131,9 +2138,13 @@ fn main() -> anyhow::Result<()> {
                     glossa::ontology_templates::Written::Overwritten => unreachable!("force=false"),
                 }
             }
-            // Seed a default whitelist `.ignore` on a corpus that has none, so a first index doesn't
-            // slurp installers/archives/temp files as text. Never clobbers an existing ignore setup.
-            // Per ROOT, not just the primary one: the whitelist is what keeps the walk off binaries,
+            // Seed a default type whitelist BESIDE THE INDEX (`<state>/.glossa/ignore`) when no
+            // ignore file governs the corpus yet, so a first index doesn't slurp
+            // installers/archives/temp files as text. Never clobbers an existing ignore setup, and
+            // never writes among the documents — that dotfile in the corpus root was the surprise
+            // this replaced.
+            // Still looped per ROOT, not just the primary one: the whitelist is what keeps the
+            // walk off binaries,
             // and a multi-root corpus used to seed only `rr.root`, silently leaving every other root
             // — typically the big shared one — walking everything. A root that cannot be written
             // (a share mounted read-only) says so once: it still indexes, just without the filter.
@@ -2146,7 +2157,7 @@ fn main() -> anyhow::Result<()> {
                 match glossa::default_ignore::seed_if_absent(&r.path, &rr.state_base) {
                     Some(p) => eprintln!(
                         "wrote default {} (whitelist of supported types) — edit it to tune what's \
-                         indexed; nothing is written into the corpus itself",
+                         indexed; your documents are not written to",
                         p.display()
                     ),
                     // Nothing to say when a whitelist already governs this root, wherever it
