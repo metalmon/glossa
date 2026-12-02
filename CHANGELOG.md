@@ -6,6 +6,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A binary built without `http-scorer` now says so when a corpus asks for `scorer = "http"`.** It
+  used to fall back to AC-only in silence: the feature is off by default, so the HTTP branch
+  compiles away, `scorer = "http"` falls through to the `in_process` test, and the gate serves on
+  the lexical signal alone while the operator sees a configured remote verifier and a green gate.
+  Measured on a deployed binary: twelve probes with the endpoint moved to a dead port returned
+  byte-identical scores and decisions, because nothing was ever sent. The line is printed once per
+  process, names the endpoint it cannot reach, and says what to rebuild with — matching what the
+  neighbouring ONNX-Runtime branch already did and what `docs/configuration.md` promises for the
+  reranker's backend key.
+
 ### Changed
 
 - **A scanned PDF no longer indexes nonsense as if it were its text.** A document whose every page

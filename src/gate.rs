@@ -50,6 +50,45 @@ pub fn verify_outcome(
     verify_outcome_with_scorer(glossa_dir, answer, chunk_paths, scorer.as_deref())
 }
 
+/// What to say when the configuration asks for the remote scorer and this binary has no client to
+/// reach it with. `None` when the configuration asks for anything else.
+///
+/// Without the `http-scorer` feature the http branch of `resolve_scorer` compiles away, so
+/// `scorer = "http"` falls through to the `in_process` test, returns `None`, and the gate fails
+/// open to AC-only. That is the right fallback and the wrong silence: the operator configured a
+/// remote verifier, got a local approximation, and sees a green gate either way. Measured on a
+/// deployed binary without the feature: twelve probes with the endpoint pointed at a dead port
+/// returned byte-identical scores and decisions, and no `reason` the remote path can produce ever
+/// appeared. The neighbouring ORT branch already reports its own missing runtime, and
+/// `docs/configuration.md` promises as much for the reranker's backend key — "A typo is rejected
+/// (fail-open to plain BM25), not silently mis-sent".
+#[cfg(not(feature = "http-scorer"))]
+fn http_scorer_missing_message(cfg: &VerifyConfig) -> Option<String> {
+    (cfg.scorer.as_deref() == Some("http")).then(|| {
+        format!(
+            "[verify.nli] scorer = \"http\" but this binary was built without the `http-scorer` \
+             feature: there is no client to reach {}, so the gate falls back to AC-only. Rebuild \
+             with `--features http-scorer` to use it.",
+            cfg.endpoint.as_deref().unwrap_or("the configured endpoint")
+        )
+    })
+}
+
+/// With the feature compiled in there is nothing to report: the branch exists and handles it.
+#[cfg(feature = "http-scorer")]
+fn http_scorer_missing_message(_cfg: &VerifyConfig) -> Option<String> {
+    None
+}
+
+/// Print [`http_scorer_missing_message`] ONCE per process. `resolve_scorer` runs per verify
+/// request, and a line repeated per request is a line an operator learns to scroll past.
+fn warn_http_scorer_missing(cfg: &VerifyConfig) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let Some(message) = http_scorer_missing_message(cfg) {
+        ONCE.call_once(|| eprintln!("{message}"));
+    }
+}
+
 /// Say when a compute knob was configured on a path that cannot honour it — the NLI counterpart of
 /// `retrieve::rerank::warn_if_compute_knobs_inert`. A remote scorer batches and threads on its own
 /// side, so a client-side setting does nothing there, and silence is exactly what made the device
@@ -144,6 +183,7 @@ fn ort_dylib_beside_exe() -> Option<std::path::PathBuf> {
     not(feature = "nli-burn")
 ))]
 pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
+    warn_http_scorer_missing(cfg);
     #[cfg(feature = "http-scorer")]
     if cfg.scorer.as_deref() == Some("http") {
         warn_if_compute_knobs_inert(cfg);
@@ -196,6 +236,7 @@ pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
 /// downgrades to `None` (AC-only), never propagated.
 #[cfg(feature = "nli-burn")]
 pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
+    warn_http_scorer_missing(cfg);
     #[cfg(feature = "http-scorer")]
     if cfg.scorer.as_deref() == Some("http") {
         warn_if_compute_knobs_inert(cfg);
@@ -233,6 +274,7 @@ pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
 /// No engine feature on => no in-process scorer is even compiled; always `None` (AC-only).
 #[cfg(not(any(feature = "nli", feature = "nli-dynamic", feature = "nli-burn")))]
 pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
+    warn_http_scorer_missing(cfg);
     #[cfg(feature = "http-scorer")]
     if cfg.scorer.as_deref() == Some("http") {
         warn_if_compute_knobs_inert(cfg);
@@ -415,6 +457,33 @@ mod resolve_scorer_tests {
             timeout_ms: 5000,
             api_key: None,
         }
+    }
+
+    /// A build that cannot speak HTTP must SAY so when the configuration asks it to. Without the
+    /// feature the http branch compiles away, `scorer = "http"` falls through to the `in_process`
+    /// test and the gate fails open to AC-only — and the operator sees a green gate either way.
+    /// Measured by a peer on this machine's deployed binary: twelve probes with the endpoint moved
+    /// to a dead port returned byte-identical scores and decisions, because nothing was ever sent.
+    #[cfg(not(feature = "http-scorer"))]
+    #[test]
+    fn a_build_without_the_http_client_says_so_when_the_config_asks_for_it() {
+        let mut cfg = base_cfg();
+        cfg.scorer = Some("http".into());
+        cfg.endpoint = Some("http://gpu:8080".into());
+        let msg = http_scorer_missing_message(&cfg).expect("must report it");
+        assert!(
+            msg.contains("http-scorer"),
+            "names the missing feature: {msg}"
+        );
+        assert!(msg.contains("http://gpu:8080"), "names the endpoint: {msg}");
+
+        cfg.scorer = Some("in_process".into());
+        assert!(
+            http_scorer_missing_message(&cfg).is_none(),
+            "only the configuration that asks for HTTP is affected"
+        );
+        cfg.scorer = None;
+        assert!(http_scorer_missing_message(&cfg).is_none());
     }
 
     #[cfg(feature = "http-scorer")]
