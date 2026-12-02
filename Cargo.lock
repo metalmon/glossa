@@ -5298,7 +5298,7 @@ dependencies = [
 [[package]]
 name = "pdf_oxide"
 version = "0.3.78"
-source = "git+https://github.com/metalmon/pdf_oxide-patched?rev=d9ed0ef76a3d5165cd91874a9c363fc7ee6835b9#d9ed0ef76a3d5165cd91874a9c363fc7ee6835b9"
+source = "git+https://github.com/metalmon/pdf_oxide-patched?rev=83156619902d559dd6fd7e388176ab214ee3322a#83156619902d559dd6fd7e388176ab214ee3322a"
 dependencies = [
  "aes 0.9.2",
  "base64 0.23.1",

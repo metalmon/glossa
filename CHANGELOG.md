@@ -8,6 +8,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **A scanned PDF no longer indexes nonsense as if it were its text.** A document whose every page
+  is a picture of a document never had any text in it: whatever text it carries was added over the
+  pictures afterwards, by a scanner's own software or a converter. Some of those layers are fine
+  and some are unusable, and nothing in a text layer tells you which you have — measured on real
+  scanned orders and certificates, pages that render as Cyrillic extracted as fluent Latin, one
+  letter substituted for another, with every character wrong and the character count right. Such
+  text is indistinguishable from real text to anything downstream: it answers searches with the
+  wrong document, and it pollutes the term frequencies, duplicate detection and graph that the
+  rest of the corpus depends on.
+
+  glossa now indexes **no text** for those documents, which puts them exactly where they belong —
+  in the set of documents that have no text and need recognising. `kb search --empty` lists them.
+
+  **Only whole scans are affected.** A document that merely draws one page as an image — a contents
+  page, a signature block, a form — was assembled on a computer, its text was authored, and it is
+  untouched. On two real corpora that distinction is the difference between keeping a 185-page
+  manual's table of contents and throwing it away.
+
 - **`kb index` no longer drops a file among your documents.** The default type whitelist used to be
   seeded as a `.ignore` at the top of the corpus, which surprised people — reasonably, since
   everything else glossa keeps lives in its own `.glossa` directory. It now goes to
