@@ -163,21 +163,30 @@ filetime = "0.2"
 [workspace]
 members = ["eval", "constraint", "glossa-nli"]
 
-# TEMPORARY, remove when upstream releases the fix (yfedoseev/pdf_oxide#3345).
+# `metalmon/pdf_oxide-patched` is the published `pdf_oxide` 0.3.78 tarball — NOT upstream's 319 MB
+# git history, so this clone costs ~9 MB and `Swatinem/rust-cache` keeps it after the first job —
+# plus three patches, each stated in its `README-PATCH.md` as the Apache-2.0 notices require:
 #
-# `pdf_oxide` 0.3.78 drops every continuation line of a `/ToUnicode` `beginbfrange` whose
-# destination array is split across lines — which is how any producer writes a long one, 16 values
-# per line. The lost codes then reach its "Direct Unicode" fallback, which emits the raw code AS a
-# character, so a document comes out with the right NUMBER of characters and the wrong characters:
-# confidently wrong text that nothing downstream can tell from real text. Measured on two real
-# documents: 0 Cyrillic characters extracted where the reference extractor reads 24 813 and 15 946.
-#
-# `metalmon/pdf_oxide-patched` is the published 0.3.78 tarball — NOT upstream's 319 MB git history,
-# so this clone costs ~9 MB and `Swatinem/rust-cache` keeps it after the first job — plus one patch
-# to `src/fonts/cmap.rs` that joins continuation lines until the brackets balance. Apache-2.0
-# notices are unchanged and the change is stated there, as the licence requires.
+# 1. A `/ToUnicode` `beginbfrange` whose destination array is split across lines lost every
+#    continuation line — which is how any producer writes a long one, 16 values per line. The lost
+#    codes then reach the "Direct Unicode" fallback, which emits the raw code AS a character, so a
+#    document comes out with the right NUMBER of characters and the wrong characters. Measured on
+#    two real documents: 0 Cyrillic characters where the reference extractor reads 24 813 and
+#    15 946. Reported as yfedoseev/pdf_oxide#3345; DROP THIS PATCH when that is released.
+# 2. The outline item tree had no depth or cycle guard, and a self-referential `/First` overflowed
+#    the stack — which aborts the process rather than unwinding, so no `catch_unwind` could hold
+#    it. Also upstream's bug; drop it when fixed there.
+# 3. A document whose EVERY page is a picture of a document returns no text. Such a file had no
+#    authoring step, and the layer somebody's software added over the pictures cannot be judged
+#    from inside the library: measured on scanned orders and certificates, pages that render as
+#    Cyrillic came back as fluent Latin with every character wrong and the character count right,
+#    and they passed every quality signal the library has. This one is OURS — a deliberate
+#    divergence in extraction semantics, not a bug fix — so it does not go upstream and does not
+#    expire with 1 and 2. The judgement is the document's, not the page's: a manual that merely
+#    draws its contents page as one image keeps its text, and on two real corpora that
+#    distinction saved 4 990 correct characters while still emptying every broken scan.
 #
 # Pinned by `rev`, never a branch: a moving patch source would make `--locked` builds
 # irreproducible.
 [patch.crates-io]
-pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "d9ed0ef76a3d5165cd91874a9c363fc7ee6835b9" }
+pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "83156619902d559dd6fd7e388176ab214ee3322a" }

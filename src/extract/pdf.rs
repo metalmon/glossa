@@ -427,4 +427,104 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].location.display(), "(no-text)");
     }
+
+    /// Prints, for every PDF under a directory, what the extractor sees and what we end up
+    /// indexing: the per-page text-vs-OCR verdicts, how many pages are a picture of the whole
+    /// sheet, whether the document is a scan, and the characters the chunks carry.
+    ///
+    /// This is the instrument that settled the scanned-text question, and it stays because the
+    /// claim it checks is about real documents and cannot be made by a fixture: a document that
+    /// is only pictures must index NO characters, and one that merely draws a page as a picture
+    /// must keep all of them. A no-op unless `GLOSSA_OCR_SCAN=<dir>` names a directory to walk.
+    ///
+    /// It prints failures rather than skipping them. An earlier version used `let Ok(..) else
+    /// continue` and a corpus with live readers on it silently dropped one file from a 221-entry
+    /// listing, which is also why `entries.flatten()` below deserves suspicion: it discards an
+    /// entry it cannot read and says nothing.
+    #[test]
+    fn ocr_classification_scan() {
+        use pdf_oxide::extractors::auto::PageKind;
+        use pdf_oxide::PdfDocument;
+
+        let Ok(root) = std::env::var("GLOSSA_OCR_SCAN") else {
+            return;
+        };
+
+        let mut stack = vec![std::path::PathBuf::from(&root)];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    != Some("pdf".to_string())
+                {
+                    continue;
+                }
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        println!("READ-FAILED {e} {}", path.display());
+                        continue;
+                    }
+                };
+                let doc = match PdfDocument::from_bytes(bytes) {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        println!("OPEN-FAILED {e} {}", path.display());
+                        continue;
+                    }
+                };
+                let cls = match doc.classify_document() {
+                    Ok(cls) => cls,
+                    Err(e) => {
+                        println!("CLASSIFY-FAILED {e} {}", path.display());
+                        continue;
+                    }
+                };
+                let mut counts = [0usize; 5];
+                for k in &cls.pages {
+                    counts[match k {
+                        PageKind::TextLayer => 0,
+                        PageKind::Scanned => 1,
+                        PageKind::ImageText => 2,
+                        PageKind::Mixed => 3,
+                        PageKind::Empty => 4,
+                        _ => 4,
+                    }] += 1;
+                }
+                // How much of the document is picture, page by page. A single full-page figure in
+                // an authored manual makes a MAX read 1.00, so this counts pages rather than
+                // taking an extreme — the count is what separates a scan from a manual.
+                let sheets = (0..cls.pages.len())
+                    .filter(|p| doc.page_is_raster_sheet(*p).unwrap_or(false))
+                    .count();
+                // What the indexer actually gets, end to end.
+                let chunks = PdfExtractor
+                    .extract(&path, &std::fs::read(&path).unwrap_or_default())
+                    .unwrap_or_default();
+                let chars: usize = chunks.iter().map(|c| c.text.chars().count()).sum();
+                println!(
+                    "is_scan={} chars={chars} pages={} sheets={sheets} text={} scanned={} imgtext={} mixed={} empty={} ocr={} {}",
+                    doc.is_raster_scan(),
+                    cls.pages.len(),
+                    counts[0],
+                    counts[1],
+                    counts[2],
+                    counts[3],
+                    counts[4],
+                    cls.pages_needing_ocr.len(),
+                    path.display()
+                );
+            }
+        }
+    }
 }
