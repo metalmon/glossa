@@ -8,6 +8,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`read` with `page_image` now returns the page, not the picture underneath it.** A page whose
+  background is one scanned image used to be handed back as that image alone, byte-for-byte, to
+  skip a re-encode. On a real scanned order that background was a pale sheet carrying one legible
+  line: the stamps, the rules and the page's text layer are all drawn ON TOP of it, and none of
+  them were in the picture. An agent asking to look at the page saw a near-blank sheet while a PDF
+  viewer showed a complete document. The same shortcut also handed back whatever resolution the
+  scan happened to have — 150 DPI on that order, below the 200 DPI the tool documents.
+
+  Every page now goes through the rasterizer, which draws what the page draws, at 200 DPI. A
+  single-image scan finer than that is re-encoded rather than passed through, which costs a little
+  detail on a 300 DPI scan; nothing measured was passing through at better than 200 DPI, and page
+  images still fit inside the MCP frame (JPEG at this DPI is what makes that true — the PNG renders
+  that originally motivated the shortcut did not).
+
 - **A binary built without `http-scorer` now says so when a corpus asks for `scorer = "http"`.** It
   used to fall back to AC-only in silence: the feature is off by default, so the HTTP branch
   compiles away, `scorer = "http"` falls through to the `in_process` test, and the gate serves on
