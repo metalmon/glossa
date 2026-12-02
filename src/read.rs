@@ -248,11 +248,27 @@ fn extract_pdf_page_images(path: &Path, page: u64, max: usize) -> anyhow::Result
     Ok(out)
 }
 
-/// Render one PDF page (1-based) to an image.
+/// Dots per inch for a rendered page image. The `read` tool's own description promises this
+/// number, so it is the one place it is written down.
+const PAGE_IMAGE_DPI: u32 = 200;
+
+/// Render one PDF page (1-based) to a JPEG at [`PAGE_IMAGE_DPI`]. Empty on failure.
 ///
-/// A page that is a single full-bleed embedded scan is returned byte-for-byte
-/// from the source PDF (original JPEG, no re-encode). Everything else is
-/// rasterized to JPEG @ 200 DPI. Empty on failure.
+/// Every page goes through the rasterizer, which draws what the page draws. There used to be a
+/// fast path that recognised "a single full-bleed embedded scan" and handed that image back
+/// byte-for-byte, to skip a re-encode. It recognised the wrong pages: `extract_images` reports
+/// only the rasters it decodes, so on a real scanned order it answered ONE while the page painted
+/// eleven — a background JPEG under ten CCITT stamps and rules — and the page also carried a text
+/// layer. The fast path returned the background alone, and an agent asking to look at that page
+/// got a near-blank sheet with one legible line on it while a PDF viewer showed a full document.
+///
+/// The optimisation is not worth a second behaviour. It also quietly handed back whatever
+/// resolution the scan had, which on that same order was 1240x1754 across A4 — 150 DPI, below what
+/// this tool says it returns. One path means one promise: the page, drawn whole, at a known
+/// resolution. A single-image scan finer than that is re-encoded rather than passed through, which
+/// costs a little detail on a 300 DPI scan; nothing in the corpora measured when this was removed
+/// took the fast path at better than 200 DPI, and the guard below keeps the result inside the MCP
+/// frame.
 pub fn render_pdf_page(path: &Path, page: u64) -> anyhow::Result<Option<DocImage>> {
     use pdf_oxide::rendering::{render_page, ImageFormat, RenderOptions};
     use pdf_oxide::PdfDocument;
@@ -263,10 +279,7 @@ pub fn render_pdf_page(path: &Path, page: u64) -> anyhow::Result<Option<DocImage
     let Ok(document) = PdfDocument::open(path) else {
         return Ok(None);
     };
-    if let Some(image) = full_bleed_scan(&document, page_index) {
-        return Ok(Some(image));
-    }
-    let mut options = RenderOptions::with_dpi(200);
+    let mut options = RenderOptions::with_dpi(PAGE_IMAGE_DPI);
     options.format = ImageFormat::Jpeg;
     let Ok(image) = render_page(&document, page_index, &options) else {
         return Ok(None);
@@ -275,39 +288,6 @@ pub fn render_pdf_page(path: &Path, page: u64) -> anyhow::Result<Option<DocImage
         mime: "image/jpeg".into(),
         bytes: image.data,
     }))
-}
-
-/// If the page is exactly one image filling the media box, return it as-is.
-fn full_bleed_scan(document: &pdf_oxide::PdfDocument, page_index: usize) -> Option<DocImage> {
-    use pdf_oxide::extractors::ImageData;
-
-    let images = document.extract_images(page_index).ok()?;
-    if images.len() != 1 {
-        return None;
-    }
-    let image = &images[0];
-    if image.rotation_degrees() != 0 {
-        return None;
-    }
-    let bbox = image.bbox()?;
-    let media = document.get_page_media_box(page_index).ok()?;
-    let (x0, y0, x1, y1) = media;
-    // Tolerate rounding to the point: bbox must cover the media box.
-    const EPS: f32 = 1.0;
-    let covers = bbox.x <= x0 + EPS
-        && bbox.y <= y0 + EPS
-        && bbox.x + bbox.width >= x1 - EPS
-        && bbox.y + bbox.height >= y1 - EPS;
-    if !covers {
-        return None;
-    }
-    let ImageData::Jpeg(bytes) = image.data() else {
-        return None;
-    };
-    Some(DocImage {
-        mime: "image/jpeg".into(),
-        bytes: bytes.to_vec(),
-    })
 }
 
 fn extract_zip_media(path: &Path, max: usize) -> anyhow::Result<Vec<DocImage>> {
@@ -617,7 +597,7 @@ mod image_tests {
     }
 
     #[test]
-    fn full_bleed_scan_passes_original_jpeg_through() {
+    fn a_scanned_page_is_drawn_whole_not_handed_back_as_its_background_image() {
         let p = fixture("order365.pdf");
         // Large scanned-PDF fixtures are kept local-only (untracked), so skip
         // when absent — e.g. a clean checkout or CI without the local fixtures.
@@ -629,17 +609,23 @@ mod image_tests {
             .expect("scan page 1 should render");
         assert_eq!(rendered.mime, "image/jpeg");
         assert!(rendered.bytes.starts_with(b"\xff\xd8"));
-        // The page is one full-page JPEG scan; the original bytes must be
-        // returned verbatim (not re-rasterized/re-encoded).
+        // This page's embedded raster is NOT the page: it sits under stamps, rules and a text
+        // layer, and returning it alone cost an agent everything else on the sheet. Handing back
+        // the embedded bytes verbatim is exactly what must not happen again.
         let extracted = extract_images(&p, 1, 1).unwrap();
         assert_eq!(extracted.len(), 1);
-        assert_eq!(rendered.bytes, extracted[0].bytes);
+        assert_ne!(
+            rendered.bytes, extracted[0].bytes,
+            "the page image must be the rendered page, not its background raster"
+        );
     }
 
     #[test]
-    fn full_bleed_scan_page_fits_under_mcp_line_limit() {
+    fn a_rendered_scan_page_fits_under_the_mcp_line_limit() {
         // Regression: 200 DPI PNG renders of these scan pages exceeded the
-        // 4 MiB MCP stdio line limit and hung page_image calls.
+        // 4 MiB MCP stdio line limit and hung page_image calls. JPEG at the
+        // same DPI is what keeps them inside it, which is what lets every page
+        // go through the rasterizer rather than needing a pass-through path.
         let cap_bytes = 4 * 1024 * 1024;
         for name in ["order365.pdf", "order455.pdf", "pril1.pdf"] {
             let p = fixture(name);
