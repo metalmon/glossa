@@ -1344,10 +1344,14 @@ mod tests {
         // connection's pre-auth handshake permit is released (proven independently by (b) below).
         let tcp2 = TcpStream::connect(addr).await.unwrap();
         let server_name2 = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
-        match connector.connect(server_name2, tcp2).await {
+        // (a') A handshake that FAILED as the server shed the connection at/around handshake time is
+        // also a valid full-cap shed: no cap slot was granted, and the handshake permit is released
+        // as the task ends. (b) below still proves the permit was not leaked, so there is nothing to
+        // assert on that arm.
+        if let Ok(mut excess) = connector.connect(server_name2, tcp2).await {
             // (a) Handshake completed -> the connection must be SHED promptly, not parked on a slot
             // that will never free.
-            Ok(mut excess) => {
+            {
                 use tokio::io::AsyncReadExt;
                 let mut buf = [0u8; 16];
                 let shed =
@@ -1361,10 +1365,6 @@ mod tests {
                     ),
                 }
             }
-            // (a') Handshake failed as the server shed the connection at/around handshake time -- also
-            // a valid full-cap shed (no cap slot granted; the handshake permit is released as the task
-            // ends). (b) below still proves the permit was not leaked.
-            Err(_) => {}
         }
 
         // (b) A BRAND-NEW connection's handshake must still be admitted at the pre-auth gate --
