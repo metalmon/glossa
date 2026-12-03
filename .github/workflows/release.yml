@@ -34,6 +34,22 @@ jobs:
     name: build (${{ matrix.target }} · ${{ matrix.engine }})
     needs: lint
     runs-on: ${{ matrix.os }}
+    # A Windows row's RUSTFLAGS is set HERE rather than in `.cargo/config.toml`, and it repeats that
+    # file's `/STACK:8388608` on purpose: a RUSTFLAGS in the ENVIRONMENT REPLACES the config's
+    # `rustflags` wholesale instead of adding to it, so a build that sets only `+crt-static` would
+    # silently drop the 8 MB main stack `kb`'s deeper search/index paths need. Both flags or neither.
+    # The empty value on every non-Windows row is fine for the same reason read backwards: the only
+    # `rustflags` in that config file sit behind `cfg(target_env = "msvc")`, so there is nothing
+    # there for an empty RUSTFLAGS to suppress.
+    #
+    # `+crt-static` is what lets `kb.exe` start on a machine with no Visual C++ redistributable
+    # installed: a default MSVC build imports vcruntime140.dll. It rides only the rows marked
+    # `crt_static` in the matrix below.
+    #
+    # Every cargo invocation in this job passes `--target`, which is what keeps these flags off the
+    # build scripts and proc macros -- those compile for the host, unflagged.
+    env:
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && format('-C link-arg=/STACK:8388608{0}', matrix.crt_static && ' -C target-feature=+crt-static' || '') || '' }}
     strategy:
       fail-fast: false
       # One row per (platform, engine). The engine name lands in the archive filename, because that
@@ -66,6 +82,16 @@ jobs:
       # Every `kb` row carries `tls`: a released binary must be able to serve https itself. The
       # cargo default stays plaintext (the feature is opt-in for a from-source build), but a shipped
       # `kb` runs as a host service behind no reverse proxy, so terminating TLS is its own job.
+      #
+      # `crt_static: true` marks the Windows rows linked against the STATIC MSVC runtime, so the
+      # binaries import no vcruntime140.dll and run on a bare Windows with no redistributable. It is
+      # on `none`, `vulkan` and `cuda13` -- the rows that link no prebuilt C++ at build time
+      # (`cuda13` is ort's `load-dynamic`: nothing is linked here, and the onnxruntime.dll it loads
+      # at runtime carries its own CRT, which is not a conflict). NOT on `directml`: that row links
+      # ort's prebuilt `onnxruntime.lib`, built against the DYNAMIC runtime, and mixing the two is a
+      # hard LNK2038 -- that row keeps needing the redistributable. If a marked row ever fails to
+      # link, suspect the C code behind `tls` (aws-lc) and drop the mark from that row, not the
+      # feature.
       matrix:
         include:
           # `engine` used to read `ort` on three rows that are three DIFFERENT engines (DirectML,
@@ -74,7 +100,7 @@ jobs:
           #
           # No engine at all: BM25 retrieval only. `kbi` cannot exist here — it has nothing to serve.
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "", crt_static: true }
           - { os: macos-latest,   target: aarch64-apple-darwin,     archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "" }
           - { os: macos-latest,   target: x86_64-apple-darwin,      archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "" }
           # Every ENGINE row also carries `http-scorer`. A build without it ignores
@@ -102,7 +128,7 @@ jobs:
           # Runtime falls back to the CPU execution provider.
           # ONNX Runtime, LOAD-DYNAMIC: nothing is linked at build time, so the GPU-capable runtime
           # travels with the archive (cuda13, fetched below) or is supplied by the operator (rocm).
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer", kbx_flags: "--features nli-cuda,http-scorer", build_server: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer", kbx_flags: "--features nli-cuda,http-scorer", build_server: true, crt_static: true }
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer", kbx_flags: "--features nli-cuda,http-scorer", build_server: true }
           # ROCm ships no runtime of its own: Microsoft publishes NO ROCm build of ONNX Runtime for
           # any platform (the `onnxruntime-gpu` PyPI line builds against CUDA alone — 13 as of the
@@ -117,7 +143,7 @@ jobs:
           # kb-eval's `nli-burn`. No `build_server` yet: `kbi` still holds concrete ORT types, so it
           # joins these rows with the change that makes the server engine-agnostic.
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: vulkan, kb_flags: "--features nli-burn-vulkan,tls,http-scorer", kbx_flags: "--features nli-burn,http-scorer", build_server: true }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: vulkan, kb_flags: "--features nli-burn-vulkan,tls,http-scorer", kbx_flags: "--features nli-burn,http-scorer", build_server: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: vulkan, kb_flags: "--features nli-burn-vulkan,tls,http-scorer", kbx_flags: "--features nli-burn,http-scorer", build_server: true, crt_static: true }
     steps:
       - uses: actions/checkout@v4
 
@@ -143,6 +169,19 @@ jobs:
         # the build compiled. A `none` row still cannot have it — there is nothing to serve.
         if: matrix.build_server
         run: cargo build --release --locked --target ${{ matrix.target }} -p kb-eval --bin kbi ${{ matrix.kbx_flags }}
+
+      - name: Assert the binaries import no vcruntime (crt_static rows)
+        # The whole point of `+crt-static` is a binary that starts on a Windows with no Visual C++
+        # redistributable, and a dropped flag fails NOWHERE here -- it fails on the operator's
+        # machine, at startup, with a dialog about a missing dll. A PE records each imported dll's
+        # name as plain ASCII, so a string scan catches it without needing dumpbin on PATH.
+        if: matrix.crt_static
+        shell: pwsh
+        run: |
+          $exes = Get-ChildItem "target/${{ matrix.target }}/release/*.exe"
+          $bad = $exes | Where-Object { Select-String -Path $_ -Pattern 'vcruntime140' -Encoding ascii -Quiet }
+          if ($bad) { Write-Error "static-CRT row still imports vcruntime140: $($bad.Name -join ', ')"; exit 1 }
+          Write-Host "no vcruntime140 import in: $($exes.Name -join ', ')"
 
       - name: Fetch ONNX Runtime CUDA-13 DLLs (Windows cuda13)
         # nli-cuda uses ort's `load-dynamic`: nothing is linked/downloaded at build time, so the
