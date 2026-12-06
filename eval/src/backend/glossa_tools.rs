@@ -924,8 +924,12 @@ mod tests {
         )
         .0;
         assert!(out.contains("maxTsdr"), "got: {out}");
-        // 1st (and only) written chunk -> seq 1 -> ord 1.
-        assert!(out.contains("d.pdf#1:"), "carries path#n read key: {out}");
+        // 1st (and only) written chunk -> seq 1 -> ord 1. The read key is the block HEADING now
+        // (`grep::render_grouped`), so it is a line of its own rather than a per-line prefix.
+        assert!(
+            out.lines().any(|l| l == "d.pdf#1"),
+            "carries path#n read key: {out}"
+        );
     }
 
     #[test]
