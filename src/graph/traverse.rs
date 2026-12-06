@@ -263,9 +263,21 @@ pub fn reach(
                         forward: fwd,
                     }),
                 });
-                // Discovery: a node reached by FORWARD-following the requested relation is a valid
-                // target of that relation.
-                if to.is_none() && fwd && relation.is_some() && targets_seen.insert(next.clone()) {
+                // Discovery: a node reached by FORWARD-following a chaining relation is a valid
+                // target. `fwd` is what keeps this directional — the walk is undirected when
+                // `relation` is omitted, and a node reached by stepping BACKWARD up someone else's
+                // edge is not an answer to "what does `from` lead to".
+                //
+                // Not gated on `relation.is_some()`, and that gate was the whole of the defect:
+                // the design spec (2026-08-16 cross-doc bridge, §"Terminate") defines discovery as
+                // "collect frontier nodes that are valid targets of `relation`" and never said what
+                // that means with no relation given, so the code read it literally and collected
+                // nothing. Both agent-facing surfaces meanwhile document the opposite — `reach`'s
+                // `relation` is optional, "omit = all chaining relations" — so the DEFAULT call was
+                // the one combination that could only ever answer "no reachable targets", on a
+                // graph whose edges `neighbors` happily lists. Verify mode (`to` given) was always
+                // fine with no relation, which is why the tests covering `relation: None` passed.
+                if to.is_none() && fwd && targets_seen.insert(next.clone()) {
                     targets.push(next.clone());
                     paths.push(p.clone());
                 }
@@ -533,6 +545,38 @@ mod tests {
 
         let only_rel = neighbors(&g, "a", Some(&["REL".to_string()]), 1).unwrap();
         assert_eq!(only_rel, vec!["b".to_string()]);
+    }
+
+    /// The combination no test covered, and the one both agent surfaces document as the DEFAULT:
+    /// discovery (`to` omitted) with `relation` omitted. It used to return nothing at all, on a
+    /// graph whose edges `neighbors` lists — because target collection was gated on a relation
+    /// having been named. Forward hops of any chaining relation are targets; a node reached by
+    /// walking BACKWARD up an incoming edge is not.
+    #[test]
+    fn reach_discovery_collects_targets_when_relation_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = GraphStore::open(dir.path()).unwrap();
+        for id in ["a", "b", "c", "d"] {
+            node(&g, id);
+        }
+        edge(&g, "a", "b", "ASKED_AS");
+        edge(&g, "a", "c", "RULED_BY");
+        edge(&g, "d", "a", "LEADS_TO"); // incoming: reachable undirected, but not an answer
+        let ont = Ontology::default();
+
+        let res = reach(&g, &ont, "a", None, None, 5, 0).unwrap();
+        let mut targets = res.targets.clone();
+        targets.sort();
+        assert_eq!(
+            targets,
+            vec!["b", "c"],
+            "forward chaining hops of ANY relation are targets; the backward one is not"
+        );
+        assert_eq!(res.paths.len(), 2, "one hop chain per discovered target");
+
+        // Naming one relation still narrows it, as before.
+        let one = reach(&g, &ont, "a", Some("ASKED_AS"), None, 5, 0).unwrap();
+        assert_eq!(one.targets, vec!["b"]);
     }
 
     #[test]
