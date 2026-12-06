@@ -310,16 +310,31 @@ pub fn grep(
                 // Feedback in the glossary/sql spirit: a weak model tends to over-build the
                 // pattern (long `.*`/`|` regex) and match nothing. Steer it back to a simple literal
                 // instead of leaving it to guess why zero came back.
-                "(no matches) — the pattern matched no line. It is likely too specific: try ONE or \
-                 two distinctive words, not a long regex with .* or | alternations. If you meant \
-                 your text literally, set fixed:true. Fall back to search (morphology-aware BM25) \
-                 when you don't know the exact string."
-                    .to_string()
+                //
+                // EXCEPT when the pattern spans with `.`+quantifier and `multiline` is off: then the
+                // likeliest cause is not over-specificity but that `.` stops at the end of a line
+                // (`dot_matches_new_line(opts.multiline)`, see `grep::build_regex`), and a chunk is a
+                // whole page or section, so the two halves sit on different lines. Measured on
+                // captured runs: 1661 grep calls over two corpora never set `multiline` once, and
+                // 52-63% of the `.*` proximity patterns came back empty. Naming the real cause first
+                // matters because the generic nudge below tells the model to DROP the `.*` — the one
+                // change that cannot fix it.
+                if !opts.multiline && (pattern.contains(".*") || pattern.contains(".+")) {
+                    "(no matches) — the pattern matched no line, and it spans with `.`, which STOPS \
+                     at the end of a line. A chunk is a whole page or section, so the parts you are \
+                     joining are probably on DIFFERENT lines: retry this same pattern with \
+                     multiline:true. If that is still empty, the pattern is too specific — try ONE \
+                     or two distinctive words, or set fixed:true to match your text literally."
+                        .to_string()
+                } else {
+                    "(no matches) — the pattern matched no line. It is likely too specific: try ONE \
+                     or two distinctive words, not a long regex with .* or | alternations. If you \
+                     meant your text literally, set fixed:true. Fall back to search \
+                     (morphology-aware BM25) when you don't know the exact string."
+                        .to_string()
+                }
             } else {
-                hits.iter()
-                    .map(|h| h.display_line())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                crate::grep::render_grouped(&hits)
             })
         }
         // The query compiled (probed above), so this is the index walk failing — broken, no
@@ -2821,11 +2836,12 @@ mod tests {
         crate::index::store::index_dir(d.path(), true).unwrap();
         let i = DocIndex::open_or_create(d.path()).unwrap();
         // An over-built regex (the 4b's failure mode) matches nothing — the return must coach it
-        // back to a simple literal instead of a bare "(no matches)".
+        // back to a simple literal instead of a bare "(no matches)". The pattern carries no
+        // `.`+quantifier on purpose: that is the OTHER branch, pinned by the test below.
         let out = grep(
             d.path(),
             &i,
-            "quick.*purple.*elephant|elephant.*quick",
+            "purple|elephant|rhinoceros",
             &GrepOpts::default(),
             &TraceLog::disabled(),
         )
@@ -2834,6 +2850,58 @@ mod tests {
         assert!(
             out.contains("fixed:true") && out.contains("distinctive"),
             "coaches toward a simpler literal: {out}"
+        );
+        assert!(
+            !out.contains("multiline"),
+            "a pattern that does not span lines must not be blamed on multiline: {out}"
+        );
+    }
+
+    /// A `.`-spanning pattern that misses because `multiline` is off must be told THAT, and the
+    /// advice must be true: the same pattern with `multiline:true` has to find the thing. The old
+    /// single nudge said "drop the `.*`" — the one change that cannot fix this miss.
+    #[test]
+    fn grep_no_match_on_a_spanning_pattern_names_multiline_and_the_advice_works() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("doc.md"),
+            b"# Doc\nthe quick brown fox\njumps over the elephant\n",
+        )
+        .unwrap();
+        crate::index::store::index_dir(d.path(), true).unwrap();
+        let i = DocIndex::open_or_create(d.path()).unwrap();
+
+        let miss = grep(
+            d.path(),
+            &i,
+            "quick.*elephant",
+            &GrepOpts::default(),
+            &TraceLog::disabled(),
+        )
+        .text;
+        assert!(
+            miss.contains("no matches"),
+            "still reports the miss: {miss}"
+        );
+        assert!(
+            miss.contains("multiline:true"),
+            "names the real cause: {miss}"
+        );
+
+        let hit = grep(
+            d.path(),
+            &i,
+            "quick.*elephant",
+            &GrepOpts {
+                multiline: true,
+                ..GrepOpts::default()
+            },
+            &TraceLog::disabled(),
+        )
+        .text;
+        assert!(
+            !hit.contains("no matches"),
+            "the advice the miss gave must actually work: {hit}"
         );
     }
 
@@ -4662,15 +4730,25 @@ closure = [["CAUSED_BY", "RESOLVED_BY", "RESOLVED_BY"]]
     fn grep_and_glob_render() {
         let (d, i) = idx();
         let t = TraceLog::disabled();
-        assert!(grep(
+        // Heading style: the chunk ref is its own line (no trailing separator), the matched line
+        // follows under it with the bare `:` body prefix.
+        let g = grep(
             d.path(),
             &i,
             "timeout",
             &crate::grep::GrepOpts::default(),
-            &t
+            &t,
         )
-        .text
-        .contains("MODULE.pdf#1:"));
+        .text;
+        assert!(
+            g.lines().any(|l| l == "MODULE.pdf#1"),
+            "chunk ref is a heading line: {g}"
+        );
+        assert!(
+            g.lines()
+                .any(|l| l.starts_with(": ") && l.contains("timeout")),
+            "the match sits under the heading: {g}"
+        );
         let no = grep(
             d.path(),
             &i,

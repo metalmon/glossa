@@ -263,10 +263,11 @@ enum Cmd {
     Index {
         /// Knowledge-base directory (default: nearest indexed root, else the current dir).
         path: Option<PathBuf>,
-        /// Full rebuild from scratch. This and a schema migration are the only passes that
-        /// (re)build the answer-grounding DF sidecar (`.glossa/df`): incremental indexing never
-        /// refreshes it, so run `--force` after large corpus changes to keep the `verify` gate's
-        /// rarity counts accurate.
+        /// Full rebuild from scratch: re-extracts and re-indexes every document. NOT needed to
+        /// keep the `verify` gate's rarity counts current — those read live off the index's term
+        /// dictionary on every pass, incremental included. The `.glossa/df` sidecar they were
+        /// once built into is gone (see `gate::df`); a leftover file from before that switch is
+        /// read by nothing and rebuilt by nothing, including this flag.
         #[arg(long)]
         force: bool,
         /// Reindex just this one document (path relative to the corpus root) — picks up an in-place

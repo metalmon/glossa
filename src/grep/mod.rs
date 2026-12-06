@@ -131,6 +131,73 @@ impl GrepHit {
             format!("{}#{}{sep} {}", self.path, self.ord, self.line)
         }
     }
+
+    /// The per-line body of [`display_line`](Self::display_line) without the `path#ord` lead —
+    /// what [`render_grouped`] prints under a heading that already carries it.
+    fn body_line(&self) -> String {
+        let sep = if self.kind == HitKind::Context {
+            '-'
+        } else {
+            ':'
+        };
+        if self.line_no > 0 {
+            format!("{}{sep} {}", self.line_no, self.line)
+        } else {
+            format!("{sep} {}", self.line)
+        }
+    }
+}
+
+/// Hits rendered ripgrep-HEADING style: the `path#ord` chunk reference once per run of lines that
+/// share it, then one `: line` / `- line` body per hit. This is what the TOOL surface returns;
+/// `kb grep`'s CLI arm keeps the per-line `display_line` form, because its documented contract is
+/// to stay byte-for-byte grep-compatible in a pipe (see `main.rs`).
+///
+/// **Why the heading and not the per-line prefix.** The lead token is the same length whether it
+/// labels one line or forty, and `context` is the one argument the tool's own description tells an
+/// agent to set to 20-40 (to read a table in one call) — so the prefix is paid per context line too.
+/// Measured on a real corpus reply (one three-letter term, `--context 10`, 42 lines returned):
+/// 2268 of 3398 characters, **66.7%**, were the repeated prefix — and a corpus whose file names are
+/// not ASCII pays more tokens per character still. The heading keeps the citation copy-ready — it IS
+/// `path#ord` verbatim, the token `read` and a node's `source_path` take — while paying for it once.
+///
+/// Runs of blank CONTEXT lines collapse to a single blank, for the same reason: an empty paragraph
+/// in a .docx carries nothing, and extraction produces many. A match line is never collapsed, even
+/// when the matched line is itself blank.
+///
+/// `-c` ([`HitKind::Count`]) is the one exception and stays flat: it emits one hit per chunk, so a
+/// heading above each would double the reply rather than amortise anything.
+pub fn render_grouped(hits: &[GrepHit]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut heading: Option<(&str, u64)> = None;
+    let mut prev_blank_context = false;
+    for h in hits {
+        // `-c` emits exactly ONE hit per chunk, so a heading would double the reply instead of
+        // amortising anything. Count lines keep the flat `path#ord: n` form and open no block.
+        if h.kind == HitKind::Count {
+            out.push(h.display_line());
+            heading = None;
+            prev_blank_context = false;
+            continue;
+        }
+        let here = (h.path.as_str(), h.ord);
+        if heading != Some(here) {
+            // A new chunk starts its own block; separate it from the previous one.
+            if heading.is_some() {
+                out.push(String::new());
+            }
+            out.push(format!("{}#{}", h.path, h.ord));
+            heading = Some(here);
+            prev_blank_context = false;
+        }
+        let blank_context = h.kind == HitKind::Context && h.line.trim().is_empty();
+        if blank_context && prev_blank_context {
+            continue;
+        }
+        prev_blank_context = blank_context;
+        out.push(h.body_line());
+    }
+    out.join("\n")
 }
 
 /// Build the line matcher from the pattern + flags. `-F` escapes the whole pattern, `-w` wraps it
@@ -1032,6 +1099,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c[0].line, "2");
+    }
+
+    /// The heading form pays for `path#ord` once per chunk, keeps the match/context distinction,
+    /// collapses blank context runs, and separates chunks with a blank line.
+    #[test]
+    fn render_grouped_prints_the_chunk_ref_once() {
+        let hit = |path: &str, ord: u64, line: &str, kind| GrepHit {
+            path: path.to_string(),
+            ord,
+            line_no: 0,
+            line: line.to_string(),
+            kind,
+        };
+        let hits = vec![
+            hit("a.docx", 1, "", HitKind::Context),
+            hit("a.docx", 1, "", HitKind::Context),
+            hit("a.docx", 1, "target here", HitKind::Match),
+            hit("a.docx", 1, "after", HitKind::Context),
+            hit("b.docx", 3, "target again", HitKind::Match),
+        ];
+        let out = render_grouped(&hits);
+        assert_eq!(
+            out,
+            "a.docx#1\n- \n: target here\n- after\n\nb.docx#3\n: target again"
+        );
+        // The whole point: one occurrence of each chunk ref, not one per line.
+        assert_eq!(out.matches("a.docx#1").count(), 1);
+        // And it is still the copy-ready citation token, on a line of its own.
+        assert!(out.lines().any(|l| l == "a.docx#1"));
+
+        // `-c` stays flat: one line per chunk, no heading above it.
+        let counts = vec![
+            hit("a.docx", 1, "3", HitKind::Count),
+            hit("b.docx", 3, "1", HitKind::Count),
+        ];
+        assert_eq!(render_grouped(&counts), "a.docx#1: 3\nb.docx#3: 1");
     }
 
     #[test]
