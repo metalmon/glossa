@@ -1932,8 +1932,13 @@ fn render_reach_chain(
 
 /// Render a [`crate::graph::traverse::ReachResult`]: verify-mode (`to = Some`) shows the single
 /// grounding path, or a "no grounded path" message when none closes; discovery mode (`to = None`)
-/// shows one hop chain per discovered target (blank-line separated), or a "no reachable targets"
-/// message when the walk finds nothing.
+/// shows one hop chain per discovered target (blank-line separated), capped at
+/// [`REACH_MAX_CHAINS`], or a "no reachable targets" message when the walk finds nothing.
+///
+/// Mirrors `glossary`'s `GLOSSARY_MAX_ENTRIES`: the same count, the same "… N more" shape, because
+/// it is the same hazard — one graph tool filling a reader's whole context from a dense neighborhood.
+const REACH_MAX_CHAINS: usize = 6;
+
 fn render_reach_result(
     idx: &DocIndex,
     g: &crate::graph::store::GraphStore,
@@ -1955,11 +1960,26 @@ fn render_reach_result(
                     relation.unwrap_or("any chaining relation")
                 )
             } else {
-                res.paths
+                // Capped like `glossary`'s entry list, and for the same reason: discovery with no
+                // `relation` walks every chaining edge, the traversal budget alone is
+                // `REACH_MAX_VISITED` (512) nodes, and an uncapped render is how a single graph
+                // call once produced a 638 KB reply that overflowed the reader's context. The
+                // marker names the overflow and what to do about it instead of hiding it.
+                let mut chains: Vec<String> = res
+                    .paths
                     .iter()
+                    .take(REACH_MAX_CHAINS)
                     .map(|hops| render_reach_chain(idx, g, hops))
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
+                    .collect();
+                if let Some(extra) = res.paths.len().checked_sub(REACH_MAX_CHAINS) {
+                    if extra > 0 {
+                        chains.push(format!(
+                            "… {extra} more target(s) — narrow this with `relation` (one ontology \
+                             edge type) or a smaller `max_depth`."
+                        ));
+                    }
+                }
+                chains.join("\n\n")
             }
         }
     }
@@ -3799,6 +3819,54 @@ closure = [["CAUSED_BY", "RESOLVED_BY", "RESOLVED_BY"]]
         );
         assert_eq!(inc.matches("LINKS").count(), 1);
         assert!(inc.contains("<-"));
+    }
+
+    /// Discovery with no `relation` now answers, so its render needs the same flood guard
+    /// `glossary` has: at most [`REACH_MAX_CHAINS`] chains, then a marker that says how many were
+    /// left out and how to narrow it.
+    #[test]
+    fn reach_tool_discovery_caps_chains_and_says_how_many_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = crate::index::store::DocIndex::open_or_create(dir.path()).unwrap();
+        let g = crate::graph::store::GraphStore::open(dir.path()).unwrap();
+        let ont = crate::graph::ontology::Ontology::default();
+        g.put_node(&node("hub", "Entity", "hub")).unwrap();
+        let spokes = REACH_MAX_CHAINS + 3;
+        for i in 0..spokes {
+            let id = format!("s{i}");
+            g.put_node(&node(&id, "Entity", &id)).unwrap();
+            g.put_edge(&edge("hub", "LEADS_TO", &id)).unwrap();
+        }
+
+        let out = reach(
+            &idx,
+            &g,
+            &ont,
+            Some("hub"), // from_node
+            None,        // from_path
+            None,        // from_n
+            None,        // relation — OMITTED, the documented default
+            None,        // to_node — omitted, so this is discovery
+            None,        // to_path
+            None,        // to_n
+            6,
+            false,
+            &TraceLog::disabled(),
+            None,
+        );
+        assert!(
+            !out.starts_with("no reachable targets"),
+            "the default call must answer: {out}"
+        );
+        assert_eq!(
+            out.matches("--LEADS_TO-->").count(),
+            REACH_MAX_CHAINS,
+            "capped at REACH_MAX_CHAINS chains: {out}"
+        );
+        assert!(
+            out.contains(&format!("… {} more target(s)", spokes - REACH_MAX_CHAINS)),
+            "names the overflow: {out}"
+        );
     }
 
     #[test]
