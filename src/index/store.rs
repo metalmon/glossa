@@ -3365,10 +3365,11 @@ pub fn reindex_dirs_at_locked(
     let mut writer = with_writer_retry(|| idx.index.writer(50_000_000))?;
     let manifest = Manifest::load(state_base);
     let mut stats = IndexStats::default();
-    // Scoped freshen is an incremental path: it does NOT touch the grounding DF sidecar (no
-    // per-source decrement — see index_file_into's `df` param). Only `kb index --force` rebuilds it.
     // Files we actually (re)indexed this pass, with the signature we captured — re-stat'd at the
     // end so a file that changed WHILE we were indexing it holds back its dir's dirsig entry.
+    // (No DF bookkeeping here, and none owed: the grounding gate's rarity counts come from the
+    // index's own term dictionary, so every pass — this one included — leaves them correct. The
+    // `.glossa/df` sidecar this used to have to skip is gone; see `gate::df`.)
     let mut indexed: Vec<(String, FileSig)> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
 
