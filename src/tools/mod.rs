@@ -1,6 +1,7 @@
 //! Single source of truth for the agent tools' model-facing output. Both the MCP server
 //! (src/mcp.rs) and the kb-eval harness call these so prod and eval render identically.
 
+pub(crate) mod args;
 pub mod recovery;
 pub mod registry;
 pub mod retrieval_progress;
@@ -266,6 +267,7 @@ fn rejected_grep_pattern(e: &str) -> String {
 /// ripgrep-style literal/regex search; model text only. Also serves notebook files
 /// (feature-gated): a doc-scoped `opts.path` like `<doc>/<file>` is probed against the agent's
 /// on-disk notebook before falling through to the corpus grep below.
+#[cfg_attr(not(feature = "notebook"), allow(unused_variables))] // `root` is the notebook probe's
 pub fn grep(
     root: &std::path::Path,
     idx: &DocIndex,
@@ -587,21 +589,46 @@ fn parse_path_anchor(path: &str) -> Option<(String, u64)> {
     Some((crate::index::store::strip_section_anchor(path), n))
 }
 
-/// The agent-facing address of a document's OCR note (`<doc>/ocr.md`) when one exists on disk.
-///
-/// A scanned document indexes with no text — by design, so every page stays addressable — and its
-/// text layer lives in the notebook instead. Nothing in the read path used to connect the two, so a
-/// reader that landed on such a page saw only "no extractable text" and had to invent the idea of
-/// looking for a note. This is the lookup that lets the reply name it.
+/// How much of an OCR note a single page's read may carry. The note is the whole document's text
+/// layer in one piece, so this is a window onto it, not the thing itself — the reply says so and
+/// names the note so the rest is one call away. Sized to be useful on a page-sized scan while
+/// staying far below what a long volume would otherwise dump into a reader's context.
 #[cfg(feature = "notebook")]
-fn ocr_note_ref(root: &std::path::Path, idx: &DocIndex, doc: &str) -> Option<String> {
+const OCR_SUBSTITUTE_MAX: usize = 8000;
+
+/// The text to serve in place of a page that has no extractable text, when the document's OCR note
+/// exists. `None` when there is no note (or no notebook feature), leaving the bare marker.
+///
+/// Labelled on purpose: the note is notebook content covering the WHOLE document, not this page's
+/// extracted text, and a reader that cannot tell the two apart would cite a page for a sentence
+/// that may sit twenty pages away.
+#[cfg(feature = "notebook")]
+fn ocr_substitute(root: &std::path::Path, idx: &DocIndex, doc: &str) -> Option<String> {
     let note = crate::notebook::resolve_note_by_document(root, idx, doc, "ocr.md").ok()?;
-    note.abs_path.is_file().then_some(note.rel_path)
+    if !note.abs_path.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&note.abs_path).ok()?;
+    let rel = &note.rel_path;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let shown: String = text.chars().take(OCR_SUBSTITUTE_MAX).collect();
+    let tail = if shown.chars().count() < text.chars().count() {
+        format!("\n… truncated — read `{rel}` for the whole text layer")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "(no extractable text on this page — showing the document's text layer from `{rel}`, \
+         which covers the WHOLE document, not this page)\n{shown}{tail}"
+    ))
 }
 
-/// Without the `notebook` feature there is no note space to point at.
+/// Without the `notebook` feature there is no note space to read from.
 #[cfg(not(feature = "notebook"))]
-fn ocr_note_ref(_root: &std::path::Path, _idx: &DocIndex, _doc: &str) -> Option<String> {
+fn ocr_substitute(_root: &std::path::Path, _idx: &DocIndex, _doc: &str) -> Option<String> {
     None
 }
 
@@ -832,19 +859,18 @@ pub fn read(
         crate::read::extract_images(&doc_path, resolved_ord, usize::MAX).unwrap_or_default();
     let body = format_chunk_body(resolved_ord, &chunk.body);
     // A page with no text layer is where a reader gives up, and it is also where the corpus most
-    // often DOES hold the answer somewhere else: a scanned document's text lives in its `ocr.md`
-    // note, addressed `<doc>/ocr.md` — a separate space that nothing here used to point at, so the
-    // only way to it was for the model to think of `fd` on its own. Name it when it exists. The
-    // note is NOT substituted for the chunk: its text is notebook content, not this document's
-    // extracted text, and quietly swapping the two would let a node ground to a chunk whose body
-    // the reader never actually saw.
+    // often DOES hold the answer: a scanned document's text lives in its `ocr.md` note — a separate
+    // space that nothing here used to point at, so the only route to it was for the model to think
+    // of `fd` on its own. Serve that text here instead of the emptiness (owner's call).
+    //
+    // Two things make the substitution honest rather than a swap. It is LABELLED, because the note
+    // is notebook content, not this document's extracted text, and a node that grounds to this
+    // chunk still grounds to a body whose real state is "no extractable text". And it is capped,
+    // because the note holds the WHOLE document's text layer as one piece (see the comment in
+    // `fdq::sources`), not this page's — so on a long scan an uncapped substitution would answer a
+    // one-page read with the entire volume.
     let body = if body.contains(NO_TEXT_FRAGMENT) {
-        match ocr_note_ref(root, idx, path) {
-            Some(note) => {
-                format!("{body}\n(this document has a text layer in its notebook: read `{note}`)")
-            }
-            None => body,
-        }
+        ocr_substitute(root, idx, path).unwrap_or(body)
     } else {
         body
     };
@@ -2960,12 +2986,12 @@ mod tests {
         );
     }
 
-    /// A page with no text layer names its document's OCR note, when one exists. Without this the
-    /// reader sees only "no extractable text" and has to invent the idea of looking for a note —
-    /// the text is right there in the notebook, addressed `<doc>/ocr.md`.
+    /// A page with no text layer serves its document's OCR note instead, when one exists. Without
+    /// this the reader sees only "no extractable text" and has to invent the idea of looking for a
+    /// note — the text is right there in the notebook, addressed `<doc>/ocr.md`.
     #[cfg(feature = "notebook")]
     #[test]
-    fn read_empty_page_points_at_the_ocr_note_when_there_is_one() {
+    fn read_empty_page_serves_the_ocr_text_layer_when_there_is_one() {
         let d = tempfile::tempdir().unwrap();
         let i = DocIndex::open_or_create(d.path()).unwrap();
         i.write_chunks(&[Chunk::labelled(
@@ -2991,8 +3017,55 @@ mod tests {
         crate::notebook::note(d.path(), &i, "scan.pdf", "ocr.md", "recognised text", false);
         let after = read(d.path(), &i, None, "scan.pdf", 1, false, &t).text;
         assert!(
+            after.contains("recognised text"),
+            "serves the text layer instead of the emptiness: {after}"
+        );
+        assert!(
             after.contains("scan.pdf/ocr.md"),
-            "names the note by its agent-facing address: {after}"
+            "names where it came from: {after}"
+        );
+        assert!(
+            after.contains("WHOLE document"),
+            "and says the text is not this page's: {after}"
+        );
+    }
+
+    /// The substitution is a window, not the note: an OCR layer is the whole document in one piece,
+    /// so a one-page read must not answer with an entire volume.
+    #[cfg(feature = "notebook")]
+    #[test]
+    fn read_caps_the_ocr_substitution_and_says_where_the_rest_is() {
+        let d = tempfile::tempdir().unwrap();
+        let i = DocIndex::open_or_create(d.path()).unwrap();
+        i.write_chunks(&[Chunk::labelled(
+            PathBuf::from("big.pdf"),
+            "pdf".into(),
+            "p.1".into(),
+            String::new(),
+        )])
+        .unwrap();
+        // A filler letter that appears nowhere in the substitution's own labels, so counting it
+        // measures the cap and nothing else.
+        let long = "z".repeat(OCR_SUBSTITUTE_MAX + 500);
+        crate::notebook::note(d.path(), &i, "big.pdf", "ocr.md", &long, false);
+        let out = read(
+            d.path(),
+            &i,
+            None,
+            "big.pdf",
+            1,
+            false,
+            &TraceLog::disabled(),
+        )
+        .text;
+        assert!(out.contains("truncated"), "says it is cut");
+        assert!(
+            out.matches('z').count() == OCR_SUBSTITUTE_MAX,
+            "and cuts at the cap, not before or after"
+        );
+        assert!(
+            out.contains("big.pdf/ocr.md"),
+            "pointing at the note for the rest"
         );
     }
 

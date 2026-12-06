@@ -2,7 +2,6 @@ pub mod audit;
 pub mod cli_fmt;
 pub mod config;
 pub mod config_util;
-pub mod conn_cap;
 pub mod convert;
 pub mod default_ignore;
 // Test infrastructure, not product API: it must be `pub` because integration tests link this
@@ -17,12 +16,9 @@ pub mod gate;
 pub mod glob;
 pub mod graph;
 pub mod grep;
-pub mod http_metrics;
 pub mod http_scorer;
 pub mod index;
 pub mod json_util;
-pub mod logreload;
-pub mod mcp;
 pub mod mcp_auth;
 pub mod model;
 pub mod ontology_templates;
@@ -31,17 +27,35 @@ pub mod query;
 pub mod read;
 pub mod retrieve;
 pub mod root;
-pub mod sdnotify;
 pub mod search;
 pub mod serve_guard;
-pub mod service;
-pub mod service_cli;
-pub mod session_idle;
 pub mod tables;
 pub mod tools;
 pub mod trace;
-pub mod tz_export;
 pub mod walk;
+
+// The server half. Everything here exists to run `kb mcp`/`kb serve` (or the Windows service that
+// wraps them), and all of it is async — these are the modules that pull in tokio, rmcp, axum and
+// tower. A build without `server` is a library for indexing, retrieval and the graph; `tools` and
+// its registry stay available, because the agent tools are not the transport that serves them.
+#[cfg(feature = "server")]
+pub mod conn_cap;
+#[cfg(feature = "server")]
+pub mod http_metrics;
+#[cfg(feature = "server")]
+pub mod logreload;
+#[cfg(feature = "server")]
+pub mod mcp;
+#[cfg(feature = "server")]
+pub mod sdnotify;
+#[cfg(feature = "server")]
+pub mod service;
+#[cfg(feature = "server")]
+pub mod service_cli;
+#[cfg(feature = "server")]
+pub mod session_idle;
+#[cfg(feature = "server")]
+pub mod tz_export;
 
 #[cfg(feature = "notebook")]
 pub mod notebook;

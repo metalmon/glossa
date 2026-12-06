@@ -21,6 +21,10 @@
 //! The OpenAI side is asserted separately in the kb-eval crate
 //! (`openai_tools_match_registry_graph_on`) — noted here for completeness, not re-run.
 
+// Parity is between the registry and the MCP server, so a build without one has nothing to
+// compare.
+#![cfg(feature = "server")]
+
 #[test]
 fn all_glossa_surfaces_expose_at_least_the_registry_tools() {
     let reg: Vec<String> = {
