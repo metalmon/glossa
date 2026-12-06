@@ -85,6 +85,12 @@ pub struct GlossaServer {
     last_freshen_ms: Arc<AtomicU64>,
     /// When true, `read` tool strips all image content from responses.
     no_image: bool,
+    /// Mirrors `ToolContext::graph_on` (`!flags.no_graph`): whether the graph-backed surface is
+    /// live for this server. Needed OUTSIDE the catalog because one non-graph tool now reads the
+    /// graph: a zero-result `search` may point at it (`recovery::graph_pointer_for_empty_search`).
+    /// Without this, `--no-graph` would keep the pointer running and the flag would leak again, the
+    /// way `graph_stats` already does.
+    graph_on: bool,
     /// In-process cache of `manifest.json`, invalidated by the file's mtime.
     manifest_cache: Arc<Mutex<ManifestCache>>,
     /// HTTP request metrics (streamable-http): shared with the axum middleware, rendered by
@@ -282,6 +288,7 @@ impl GlossaServer {
             index_warm: Arc::new(AtomicBool::new(false)),
             last_freshen_ms: Arc::new(AtomicU64::new(0)),
             no_image: flags.no_image,
+            graph_on: !flags.no_graph,
             manifest_cache: Arc::new(Mutex::new(ManifestCache::default())),
             http: Arc::new(crate::http_metrics::HttpMetrics::default()),
             signals: Arc::new(Mutex::new(
@@ -1655,6 +1662,23 @@ impl GlossaServer {
             &self.trace,
             a.scope.as_deref(),
         );
+        // Nothing in the text: the reasoning graph may still name this. Appended only here, on
+        // `search` only, and only when the graph is live — see
+        // `recovery::graph_pointer_for_empty_search` for the measurements that drew those lines
+        // (zero results is a `grep` phenomenon, non-emptiness alone is near-worthless, and the
+        // `edges_labeled` probe owns the latency tail). `raw` is a display call and stays verbatim.
+        if hits.is_empty() && self.graph_on && !a.raw.unwrap_or(false) {
+            let spec = crate::tools::ChainSpec::from_ontology(&self.ontology());
+            if let Some(pointer) = crate::tools::recovery::graph_pointer_for_empty_search(
+                &h.idx(),
+                Some(&h.graph),
+                &spec,
+                &a.query,
+                &self.trace,
+            ) {
+                out.text.push_str(&pointer);
+            }
+        }
         let ids: Vec<String> = search_signal_ids(&hits);
         out.text = self.apply_signals(
             "search",

@@ -65,6 +65,78 @@ fn looks_empty(body: &str) -> bool {
         || b.contains("unavailable")
 }
 
+/// Shortest token length that counts as a shared word between a query and a graph body.
+///
+/// Three characters match far too much in Russian (prepositions, endings, fragments of unrelated
+/// words), and the whole point of this filter is to separate a real hit from topical drift.
+const POINTER_MIN_TOKEN: usize = 4;
+
+/// How many lines of the `glossary` body the pointer carries. Enough to show what was found,
+/// short enough that a zero-result reply stays a zero-result reply.
+const POINTER_MAX_LINES: usize = 4;
+
+/// A pointer at the reasoning graph for a `search` that found nothing in the TEXT, or `None` when
+/// the graph has nothing worth pointing at.
+///
+/// **Why it is this narrow.** Measured on captured runs over two corpora (kb-notes, kb-abac):
+///
+/// * Zero results is a `grep` phenomenon (37-57% of calls), not a `search` one (0.5-9%). Fanning
+///   out on `grep` would fire constantly, and its patterns are regexes — a flag value with an `=`
+///   in it, a date with `.*` between the parts — that mean nothing to a label index, which is also
+///   why `repeated_term` already refuses every tool but `search`/`glossary`.
+/// * `glossary` comes back non-empty for 88-96% of zero-result queries, which sounds like an
+///   oracle and is not: a control of 20 real words certainly absent from each corpus (giraffes,
+///   borscht, Swan Lake) ALSO came back non-empty 10-12 times out of 20, every one of them
+///   carrying reasoning nodes. Non-emptiness alone is close to worthless.
+/// * What separates signal from that drift is a shared word: requiring a reasoning hit to share a
+///   token of [`POINTER_MIN_TOKEN`]+ characters with the query scored 40-50% on real zero-result
+///   queries against a 10-30% floor on the off-topic control. That filter is the whole mechanism
+///   here. A gibberish control (60 random strings per corpus) was already 0/60, so nonsense was
+///   never the risk — plausible-but-unrelated vocabulary was.
+/// * The `edges_labeled` `LIKE '%…%'` probe that [`next_best_action`] also runs is deliberately NOT
+///   used: it rescued 0-3 queries the label index missed and owned the entire latency tail — up to
+///   14.9 s on a corpus with ~25k SIMILAR edges, against a 0.09-0.48 s median for this one.
+///
+/// The wording stays a pointer, never a claim: at these rates the entries may well be unrelated,
+/// and the caller is told so rather than being sent off confident.
+pub fn graph_pointer_for_empty_search(
+    idx: &DocIndex,
+    graph: Option<&GraphStore>,
+    spec: &ChainSpec,
+    query: &str,
+    trace: &TraceLog,
+) -> Option<String> {
+    let g = graph?;
+    let body = crate::tools::glossary(idx, g, query, spec, trace, None, None, None);
+    if looks_empty(&body) {
+        return None;
+    }
+    if !shares_a_word(query, &body) {
+        return None;
+    }
+    let mut lines: Vec<&str> = body.lines().take(POINTER_MAX_LINES).collect();
+    lines.retain(|l| !l.trim().is_empty());
+    Some(format!(
+        "\n\n[graph] nothing in the text, but the reasoning graph has entries naming this. They may \
+         be unrelated — check before relying on them, or call `glossary` for the full chain:\n{}",
+        lines.join("\n")
+    ))
+}
+
+/// Do `query` and `body` share a word of [`POINTER_MIN_TOKEN`]+ characters? Compared lowercased on
+/// alphanumeric runs, so punctuation and case never decide it.
+fn shares_a_word(query: &str, body: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= POINTER_MIN_TOKEN)
+            .map(|w| w.to_string())
+            .collect()
+    };
+    let hay = words(body);
+    words(query).iter().any(|w| hay.contains(w))
+}
+
 /// Next-best-action on a stuck (repeated) call: the model re-issued `name` with the same `term`, so
 /// re-running is a dead end. Fan `term` across the COMPLEMENTARY tools (the ones it did NOT just
 /// call) and return their non-empty results fused — concrete alternatives instead of the same dead
@@ -128,6 +200,24 @@ pub fn next_best_action(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The shared-word filter IS the mechanism behind the empty-search graph pointer: without it
+    /// the pointer fires on plausible-but-unrelated vocabulary roughly half the time (measured
+    /// against an off-topic control). Short overlaps must not count — at three characters a
+    /// preposition or a word fragment matches almost anything.
+    #[test]
+    fn shares_a_word_needs_a_real_word_not_a_fragment() {
+        assert!(shares_a_word(
+            "HART sensor polling",
+            "task: Polling sensors over the HART protocol"
+        ));
+        // Case and punctuation never decide it.
+        assert!(shares_a_word("Modbus-RTU!", "modbus rtu gateway setup"));
+        // The only overlap is "pro", below POINTER_MIN_TOKEN, so it is not a shared word.
+        assert!(!shares_a_word("pro", "protocol exchange"));
+        // Plausible but unrelated vocabulary: no shared 4+ token at all.
+        assert!(!shares_a_word("giraffes", "Installation of IIoT Libraries"));
+    }
 
     #[test]
     fn repeated_term_extracts_text_intent_only() {
