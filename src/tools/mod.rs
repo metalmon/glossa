@@ -319,19 +319,35 @@ pub fn grep(
                 // 52-63% of the `.*` proximity patterns came back empty. Naming the real cause first
                 // matters because the generic nudge below tells the model to DROP the `.*` — the one
                 // change that cannot fix it.
-                if !opts.multiline && (pattern.contains(".*") || pattern.contains(".+")) {
-                    "(no matches) — the pattern matched no line, and it spans with `.`, which STOPS \
-                     at the end of a line. A chunk is a whole page or section, so the parts you are \
-                     joining are probably on DIFFERENT lines: retry this same pattern with \
-                     multiline:true. If that is still empty, the pattern is too specific — try ONE \
-                     or two distinctive words, or set fixed:true to match your text literally."
-                        .to_string()
+                // `fixed:true` is only sound advice for a pattern with no regex syntax in it. Told
+                // unconditionally, it is a trap, and the trap was observed: a 4b reader that got
+                // this nudge for `R750` answered with `R750|Dell|PowerEdge` AND `fixed:true`, which
+                // searches for that whole string including the pipes — a pattern that cannot match
+                // anything, ever. So the sentence is only offered when the pattern is already
+                // literal; when it carries regex syntax, say what dropping it would mean instead.
+                let has_regex_syntax = !opts.fixed
+                    && pattern.contains(['|', '*', '+', '?', '[', '(', '{', '\\', '^', '$']);
+                let literally = if has_regex_syntax {
+                    " Do NOT add fixed:true to this pattern — it would search for the regex \
+                     characters themselves; drop the alternation and grep ONE term instead."
                 } else {
-                    "(no matches) — the pattern matched no line. It is likely too specific: try ONE \
-                     or two distinctive words, not a long regex with .* or | alternations. If you \
-                     meant your text literally, set fixed:true. Fall back to search \
-                     (morphology-aware BM25) when you don't know the exact string."
-                        .to_string()
+                    " If you meant your text literally, set fixed:true."
+                };
+                if !opts.multiline && (pattern.contains(".*") || pattern.contains(".+")) {
+                    format!(
+                        "(no matches) — the pattern matched no line, and it spans with `.`, which \
+                         STOPS at the end of a line. A chunk is a whole page or section, so the \
+                         parts you are joining are probably on DIFFERENT lines: retry this same \
+                         pattern with multiline:true. If that is still empty, the pattern is too \
+                         specific — try ONE or two distinctive words.{literally}"
+                    )
+                } else {
+                    format!(
+                        "(no matches) — the pattern matched no line. It is likely too specific: try \
+                         ONE or two distinctive words, not a long regex with .* or | \
+                         alternations.{literally} Fall back to search (morphology-aware BM25) when \
+                         you don't know the exact string."
+                    )
                 }
             } else {
                 crate::grep::render_grouped(&hits)
@@ -571,10 +587,34 @@ fn parse_path_anchor(path: &str) -> Option<(String, u64)> {
     Some((crate::index::store::strip_section_anchor(path), n))
 }
 
+/// The agent-facing address of a document's OCR note (`<doc>/ocr.md`) when one exists on disk.
+///
+/// A scanned document indexes with no text — by design, so every page stays addressable — and its
+/// text layer lives in the notebook instead. Nothing in the read path used to connect the two, so a
+/// reader that landed on such a page saw only "no extractable text" and had to invent the idea of
+/// looking for a note. This is the lookup that lets the reply name it.
+#[cfg(feature = "notebook")]
+fn ocr_note_ref(root: &std::path::Path, idx: &DocIndex, doc: &str) -> Option<String> {
+    let note = crate::notebook::resolve_note_by_document(root, idx, doc, "ocr.md").ok()?;
+    note.abs_path.is_file().then_some(note.rel_path)
+}
+
+/// Without the `notebook` feature there is no note space to point at.
+#[cfg(not(feature = "notebook"))]
+fn ocr_note_ref(_root: &std::path::Path, _idx: &DocIndex, _doc: &str) -> Option<String> {
+    None
+}
+
+/// The phrase a chunk with no extractable text renders with. Exposed so a caller that knows
+/// something this layer cannot — whether image delivery is even available on this server — can
+/// recognise that case and add the advice that only makes sense then, without matching on a
+/// literal it might drift from.
+pub const NO_TEXT_FRAGMENT: &str = "no extractable text";
+
 /// Human-readable body for a chunk whose stored text may be empty (blank PDF page).
 pub fn format_chunk_body(ord: u64, body: &str) -> String {
     if body.trim().is_empty() {
-        format!("(page #{ord} — no extractable text)")
+        format!("(page #{ord} — {NO_TEXT_FRAGMENT})")
     } else {
         body.to_string()
     }
@@ -791,6 +831,23 @@ pub fn read(
     let images =
         crate::read::extract_images(&doc_path, resolved_ord, usize::MAX).unwrap_or_default();
     let body = format_chunk_body(resolved_ord, &chunk.body);
+    // A page with no text layer is where a reader gives up, and it is also where the corpus most
+    // often DOES hold the answer somewhere else: a scanned document's text lives in its `ocr.md`
+    // note, addressed `<doc>/ocr.md` — a separate space that nothing here used to point at, so the
+    // only way to it was for the model to think of `fd` on its own. Name it when it exists. The
+    // note is NOT substituted for the chunk: its text is notebook content, not this document's
+    // extracted text, and quietly swapping the two would let a node ground to a chunk whose body
+    // the reader never actually saw.
+    let body = if body.contains(NO_TEXT_FRAGMENT) {
+        match ocr_note_ref(root, idx, path) {
+            Some(note) => {
+                format!("{body}\n(this document has a text layer in its notebook: read `{note}`)")
+            }
+            None => body,
+        }
+    } else {
+        body
+    };
     // Lead with THIS chunk's own copy-ready `path#n` — the token to reuse as a node's source_path
     // or to `read` again. Without it a reader only sees the prev/next footer and has to infer the
     // current ref (the number between them).
@@ -2868,12 +2925,74 @@ mod tests {
         .text;
         assert!(out.contains("no matches"), "still reports the miss: {out}");
         assert!(
-            out.contains("fixed:true") && out.contains("distinctive"),
-            "coaches toward a simpler literal: {out}"
+            out.contains("distinctive"),
+            "coaches toward fewer words: {out}"
         );
         assert!(
             !out.contains("multiline"),
             "a pattern that does not span lines must not be blamed on multiline: {out}"
+        );
+        // This pattern HAS regex syntax, so the literal advice must be the warning, not the offer.
+        assert!(
+            out.contains("Do NOT add fixed:true"),
+            "a regex pattern must be warned off fixed:true: {out}"
+        );
+
+        // A pattern with no regex syntax is the case where `fixed:true` genuinely helps, so there
+        // the advice is offered. Pinned separately because an unconditional offer is a trap: a 4b
+        // reader took it for an alternation and produced `R750|Dell|PowerEdge` with fixed:true, a
+        // pattern that can never match.
+        let literal = grep(
+            d.path(),
+            &i,
+            "rhinoceros",
+            &GrepOpts::default(),
+            &TraceLog::disabled(),
+        )
+        .text;
+        assert!(
+            literal.contains("If you meant your text literally, set fixed:true"),
+            "a literal pattern keeps the offer: {literal}"
+        );
+        assert!(
+            !literal.contains("Do NOT add"),
+            "and is not warned off it: {literal}"
+        );
+    }
+
+    /// A page with no text layer names its document's OCR note, when one exists. Without this the
+    /// reader sees only "no extractable text" and has to invent the idea of looking for a note —
+    /// the text is right there in the notebook, addressed `<doc>/ocr.md`.
+    #[cfg(feature = "notebook")]
+    #[test]
+    fn read_empty_page_points_at_the_ocr_note_when_there_is_one() {
+        let d = tempfile::tempdir().unwrap();
+        let i = DocIndex::open_or_create(d.path()).unwrap();
+        i.write_chunks(&[Chunk::labelled(
+            PathBuf::from("scan.pdf"),
+            "pdf".into(),
+            "p.1".into(),
+            String::new(), // a scanned page: addressable, no text layer
+        )])
+        .unwrap();
+        let t = TraceLog::disabled();
+
+        // No note yet: the body says what it is, and promises nothing that does not exist.
+        let before = read(d.path(), &i, None, "scan.pdf", 1, false, &t).text;
+        assert!(
+            before.contains(NO_TEXT_FRAGMENT),
+            "empty page still says so: {before}"
+        );
+        assert!(
+            !before.contains("ocr.md"),
+            "nothing to point at, so nothing is offered: {before}"
+        );
+
+        crate::notebook::note(d.path(), &i, "scan.pdf", "ocr.md", "recognised text", false);
+        let after = read(d.path(), &i, None, "scan.pdf", 1, false, &t).text;
+        assert!(
+            after.contains("scan.pdf/ocr.md"),
+            "names the note by its agent-facing address: {after}"
         );
     }
 

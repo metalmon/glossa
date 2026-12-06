@@ -1723,7 +1723,32 @@ impl GlossaServer {
             // Governed like the other retrieval tools: an agent re-reading identical refs trips the
             // anti-loop, but a `raw` display fetch (and every call when dedup is off) passes straight
             // through — `apply_signals` short-circuits on `raw`/`!dedup_enabled`.
-            |body| self.apply_signals("read", &key, vec![key.clone()], raw, None, body),
+            //
+            // Before that, a page with no text layer gets told how to SEE it. The advice only makes
+            // sense where this layer knows two things `tools::read` cannot: that this server was
+            // started with image delivery available (`--vision`, i.e. `!no_image`), and that the
+            // caller did not already ask for the image. Gated on PDF because that is what
+            // `page_image` renders — on any other type it would be advice that cannot be followed.
+            |body| {
+                let body = if !self.no_image
+                    && !page_image
+                    && body.contains(crate::tools::NO_TEXT_FRAGMENT)
+                    && a.path
+                        .split('#')
+                        .next()
+                        .unwrap_or(&a.path)
+                        .to_lowercase()
+                        .ends_with(".pdf")
+                {
+                    format!(
+                        "{body}\n(no text layer — if this page is a scan, read it again with \
+                         page_image: true to get the rendered page as an image)"
+                    )
+                } else {
+                    body
+                };
+                self.apply_signals("read", &key, vec![key.clone()], raw, None, body)
+            },
         ))
     }
 
