@@ -5084,6 +5084,7 @@ mod incremental_tests {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+    #[cfg(feature = "notebook")]
     use std::fs;
     use std::path::PathBuf;
 

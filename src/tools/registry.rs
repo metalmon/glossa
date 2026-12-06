@@ -3,10 +3,10 @@
 //! build their tool listings from `catalog()`/`resolve_tools` instead of hand-duplicating
 //! them, so the surfaces cannot drift apart. Descriptions are extracted here verbatim from the
 //! current MCP `#[tool(description = …)]` attributes; schemas come from the SAME arg
-//! structs `src/mcp.rs` already deserializes into (`schemars::schema_for!`), normalized
+//! structs the MCP server deserializes into (`tools::args`, `schemars::schema_for!`), normalized
 //! to the OpenAI-function core `{ "type": "object", "properties": {…}, "required": […] }`.
 
-use crate::mcp::{
+use crate::tools::args::{
     Empty, GlobArgs, GlossaryArgs, GraphQueryArgs, GrepArgs, ReachArgs, ReadArgs, SearchArgs,
     SourceFileArgs, VerifyArgs,
 };
@@ -348,8 +348,9 @@ fn normalize_schema(v: serde_json::Value) -> serde_json::Value {
 
 /// Test-only accessor: normalize a live rmcp route `input_schema` the same way `schema_of`
 /// normalizes a `schemars` schema, so the MCP parity test can compare a route's advertised
-/// schema against a catalog `core_schema` on equal footing.
-#[cfg(test)]
+/// schema against a catalog `core_schema` on equal footing. The caller is in `mcp`, so there is
+/// no live route to normalize in a build without the server.
+#[cfg(all(test, feature = "server"))]
 pub(crate) fn normalize_for_test(v: &serde_json::Value) -> serde_json::Value {
     normalize_schema(v.clone())
 }

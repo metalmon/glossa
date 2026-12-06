@@ -1,6 +1,7 @@
 //! Single source of truth for the agent tools' model-facing output. Both the MCP server
 //! (src/mcp.rs) and the kb-eval harness call these so prod and eval render identically.
 
+pub(crate) mod args;
 pub mod recovery;
 pub mod registry;
 pub mod retrieval_progress;
@@ -266,6 +267,7 @@ fn rejected_grep_pattern(e: &str) -> String {
 /// ripgrep-style literal/regex search; model text only. Also serves notebook files
 /// (feature-gated): a doc-scoped `opts.path` like `<doc>/<file>` is probed against the agent's
 /// on-disk notebook before falling through to the corpus grep below.
+#[cfg_attr(not(feature = "notebook"), allow(unused_variables))] // `root` is the notebook probe's
 pub fn grep(
     root: &std::path::Path,
     idx: &DocIndex,
@@ -591,6 +593,7 @@ fn parse_path_anchor(path: &str) -> Option<(String, u64)> {
 /// layer in one piece, so this is a window onto it, not the thing itself — the reply says so and
 /// names the note so the rest is one call away. Sized to be useful on a page-sized scan while
 /// staying far below what a long volume would otherwise dump into a reader's context.
+#[cfg(feature = "notebook")]
 const OCR_SUBSTITUTE_MAX: usize = 8000;
 
 /// The text to serve in place of a page that has no extractable text, when the document's OCR note

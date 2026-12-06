@@ -47,10 +47,19 @@ jobs:
           cargo clippy -p glossa --all-targets --locked --features http-scorer -- -D warnings
           cargo clippy -p kb-eval --all-targets --locked --features http-scorer -- -D warnings
 
+      # The library-only build: no `server`, so no mcp/tokio/axum at all. Compile-only, because
+      # `kb` itself is skipped in this config (the bin's `required-features`) and the integration
+      # tests drive that binary. This is the gate that keeps a server dependency from creeping into
+      # the indexing/retrieval/graph half of the crate.
+      - name: cargo clippy (glossa, library only — no server)
+        run: cargo clippy -p glossa --all-targets --locked --no-default-features -- -D warnings
+
       # Lean release config — NO default features (no notebook, no constraint): exactly what the
       # release binary ships, so nothing outside a feature may hard-depend on notebook/constraint.
+      # `server` is named explicitly: it IS a default feature, and the tests here drive the `kb`
+      # binary, which does not exist without it.
       - name: cargo test (glossa, no default features — release config)
-        run: cargo test -p glossa --release --locked --no-default-features
+        run: cargo test -p glossa --release --locked --no-default-features --features server
 
       # Full build — every feature EXCEPT the mutually-exclusive burn engine. `--all-features` is
       # no longer usable here: glossa now has two mutually-exclusive NLI engines (`nli`/`nli-dynamic`
@@ -65,7 +74,7 @@ jobs:
       # `http-scorer` on its own (no tls): the remote NLI/reranker clients (HttpNli/HttpReranker)
       # and the multi-backend reranker wire. Single rustls provider (ureq's ring), so no clash.
       - name: cargo test (glossa, http-scorer feature)
-        run: cargo test -p glossa --release --locked --no-default-features --features http-scorer
+        run: cargo test -p glossa --release --locked --no-default-features --features "server http-scorer"
 
       # Same clients WITH the default feature set on top (notebook): the combination the old
       # ci.yml tested and this file did not — it is the one that catches a clash between a default
