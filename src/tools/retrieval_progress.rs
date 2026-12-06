@@ -3,7 +3,7 @@
 //! the MCP server) that wants to detect a reader whose searches have stopped surfacing new ground.
 
 use regex::Regex;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 /// Per-EPISODE retrieval-plateau tracker. A reader that spirals — issuing search after search that
@@ -212,8 +212,26 @@ pub struct ReaderSignals {
     /// [`Self::is_enabled`] so a caller-side wrapper (`kb_eval::backend::glossa_tools::
     /// apply_plateau_render`) can short-circuit before ever calling [`Self::observe`].
     enabled: bool,
-    /// Every distinct result-id seen so far this session (cumulative retrieval footprint).
-    seen: HashSet<String>,
+    /// Result-ids held by the last [`Self::SEEN_CALLS`] observed calls — the NOVELTY memory, and
+    /// bounded on purpose. See [`RecentIds`] for why the bound is a safety property rather than a
+    /// memory optimization.
+    seen: RecentIds,
+    /// Every distinct id this tracker has ever seen. Deliberately NOT the same structure as `seen`,
+    /// because the two answer different questions and only one of them may forget:
+    ///
+    /// * "is THIS call bringing anything the recent traffic didn't have?" — novelty, the thing that
+    ///   decides whether a signal fires. Must forget, or a long-lived connection grows ever more
+    ///   likely to scold an honest caller (see [`RecentIds`]).
+    /// * "has this reader ever surfaced enough to be CALLED plateaued?" — the [`Self::E`] gate and
+    ///   the "N unique results gathered" count in the marker. Must NOT forget: a reader that found
+    ///   plenty and then went barren is exactly who the plateau is for, and judging it by a window
+    ///   that barren calls have already drained made it indistinguishable from a reader that never
+    ///   found anything — which silently disabled the plateau in that very case.
+    ///
+    /// This set only ever ALLOWS a signal; it never triggers one, so its unbounded growth carries
+    /// none of the starvation risk that moved novelty into a window. Its size is bounded in practice
+    /// by the corpus.
+    footprint: HashSet<String>,
     /// The (tool,args) identity key of the immediately-previous observed call, for repeat
     /// detection.
     last_key: Option<String>,
@@ -233,18 +251,90 @@ pub struct ReaderSignals {
     streak: usize,
 }
 
+/// The novelty memory behind [`ReaderSignals`], bounded to the ids of the last N observed calls.
+///
+/// A plain growing `HashSet` cannot be used here, and the reason is a property of the transport
+/// rather than a performance worry: **one MCP connection serves many chats, and the protocol
+/// carries no caller identity**, so the tracker cannot tell a fresh chat's first question from the
+/// twentieth probe of the chat before it. With a cumulative footprint, "nothing new" becomes more
+/// likely the longer the connection lives — every chunk the corpus holds eventually lands in
+/// `seen`, and an honest first call then reads as unproductive. Bounding the memory makes the
+/// signals judge RECENT traffic only, so accumulated history decays instead of starving whoever
+/// asks next.
+#[derive(Debug, Default)]
+struct RecentIds {
+    /// One entry per observed call, front = oldest; each holds that call's ids verbatim.
+    calls: VecDeque<Vec<String>>,
+    /// How many of the retained calls hold each id, so eviction can drop an id exactly when the
+    /// last call holding it leaves the window.
+    counts: HashMap<String, usize>,
+}
+
+impl RecentIds {
+    /// Fold one call's ids in, evict anything older than `cap` calls, and return how many of those
+    /// ids the window did not already hold. An id repeated inside ONE call counts once.
+    fn note(&mut self, ids: &[String], cap: usize) -> usize {
+        let mut new_count = 0usize;
+        let mut this_call: Vec<String> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !self.counts.contains_key(id) && !this_call.iter().any(|s| s == id) {
+                new_count += 1;
+            }
+            this_call.push(id.clone());
+        }
+        for id in &this_call {
+            *self.counts.entry(id.clone()).or_insert(0) += 1;
+        }
+        self.calls.push_back(this_call);
+        while self.calls.len() > cap {
+            let Some(evicted) = self.calls.pop_front() else {
+                break;
+            };
+            for id in evicted {
+                if let Some(n) = self.counts.get_mut(&id) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.counts.remove(&id);
+                    }
+                }
+            }
+        }
+        new_count
+    }
+
+    /// Distinct ids currently inside the window. Test-only on purpose: production logic reads
+    /// novelty from [`Self::note`]'s return value and the cumulative `footprint` for the
+    /// [`ReaderSignals::E`] gate, so nothing outside the tests needs the window's size — and the
+    /// tests do need it, to pin that the window really drains.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.counts.len()
+    }
+}
+
 impl ReaderSignals {
     /// Consecutive zero-new-id (varied-key) calls before the streak signal fires. This is the
     /// single source of truth: the eval loop's `agent_loop::UNPRODUCTIVE_STREAK_K` aliases this
     /// const, so the two can never drift.
     pub const STREAK_K: usize = 3;
+    /// How many calls' ids the novelty window keeps (see [`RecentIds`] for WHY it is bounded).
+    ///
+    /// Chosen as a small multiple of [`Self::STREAK_K`]: a streak is a run of consecutive barren
+    /// calls, so the window only has to be long enough to see one, and anything longer just
+    /// lengthens how far a previous chat's traffic can reach into the next one's. Measured context
+    /// for the upper end: a live reader issues on the order of twenty tool calls per question, so
+    /// this forgets well within one question's work — deliberately, since the alternative is a
+    /// signal that grows more trigger-happy the longer a connection stays up.
+    pub const SEEN_CALLS: usize = 8;
     /// Sliding-window size — reused verbatim from [`RetrievalProgress::W`].
     pub const W: usize = RetrievalProgress::W;
     /// Minimum non-repeat retrieval calls before a plateau can fire — reused from
     /// [`RetrievalProgress::M`].
     pub const M: usize = RetrievalProgress::M;
-    /// Minimum cumulative distinct ids before a plateau can fire — reused from
-    /// [`RetrievalProgress::E`].
+    /// Minimum distinct ids before a plateau can fire — the threshold value is reused from
+    /// [`RetrievalProgress::E`], but here it is counted over the BOUNDED window
+    /// ([`Self::SEEN_CALLS`] calls), not over the whole connection as the episode-scoped
+    /// [`RetrievalProgress`] does.
     pub const E: usize = RetrievalProgress::E;
     /// New-id budget over the window — reused from [`RetrievalProgress::G`].
     pub const G: usize = RetrievalProgress::G;
@@ -286,12 +376,13 @@ impl ReaderSignals {
         self.enabled
     }
 
-    /// Cumulative distinct-id footprint recorded so far (`seen.len()`). Read-only observability
-    /// hook: lets a caller-side test assert that a [`Self::disabled`] tracker's guard (which must
-    /// never call [`Self::observe`]) really left this at 0 across a call sequence that would have
-    /// populated it under [`Self::new`].
+    /// Distinct ids this tracker has ever recorded (`footprint.len()`) — the cumulative total, not
+    /// the bounded novelty window (`seen`). Read-only observability hook: lets a caller-side test
+    /// assert that a [`Self::disabled`] tracker's guard (which must never call [`Self::observe`])
+    /// really left this at 0 across a call sequence that would have populated it under
+    /// [`Self::new`].
     pub fn seen_count(&self) -> usize {
-        self.seen.len()
+        self.footprint.len()
     }
 
     /// Record one retrieval call (`tool` name — gated by the caller with [`is_retrieval_tool`]
@@ -301,9 +392,10 @@ impl ReaderSignals {
     ///
     /// Precedence (first match wins for `kind`; state is ALWAYS updated regardless of which — or
     /// whether any — signal fires):
-    /// 1. **Repeat** — `key` is identical to the immediately-previous observed key. An identical
-    ///    call surfaces nothing new by construction, so its ids are NOT folded into `seen`/
-    ///    `window` (a following genuinely-new call still counts in full).
+    /// 1. **Repeat** — `key` is identical to the immediately-previous observed key. Its ids ARE
+    ///    folded into the novelty window (the body of the branch says why: a repeat can surface
+    ///    something new when the corpus changed under it), but it adds no `window` entry, so a
+    ///    following genuinely-new call still counts in full.
     /// 2. **Streak** — `STREAK_K` consecutive VARIED calls each surfacing zero new ids.
     /// 3. **Plateau** (only when armed, and only if Streak didn't already fire this call) — the
     ///    `W` calls immediately BEFORE this one already ground to a halt (`sum <= G`), `>= M`
@@ -325,12 +417,8 @@ impl ReaderSignals {
         if self.last_key.as_deref() == Some(key) {
             self.calls += 1;
             self.last_key = Some(key.to_string());
-            let mut new_count = 0usize;
-            for id in ids {
-                if self.seen.insert(id.clone()) {
-                    new_count += 1;
-                }
-            }
+            let new_count = self.seen.note(ids, Self::SEEN_CALLS);
+            self.footprint.extend(ids.iter().cloned());
             if new_count > 0 {
                 self.fired_plateau = false;
                 self.streak = 0;
@@ -355,12 +443,8 @@ impl ReaderSignals {
         let prior_window_sum: usize = self.window.iter().sum();
         let prior_window_len = self.window.len();
 
-        let mut new_count = 0usize;
-        for id in ids {
-            if self.seen.insert(id.clone()) {
-                new_count += 1;
-            }
-        }
+        let new_count = self.seen.note(ids, Self::SEEN_CALLS);
+        self.footprint.extend(ids.iter().cloned());
         self.window.push_back(new_count);
         if self.window.len() > Self::W {
             self.window.pop_front();
@@ -402,12 +486,12 @@ impl ReaderSignals {
         if self.plateau_enabled
             && plateau_was_armed
             && self.calls >= Self::M
-            && self.seen.len() >= Self::E
+            && self.footprint.len() >= Self::E
             && prior_window_len >= Self::W
             && prior_window_sum <= Self::G
         {
             self.fired_plateau = true;
-            let marker = plateau_marker(self.seen.len(), prior_window_sum, prior_window_len);
+            let marker = plateau_marker(self.footprint.len(), prior_window_sum, prior_window_len);
             let render = if new_count > 0 {
                 ResultRender::OnlyNew {
                     marker: marker.clone(),
@@ -693,6 +777,78 @@ mod tests {
 
     /// Streak fires at exactly STREAK_K consecutive zero-new VARIED calls, exactly once, then
     /// re-arms once a later call brings a genuinely new id.
+    /// The safety property the bounded window exists for: one MCP connection serves many chats and
+    /// the protocol carries no caller identity, so ground an EARLIER chat covered must stop
+    /// counting as "already seen" once that traffic has aged out. Under the previous cumulative
+    /// `HashSet` the last assertion here read 0 forever, which is what let a long-lived connection
+    /// grow steadily more likely to tell an honest caller it surfaced nothing.
+    #[test]
+    fn recent_ids_forgets_an_id_once_its_calls_age_out() {
+        let mut w = RecentIds::default();
+        assert_eq!(w.note(&ids(&["a"]), 2), 1, "first sighting is new");
+        assert_eq!(w.note(&ids(&["a"]), 2), 0, "still inside the window");
+        w.note(&ids(&["b"]), 2);
+        w.note(&ids(&["c"]), 2); // capacity 2 → the call holding "a" is evicted here
+        assert_eq!(w.note(&ids(&["a"]), 2), 1, "aged out, so new again");
+    }
+
+    /// An id repeated inside ONE call counts once, and an id held by two retained calls survives
+    /// the eviction of just one of them (the refcount, not a bare set).
+    #[test]
+    fn recent_ids_counts_within_and_across_calls() {
+        let mut w = RecentIds::default();
+        assert_eq!(
+            w.note(&ids(&["a", "a", "b"]), 3),
+            2,
+            "duplicates count once"
+        );
+        w.note(&ids(&["a"]), 3); // "a" now held by two retained calls
+        w.note(&ids(&["x"]), 3);
+        w.note(&ids(&["y"]), 3); // evicts the FIRST call only
+        assert_eq!(w.note(&ids(&["a"]), 3), 0, "still held by the second call");
+        assert_eq!(w.note(&ids(&["b"]), 3), 1, "left with its only call");
+    }
+
+    /// The window is bounded by CALLS, so its id set cannot grow without limit on a long-lived
+    /// connection — the mechanism behind the property above.
+    #[test]
+    fn reader_signals_novelty_window_is_bounded_by_calls() {
+        let mut r = ReaderSignals::new();
+        for i in 0..(ReaderSignals::SEEN_CALLS * 5) {
+            let id = format!("id{i}");
+            r.observe("search", &format!("k{i}"), &ids(&[id.as_str()]));
+        }
+        assert_eq!(
+            r.seen.len(),
+            ReaderSignals::SEEN_CALLS,
+            "one id per call, so the window holds exactly its own capacity"
+        );
+    }
+
+    /// The split between the two memories, pinned. A reader that surfaced plenty and then went
+    /// barren is exactly who the plateau is for — but barren calls drain the NOVELTY window, so
+    /// judging the [`ReaderSignals::E`] gate by that window made such a reader indistinguishable
+    /// from one that had never found anything, silently disabling the plateau in that very case.
+    /// The cumulative `footprint` answers the gate; only novelty forgets.
+    #[test]
+    fn reader_signals_footprint_outlives_the_novelty_window() {
+        let mut r = ReaderSignals::new();
+        r.observe("search", "k1", &ids(&["a", "b", "c"]));
+        let mut saw_plateau = false;
+        for i in 0..(ReaderSignals::SEEN_CALLS + 2) {
+            if r.observe("search", &format!("barren{i}"), &[]).kind == Some(SignalKind::Plateau) {
+                saw_plateau = true;
+            }
+        }
+        assert!(saw_plateau, "a barren run must still reach a plateau");
+        assert_eq!(r.seen.len(), 0, "the novelty window drained, as designed");
+        assert!(
+            r.seen_count() >= ReaderSignals::E,
+            "the footprint still remembers what the reader found: {}",
+            r.seen_count()
+        );
+    }
+
     #[test]
     fn reader_signals_streak_fires_once_then_rearms() {
         let mut r = ReaderSignals::new();
