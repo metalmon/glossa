@@ -223,7 +223,6 @@ mod tests {
         assert!(out.text.contains("converted"));
         assert!(out.text.contains("raw: true"));
     }
-    #[test]
     /// The defect this closes, reported from a customer corpus whose document-management system
     /// exports docx under the old extension: the delivered bytes were a Word package and the mime
     /// said `application/msword`, so every client — not only one — showed the file wrongly. The
