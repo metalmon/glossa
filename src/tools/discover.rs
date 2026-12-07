@@ -121,6 +121,7 @@ mod tests {
     use super::*;
     use crate::index::store::DocIndex;
     use crate::model::Chunk;
+    use crate::tools::testdata::*;
     use crate::trace::TraceLog;
     use std::path::PathBuf;
 
@@ -159,5 +160,58 @@ mod tests {
             .find(|v| v["tool"] == "glob")
             .unwrap();
         assert_eq!(entry["result"]["paths"].as_array().unwrap().len(), 2);
+    }
+
+    /// Both halves of the rule this module owes, each for its own tool: an empty answer and a
+    /// rejected input are CONTENT. `glob`'s half moved here from the test that used to assert it
+    /// for three tools at once; `fd`'s half never existed — of the five tools that return
+    /// `ToolOut`, it was the only one whose empty answer nothing pinned.
+    #[test]
+    fn an_empty_or_rejected_glob_is_content_not_an_error() {
+        let (_d, i) = idx();
+        let t = TraceLog::disabled();
+
+        let out = glob(&i, "*nomatchzzz*", &t);
+        assert!(!out.error, "an empty mask is an answer: {}", out.text);
+        assert!(out.text.starts_with("(no documents match"), "{}", out.text);
+
+        // An unclosed character class: globset refuses it, and the refusal is guidance.
+        let out = glob(&i, "a[", &t);
+        assert!(!out.error, "a rewritable glob is guidance: {}", out.text);
+        assert!(out.text.contains("glob syntax"), "{}", out.text);
+
+        assert!(
+            glob(&i, "*MODULE*", &t)
+                .text
+                .contains("MODULE.pdf  (1 chunks)"),
+            "and a hit still renders one document per line"
+        );
+    }
+
+    #[test]
+    fn an_empty_fd_is_content_not_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("doc.md"),
+            b"# Doc
+
+body
+",
+        )
+        .unwrap();
+        let roots = vec![crate::root::Root {
+            label: String::new(),
+            path: d.path().to_path_buf(),
+        }];
+        crate::index::store::ensure_fresh_at(&roots, d.path()).unwrap();
+        let i = DocIndex::open_or_create_at(&roots, d.path()).unwrap();
+
+        let flags = crate::fdq::Flags {
+            pattern: Some("nomatchzzz".into()),
+            ..Default::default()
+        };
+        let out = fd(&i, &roots, d.path(), &flags, &TraceLog::disabled());
+        assert!(!out.error, "nothing matching is an answer: {}", out.text);
+        assert!(out.text.starts_with("(nothing matched"), "{}", out.text);
     }
 }

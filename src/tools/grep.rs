@@ -155,7 +155,7 @@ mod tests {
     /// `Err` for a bad regex and for an index that would not walk, and `glob_docs` likewise — so
     /// this is what the `query_compiles`/`compile_glob` probes buy.
     #[test]
-    fn a_rejected_grep_or_glob_pattern_stays_content_not_an_error() {
+    fn a_rejected_grep_pattern_stays_content_not_an_error() {
         let (d, i) = idx();
         let t = TraceLog::disabled();
 
@@ -163,11 +163,6 @@ mod tests {
         let out = grep(d.path(), &i, "(", &GrepOpts::default(), &t);
         assert!(!out.error, "a rewritable pattern is guidance: {}", out.text);
         assert!(out.text.contains("fixed:true"), "{}", out.text);
-
-        // An unclosed character class: globset refuses it.
-        let out = glob(&i, "a[", &t);
-        assert!(!out.error, "a rewritable glob is guidance: {}", out.text);
-        assert!(out.text.contains("glob syntax"), "{}", out.text);
     }
     #[test]
     fn grep_trace_logs_distinct_paths() {
@@ -301,7 +296,7 @@ mod tests {
         );
     }
     #[test]
-    fn grep_and_glob_render() {
+    fn grep_renders_a_heading_per_chunk_and_reports_a_miss() {
         let (d, i) = idx();
         let t = TraceLog::disabled();
         // Heading style: the chunk ref is its own line (no trailing separator), the matched line
@@ -339,12 +334,17 @@ mod tests {
             no.contains("fixed:true"),
             "coaches toward a simpler literal: {no}"
         );
-        assert!(glob(&i, "*MODULE*", &t)
-            .text
-            .contains("MODULE.pdf  (1 chunks)"));
-        assert!(glob(&i, "*nomatch*", &t)
-            .text
-            .starts_with("(no documents match"));
+        assert!(
+            !grep(
+                d.path(),
+                &i,
+                "nomatchzzz",
+                &crate::grep::GrepOpts::default(),
+                &t
+            )
+            .error,
+            "zero matches is an answer, not a failure"
+        );
     }
     #[cfg(feature = "notebook")]
     #[test]

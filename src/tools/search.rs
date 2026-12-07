@@ -102,33 +102,12 @@ mod tests {
 
     use crate::tools::testdata::*;
 
-    /// A store failure in `search`, `grep` or `glob` reports a tool error, not content — the same
-    /// classification `read` and `get_source_file` got, drawn by the same `tool_failure`.
-    ///
-    /// Staging a real tantivy `Err` means corrupting a live index, which is not portable across CI
-    /// runners, so the three sites are covered by construction: each `Err` arm is the single
-    /// expression `tool_failure(format!("<tool> error: {e}"))`, and this pins what that produces —
-    /// the message unchanged, the flag set. `text_result` in `src/mcp.rs` turns that flag into
-    /// `isError`, pinned there by `a_failed_text_tool_maps_to_is_error`.
-    #[test]
-    fn a_failed_search_grep_or_glob_is_a_tool_error_not_an_answer() {
-        for text in [
-            "search error: index closed",
-            "grep error: chunk walk failed",
-            "glob error: chunk walk failed",
-        ] {
-            let out = tool_failure(text.to_string());
-            assert!(out.error, "{}", out.text);
-            assert_eq!(out.text, text);
-            assert!(out.images.is_empty());
-        }
-    }
     /// Zero results is an ANSWER: the agent asked whether the corpus holds something and learned
     /// that it does not. The regression guard for the line above — the `isError` flag must not
     /// leak from the broken arms onto the empty ones.
     #[test]
-    fn an_empty_search_grep_or_glob_result_is_content_not_an_error() {
-        let (d, i) = idx();
+    fn an_empty_search_is_content_not_an_error() {
+        let (_d, i) = idx();
         let t = TraceLog::disabled();
         let gd = tempfile::tempdir().unwrap(); // no [rerank] -> plain BM25
 
@@ -143,14 +122,6 @@ mod tests {
             "zero-frequency term must be unmistakable: {}",
             out.text
         );
-
-        let out = grep(d.path(), &i, "nomatchzzz", &GrepOpts::default(), &t);
-        assert!(!out.error, "zero matches is an answer: {}", out.text);
-        assert!(out.text.starts_with("(no matches)"), "{}", out.text);
-
-        let out = glob(&i, "*nomatchzzz*", &t);
-        assert!(!out.error, "an empty mask is an answer: {}", out.text);
-        assert!(out.text.starts_with("(no documents match"), "{}", out.text);
     }
     #[test]
     fn search_renders_numbered_or_empty() {

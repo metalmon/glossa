@@ -765,6 +765,29 @@ mod tests {
     use crate::index::store::DocIndex;
     use crate::model::Chunk;
 
+    /// A store failure reports a tool error, not content. This pins the shared helper every
+    /// tool draws that classification from — which is why it lives here, not in one tool's
+    /// module: `search`, `grep`, `glob`, `fd` and `read` all end their `Err` arm with it.
+    ///
+    /// Staging a real tantivy `Err` means corrupting a live index, which is not portable across CI
+    /// runners, so the three sites are covered by construction: each `Err` arm is the single
+    /// expression `tool_failure(format!("<tool> error: {e}"))`, and this pins what that produces —
+    /// the message unchanged, the flag set. `text_result` in `src/mcp.rs` turns that flag into
+    /// `isError`, pinned there by `a_failed_text_tool_maps_to_is_error`.
+    #[test]
+    fn tool_failure_sets_the_error_flag_and_keeps_the_message() {
+        for text in [
+            "search error: index closed",
+            "grep error: chunk walk failed",
+            "glob error: chunk walk failed",
+        ] {
+            let out = tool_failure(text.to_string());
+            assert!(out.error, "{}", out.text);
+            assert_eq!(out.text, text);
+            assert!(out.images.is_empty());
+        }
+    }
+
     use std::path::PathBuf;
 
     #[test]
