@@ -6,6 +6,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.11] — 2026-12-07
+
 ### Fixed
 
 - **`read` with `page_image` now returns the page, not the picture underneath it.** A page whose
@@ -185,6 +187,73 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - A `--root` label containing `:` is now rejected when it is parsed. The per-directory map keys a
   labelled root's directories `c:{label}:{rel}`, so a colon in the label made that key ambiguous.
+
+### Added
+
+- **A `server` build feature, so glossa links as a library without the MCP/HTTP half.** Everything
+  that exists to run `kb mcp`/`kb serve` — the `mcp` module, `conn_cap`, `http_metrics`,
+  `logreload`, `sdnotify`, `service`, `service_cli`, `session_idle`, `tz_export` — now sits behind
+  `server`, together with the dependencies only they use (rmcp, tokio, axum, the tower layers, futures). It
+  is ON by default, because the default build is `kb`; off, what remains is indexing, retrieval and
+  the graph with no async runtime at all. `tls` and `e2e` imply it, and the `kb` binary target
+  carries `required-features = ["server"]`, so `--no-default-features` builds the library and Cargo
+  skips the binary instead of failing. The ten shared tool argument structs moved from `mcp` to
+  `tools::args` to make that split possible — the tool registry derives every non-MCP surface's
+  schema from them, so `tools` used to depend on the server it feeds.
+
+- **A `search` that finds nothing now says whether the reasoning graph has a matching node.** Zero
+  hits is an answer, but it used to be the end of the road: the agent had searched the text and
+  learned nothing about the graph beside it. When a glossary lookup on the same query resolves to
+  nodes that share a real word with it, the empty reply names them and the tool to continue with.
+
+### Changed
+
+- **A scanned page with no text layer now serves its document's OCR text instead of only reporting
+  the emptiness.** A scan indexes with no text by design, so every page stays addressable, and its
+  text lives in the notebook as `<doc>/ocr.md` — which nothing in the read path used to connect to
+  the page a reader had landed on. The substitution is labelled and capped rather than silent: the
+  reply says the text comes from the note and covers the WHOLE document (an OCR layer is one piece,
+  not this page), cuts at 8000 characters, and names the note for the rest. The "no extractable
+  text" marker stays in the body, so a `--vision` server still offers the rendered page.
+
+- **`--no-graph` now hides every tool that can only answer from the graph.** `get_ontology`,
+  `graph_stats` and — in a `constraint` build — `graph_build` and `constraint_solve` were
+  registered with no graph gate, so they survived the flag: the first described the type system of
+  a graph the agent could not query, the other three opened the graph store the flag was supposed
+  to close. **Breaking for a client that called any of those four under `--no-graph`.** The
+  notebook writes (`note`, `del`) still survive it — they are gated separately.
+
+- **A `grep` reply names its chunk once per block instead of prefixing every line.** The old shape
+  repeated `path#ord` on every hit and context line; measured on one real reply, 2268 of 3398
+  characters — 66.7% — were that repeated prefix. Hits are now grouped under a `path#ord` heading
+  with `: ` for a match and `- ` for context, runs of blank context lines collapse to one, and the
+  heading is the citation to copy. `-c`/`count` output is unchanged.
+
+### Fixed
+
+- **`reach`'s own documented default call answers again.** Discovery with `relation` omitted — "walk
+  every chaining relation" — collected no targets at all, because the collector kept only hops
+  whose relation had been named explicitly. So the call the tool description leads with returned
+  "no reachable targets" on a graph whose nodes `glossary` was printing and whose edges `neighbors`
+  and `sql` both listed.
+
+- **One chat can no longer starve the next over a shared MCP connection.** The anti-loop's memory of
+  what the reader had already seen was unbounded and carried no caller identity, and a connection
+  is pooled per agent, not per conversation — so a long session could leave a later one refused on
+  results it had never seen. The novelty window is now bounded to the last 8 calls, while the
+  exhaustion gate keeps its own cumulative footprint, which is what that gate actually measures.
+
+- **Advice now carries the condition under which it holds.** `grep` offered `fixed:true` on any
+  zero-hit pattern, including one full of regex syntax, where taking it searches for the
+  metacharacters themselves (a 4b did exactly that: `R750|Dell|PowerEdge` with `fixed:true`, a
+  pattern that cannot match); such a pattern is now warned off it instead. A zero-hit pattern
+  containing `.*` or `.+` is told that `.` stops at the end of a line and to pass `multiline`. And
+  the hint to re-read a page as an image is added only by the layer that knows the server was
+  started with image delivery and that the caller did not already ask for it.
+
+- **`kb index --force`'s help no longer promises to rebuild a DF sidecar.** There is no
+  `.glossa/df` any more — term counts are read live off the index's term dictionary — so the help
+  described a file whose absence then read as a defect.
 
 ## [0.5.10] — 2026-11-30
 
