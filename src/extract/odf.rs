@@ -210,6 +210,32 @@ fn row_is_empty(cells: &[TableCell]) -> bool {
     })
 }
 
+/// The ODF kind a ZIP package declares about itself, read from the uncompressed `mimetype` entry
+/// every ODF package carries first. `None` when the bytes are not a ZIP, or are a ZIP of some
+/// other kind (an OOXML package, a plain archive) — this guesses nothing, exactly like its
+/// OOXML sibling in [`crate::extract::office`].
+///
+/// Returns the extension we would parse it as, because that is what a caller holding only bytes
+/// needs: a name is what every other part of the pipeline keys off.
+pub(super) fn odf_ext_from_package(bytes: &[u8]) -> Option<&'static str> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut mime = String::new();
+    {
+        use std::io::Read as _;
+        let entry = zip.by_name("mimetype").ok()?;
+        entry.take(128).read_to_string(&mut mime).ok()?;
+    }
+    match mime.trim() {
+        "application/vnd.oasis.opendocument.text" => Some("odt"),
+        "application/vnd.oasis.opendocument.spreadsheet" => Some("ods"),
+        "application/vnd.oasis.opendocument.presentation" => Some("odp"),
+        _ => None,
+    }
+}
+
 /// Test-only convenience wrapper around [`parse_to_ir_with_objects`] for callers that don't
 /// care about the embedded-object container map (every existing test).
 #[cfg(test)]

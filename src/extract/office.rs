@@ -28,7 +28,7 @@ fn format_for(ext: &str) -> Option<DocumentFormat> {
 /// The OOXML format a ZIP package declares about itself, read from the part names every OOXML
 /// document must carry. `None` when the bytes are not a ZIP, or are a ZIP of some other kind (an
 /// ODF package, a plain archive) — this guesses nothing.
-fn ooxml_format_from_package(bytes: &[u8]) -> Option<DocumentFormat> {
+pub(super) fn ooxml_format_from_package(bytes: &[u8]) -> Option<DocumentFormat> {
     // `PK\x03\x04` — cheap enough to check before paying for a zip open, and it is also what
     // keeps every non-ZIP legacy file on its own path untouched.
     if !bytes.starts_with(b"PK\x03\x04") {
