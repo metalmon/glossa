@@ -389,7 +389,10 @@ mod sniff_tests {
     /// without losing the answer the old extension table gave for a truncated file.
     #[test]
     fn a_damaged_container_keeps_the_name_s_answer() {
-        let truncated = &b"PK\x03\x04and then nothing useful"[..];
+        // A real package's bytes are binary. A text filler would be read as text further down —
+        // truthfully, because the catch-all would index it — and that is the next test's subject,
+        // not this one's.
+        let truncated = &b"PK\x03\x04\x14\x00\x00\x00\x08\x00\xff\xfe"[..];
         let s = sniff("report.docx", truncated);
         assert_eq!(
             s.mime,
