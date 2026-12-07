@@ -143,9 +143,7 @@ pub fn grep(
 mod tests {
     use super::*;
     use crate::index::store::DocIndex;
-    use crate::model::Chunk;
     use crate::trace::TraceLog;
-    use std::path::PathBuf;
 
     use crate::tools::testdata::*;
 
@@ -351,6 +349,12 @@ mod tests {
     #[cfg(feature = "notebook")]
     #[test]
     fn grep_matches_lines_in_a_notebook_file() {
+        // Only this test builds a chunk by hand, and it is notebook-gated — so its imports live
+        // here rather than in the preamble, where they would be unused in a build without the
+        // feature.
+        use crate::model::Chunk;
+        use std::path::PathBuf;
+
         let dir = tempfile::tempdir().unwrap();
         let idx = crate::index::store::DocIndex::open_or_create(dir.path()).unwrap();
         // The notebook resolves a note's doc-scoped path against an INDEXED document (same
