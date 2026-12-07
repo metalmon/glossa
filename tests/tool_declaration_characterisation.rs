@@ -18,12 +18,17 @@
 //! appearing or disappearing from a profile.
 //!
 //! Profile `Full` with the graph on is pinned, because that is the widest surface: every other
-//! profile is a subset of it, and the gates that narrow it are covered by unit tests in the
-//! catalog. The `constraint` build is excluded rather than pinned separately — it adds two more
-//! tools, so one golden cannot describe both feature sets, and the default surface is the one every
-//! release ships.
+//! profile is a subset of it, and the runtime gates that narrow it (graph, verify, source files,
+//! images) are covered by unit tests in the catalog.
+//!
+//! **The advertised set is a function of the BUILD FEATURES**, so this golden describes exactly one
+//! of them: `server` + `notebook`, without `constraint` — the default release surface. Two features
+//! change the catalog (`notebook` adds the note tools, `constraint` adds two more), so a single
+//! golden cannot describe more than one combination; this file is gated to that one rather than
+//! grown a mask per feature. If a third feature ever gates a tool, gate it here too — do not try to
+//! make one golden cover both answers.
 
-#![cfg(all(feature = "server", not(feature = "constraint")))]
+#![cfg(all(feature = "server", feature = "notebook", not(feature = "constraint")))]
 
 use glossa::mcp::{GlossaServer, Profile, ServerFlags};
 use glossa::root::Root;
