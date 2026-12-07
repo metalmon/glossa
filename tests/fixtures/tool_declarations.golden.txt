@@ -1,0 +1,1130 @@
+=== del
+Delete a notebook note by path (the `<document>/<file>` path `fd` lists).
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "path": {
+      "description": "Notebook note path as `fd` lists it (<document>/<file>; document includes extension)",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "type": "object"
+}
+
+=== fd
+Find documents and FOLDERS in the knowledge base by name, extension, type, depth, size or modification date, using `fd`'s syntax — the fastest way to see what a corpus holds and where. `pattern` is a REGEX matched against the NAME with smart case (no upper-case letter = case-insensitive); `path` scopes to a key prefix INSIDE the corpus. Returns one doc key per line, or detail columns under `list_details` (kind, date, size, chunk count for a file or document count for a folder, and `(note)` / `(not indexed)` markers). Notebook notes are listed too and marked `(note)`: an `ocr.md` note carries a scanned document's text layer, so it is content rather than an aside — exclude them by name (`exclude: '*/ocr.md'`) if you want only the walked files. Deliberate differences from fd: `full_path` matches the stored doc key (fd matches an absolute path — we have none to offer); `max_depth` counts key segments after the root label; dates are a file's last WRITE and there is no creation-date filter (a copied corpus would report the copy time); `type` has only `f` and `d`, because symlinks, permissions and emptiness are filesystem facts this never reads; and there is no exec, no print0, no absolute-path and no hidden/no-ignore switch — what the indexer skipped is not in the corpus. For text inside documents use `search` or `grep`.
+{
+  "properties": {
+    "case_sensitive": {
+      "default": false,
+      "description": "force case-sensitive matching",
+      "type": "boolean"
+    },
+    "changed_before": {
+      "default": null,
+      "description": "changed before that instant (same forms as changed_within)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changed_within": {
+      "default": null,
+      "description": "changed within this duration or since this date: `1d`, `36h`, `35min`, `2weeks`, `@1699999999`, `2026-10-27`, `2026-10-27 10:00:00`. Measured back from the answer's as-of, not from wall-clock now.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "exact_depth": {
+      "default": null,
+      "description": "exactly N key segments deep — the one depth bound that is not cumulative, for walking a tree a level at a time",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "exclude": {
+      "default": [],
+      "description": "drop matches of these globs. Repeatable.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "extension": {
+      "default": [],
+      "description": "keep only these extensions, read from the NAME (RTF saved as `.doc` answers `doc`, not `rtf`). Repeatable.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "fixed_strings": {
+      "default": false,
+      "description": "the pattern is a literal string, not a regex",
+      "type": "boolean"
+    },
+    "full_path": {
+      "default": false,
+      "description": "match the whole doc key, not just the name",
+      "type": "boolean"
+    },
+    "glob": {
+      "default": false,
+      "description": "the pattern is a glob over the whole doc key, not a regex",
+      "type": "boolean"
+    },
+    "ignore_case": {
+      "default": false,
+      "description": "force case-insensitive matching",
+      "type": "boolean"
+    },
+    "list_details": {
+      "default": false,
+      "description": "long format: the detail we have — kind, date, size, chunk or document count, markers. NOT `ls -l`: there are no owner or permission bits here.",
+      "type": "boolean"
+    },
+    "max_depth": {
+      "default": null,
+      "description": "at most N key segments deep (cumulative, as in fd)",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "max_results": {
+      "default": null,
+      "description": "stop after N matches; the answer says how many it cut",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_depth": {
+      "default": null,
+      "description": "at least N key segments deep",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "scope to this key prefix inside the corpus, e.g. `manuals/` — fd's second positional, NOT a filesystem path",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pattern": {
+      "default": null,
+      "description": "regex matched against the NAME, smart-case (a pattern with no upper-case letter matches case-insensitively). Omit to list everything in scope.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "size": {
+      "default": null,
+      "description": "size bound, files only: `+10k` at least, `-1M` at most, `512` exactly, `+1ki` binary. Folders have no size in any source, and the answer says when it dropped them.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "type": {
+      "default": [],
+      "description": "`f` for files, `d` for folders. Repeatable; both is the default.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [],
+  "type": "object"
+}
+
+=== get_ontology
+Return the knowledge-base ontology as JSON: parameters, constraints, relations, and graph-building patterns. Call first to learn valid node/edge shapes before graph_upsert.
+{
+  "properties": {},
+  "required": [],
+  "type": "object"
+}
+
+=== get_source_file
+Deliver the ORIGINAL source file behind a citation to the user for source attribution — NOT for reading its text (use `read` for content). Pass the document `path` from a search/grep result and, for a PDF, the cited page `n`. Returns the file as an embedded resource the client can preview or download, plus a one-line note of what was delivered. A large PDF is delivered as just the cited page (still a real, text-bearing PDF); an oversize non-PDF, or an oversize ref with no page, returns guidance to cite a specific PDF page. Read-only; available in every profile when the server is started with `--source-file`. A DOCX is delivered as PDF by default (source format renders inconsistently across clients); pass `raw: true` to get the original .docx.
+{
+  "properties": {
+    "max_bytes": {
+      "default": null,
+      "description": "maximum delivered size in bytes (default 10 MB, matching the ACP client cap)",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "n": {
+      "default": null,
+      "description": "cited page number (PDF) — the n in a `path#n` reference — used for provenance and, if the file exceeds the cap, to deliver just that page",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "path": {
+      "description": "document path, exactly as shown in a search/grep result",
+      "type": "string"
+    },
+    "raw": {
+      "default": null,
+      "description": "return the untouched original file instead of the default PDF conversion (currently only affects DOCX, delivered as PDF by default); default false",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "type": "object"
+}
+
+=== glob
+List knowledge-base documents whose path matches a ripgrep `-g` glob (e.g. `*` or `**/*` for all documents, or `*<name-fragment>*` to find a file by name). Returns one `path  (N chunks)` per line — use it to discover what documents exist or find a file by name, then `read(path, n)` or scope a `search`/`grep` to it. N is the document's last page/section number; every page 1..N is addressable (blank pages return empty text).
+{
+  "properties": {
+    "pattern": {
+      "description": "ripgrep -g glob over document paths, e.g. * or **/* (all documents), or *<name-fragment>* to find a file by name",
+      "type": "string"
+    }
+  },
+  "required": [
+    "pattern"
+  ],
+  "type": "object"
+}
+
+=== glossary
+Resolve a concept (a symptom, error, component or task in a few words) to graph nodes. A reasoning node prints its `id [type] label` followed by its full chain — cause → resolution — each with a `read(path#n)` anchor, so ONE call gives you the likely fix. The line may also show `· comm N · pr …` — the problem cluster id. After a hit, call `related(<that node id>)` to list alternate and related cases before searching again. Structural Section/Document nodes show their `path#n` anchor — that same token grounds a node's `source_path` (omit `source_path` entirely for an ungrounded query-side node). Empty result = nothing matches yet. Morphology-aware over labels/aliases. Also call it before creating a node, to REUSE an existing one.
+{
+  "properties": {
+    "as_of": {
+      "default": null,
+      "description": "show the graph as it was valid on this date (ISO-8601); a matched node outside its validity interval is hidden. Timeless nodes are always shown.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "description": "concept in your own words, e.g. \"connection loss\"",
+      "type": "string"
+    },
+    "query": {
+      "description": "the full problem or question you are trying to solve, written out completely as a whole sentence — not a short phrase or the bare concept. It ranks the returned facts by what you actually need, so a complete, specific question ranks the right chain far higher than a terse one.",
+      "type": "string"
+    },
+    "scope": {
+      "default": null,
+      "description": "Restrict results to one document or path-glob (e.g. `manual.pdf` or `guides/**`). A bare path matches that document; glob metacharacters pass through. Omit to search the whole corpus.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "name",
+    "query"
+  ],
+  "type": "object"
+}
+
+=== graph_delete
+Remove reasoning nodes/edges from the graph by label — use it to delete a node or relation you added by mistake or that is no longer valid. Deleting a node also removes edges touching it.
+{
+  "$defs": {
+    "GraphDeleteEdge": {
+      "properties": {
+        "edge_type": {
+          "description": "the edge type, e.g. RESOLVED_BY",
+          "type": "string"
+        },
+        "from": {
+          "description": "label of the source node",
+          "type": "string"
+        },
+        "to": {
+          "description": "label of the target node",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "edge_type",
+        "to"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "edges": {
+      "items": {
+        "$ref": "#/$defs/GraphDeleteEdge"
+      },
+      "type": "array"
+    },
+    "nodes": {
+      "default": [],
+      "description": "labels of reasoning nodes to remove",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}
+
+=== graph_doctor
+Diagnose graph health: the four doubts — ungrounded nodes (a requires-grounding node with no live MENTIONS), stale nodes (the source file backing a node has changed since it was recorded), incomplete nodes (off-spine / degenerate, on no complete reasoning chain), and dangling nodes (a query-side node whose chain reaches no live grounded terminal). Report-only by default. relink is the non-destructive repair: it re-points the groundings (MENTIONS + provenance) of relocated or relabeled documents — the report's `relinkable` group — onto the live structural nodes they now live under, so nodes that only LOOK ungrounded stop being reported as such. It deletes nothing and backs up graph.sqlite first. It never touches the `ambiguous` group (two live candidates) or the `orphans` group (no candidate at all) — those need a human, which is why some nodes still remain reported after a successful relink. relink cannot be combined with any prune_* in one call and such a call is refused: the prune is computed from the report taken BEFORE relink ran, so it would delete the very nodes relink just re-grounded. The right order is relink alone first, then a separate graph_doctor call to prune what genuinely remains. The deletions — prune_incomplete / prune_ungrounded / prune_dangling / prune_stale, each opt-in — are a last resort: prefer relink, restoring the terminal, or re-syncing/rebuilding the source over deleting. prune_ungrounded is refused outright, even on its own (no relink requested), while the report's `relinkable` group is non-empty — those nodes are relocated/relabeled docs a plain relink call would fix for free, so call relink first instead. This never blocks on `ambiguous` or `orphans` alone, since relink can't fix either. The response includes the relinked and pruned counts.
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "prune_dangling": {
+      "default": null,
+      "description": "also delete dangling nodes (last resort; prefer restoring the terminal); default false (report-only)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "prune_incomplete": {
+      "default": null,
+      "description": "also delete incomplete (off-spine/degenerate) nodes; default false (report-only)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "prune_stale": {
+      "default": null,
+      "description": "also delete stale nodes (source drifted; last resort — prefer re-syncing/rebuilding the source); default false (report-only)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "prune_ungrounded": {
+      "default": null,
+      "description": "also delete ungrounded nodes (last resort; prefer re-grounding); default false (report-only)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "relink": {
+      "default": null,
+      "description": "apply the non-destructive repair: re-point the groundings (MENTIONS + provenance) of relocated or relabeled documents — the report's `relinkable` group — onto their live targets, deleting nothing. Backs up graph.sqlite first. Cannot be combined with any prune_* in one call. Default false (report-only)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}
+
+=== graph_generalize
+Recompute the graph's DERIVED layer from what is currently stored: transitive-closure edges, SIMILAR links, communities and centrality (these surface in `glossary`/`related`). Non-destructive — it never deletes or merges nodes. Run it after a batch of edits to refresh the derived view.
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {},
+  "type": "object"
+}
+
+=== graph_stats
+Universal graph statistics. Default (summary) mode: node counts by type and edge counts by relation, plus a per-community overview (each community's size and up to eight nodes ranked by centrality: `id [type] label`, PageRank). Pass a document (its path — under `doc` OR `node`, resolved leniently) to list that document's owned non-structural nodes (`source_path` scope only) with all outgoing edges (type → target label or path#n). Ontology-independent. Pass `node` (a node id) to switch to node-inspection mode: everything about that one node — id, type, label, aliases, and every outgoing/incoming edge with the neighbour's label.
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "doc": {
+      "default": null,
+      "description": "document source_path: list that document's owned non-structural nodes and all outgoing edges (doc is scope only; ontology-independent)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "node": {
+      "default": null,
+      "description": "node id: instead of the summary, return EVERYTHING about that one node — id, type, label, aliases, and every outgoing/incoming edge",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}
+
+=== graph_update
+Edit an existing graph node in place — change its label or type, and/or ADD search aliases to it (`add_aliases`: extra phrasings users might type), while keeping its id and all its edges (delete-and-recreate would drop the edges). `add_aliases` only appends to an existing node; it never creates a node or edge. Identify the node by its label. To correct an edge, remove it with graph_delete and add the right one with graph_upsert.
+{
+  "$defs": {
+    "GraphUpdateNode": {
+      "properties": {
+        "add_aliases": {
+          "default": null,
+          "description": "search aliases to ADD to this node (extra phrasings users might type) — appended in place, never creating a node/edge",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "current label of the node to edit",
+          "type": "string"
+        },
+        "new_label": {
+          "default": null,
+          "description": "new label, if renaming",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_type": {
+          "default": null,
+          "description": "new node type, if changing it",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "add_aliases": {
+      "default": null,
+      "description": "single-update shortcut: search aliases to ADD to the node named by `label`",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "label": {
+      "default": null,
+      "description": "single-update shortcut: current label of the node to edit (alternative to `nodes`)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "new_label": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "new_type": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/GraphUpdateNode"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}
+
+=== graph_upsert
+Create/update reasoning nodes and directed edges. A GROUNDED node (backed by document evidence) needs a human-readable `label`, `node_type`, and `source_path` set to the exact `path#n` token a search/grep/read result showed you — the same copy-ready reference, unchanged: just the path, `#`, and the INTEGER chunk number, nothing appended (no clause like `4.1`, no note in parentheses). An UNGROUNDED node — a query-side/entry node with no document backing — must OMIT `source_path` entirely; do not invent or guess a value for it. Reference endpoints in `edges` the same way: by label, or a document section as that same `path#n` token. When two nodes share a label but differ in type, a bare label is ambiguous — reference the endpoint by its node id (shown on every graph tool line) or qualify it as `Type:label` (e.g. `Symptom:cache`). To wire an edge to a node you are creating in THIS SAME call, give that node a short `id` handle (e.g. `"n1"`) and reference it from an edge's `from`/`to` by that handle — handles are call-scoped, must be unique within the call, and are not persisted; the response returns each handle's real id so you can reference the created node in LATER calls. The response lists written node ids and resolved edges. Send a node and edges that reference it in the same call.
+{
+  "$defs": {
+    "UpsertEdge": {
+      "description": "A directed edge identified by node labels (or section refs) at both endpoints.",
+      "properties": {
+        "edge_type": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "source_path": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "edge_type",
+        "to",
+        "source_path"
+      ],
+      "type": "object"
+    },
+    "UpsertNode": {
+      "description": "A reasoning node to create/update, identified by label only (no id).\nThe system derives the canonical id from `node_type` + `label` and deduplicates by label.",
+      "properties": {
+        "aliases": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "default": null,
+          "description": "OPTIONAL call-scoped handle for this node. NOT persisted — the real id is always\nderived from `node_type` + `label` exactly as without it. Assign a short `id`\n(e.g. `\"n1\"`) so an edge in the SAME call can reference this node by that handle in\nits `from`/`to`. The success response returns the handle → real id mapping so later\ncalls (where handles no longer apply) can reference the created node by its real id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "node_type": {
+          "type": "string"
+        },
+        "source_path": {
+          "default": "",
+          "description": "Document section this node is grounded in (`path#n`). Omit (or send blank) to\ncreate the node UNGROUNDED — allowed only for node types that are not\n`requires_grounding` per the ontology; a `requires_grounding` type with no\n`source_path` is dropped with an actionable error instead.",
+          "type": "string"
+        },
+        "valid_from": {
+          "default": null,
+          "description": "Start of this node's authored validity interval, any ISO-8601 granularity\n(`\"2020\"`, `\"2020-06\"`, `\"2020-06-15\"`, or a full RFC3339 UTC instant).\n`None` when the caller doesn't touch validity (leaves any existing interval alone).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "valid_to": {
+          "default": null,
+          "description": "End of the authored validity interval, same granularity rules as `valid_from`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "node_type",
+        "label"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "edges": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/UpsertEdge"
+      },
+      "type": "array"
+    },
+    "nodes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/UpsertNode"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}
+
+=== grep
+Find an exact string in the text — a code, identifier, parameter name, or a value (e.g. `maxTsdr`, `M6`, `250`). ripgrep regex supported; smart-case. Use it whenever you know a precise token to locate (beats keyword `search`; for fuzzy/conceptual lookup use `search`). TO READ A TABLE, grep one of its values with `context` set to ~20-40: the reply then carries that many lines around each hit — a focused window onto the table — so you get the whole column in one call without reading the entire chunk. Returns a `path#n` heading per chunk, then that chunk's lines — `: line` for a match, `- line` for a context line; the heading is the citation to copy, and runs of blank context lines collapse to one. Reach for `read(path#n)` only when you actually need a whole chunk, not to locate a value; that same `path#n` token is what a node's `source_path` takes to ground it. `.` STOPS AT THE END OF A LINE, so `A.*B` matches only within one line — a chunk is a whole page or section, so two things you want are usually on different lines: pass `multiline: true` to match across them. Other flags mirror ripgrep: -i/-F/-w, -o only-matching, -n line-number, -c count, -m max-count, -U multiline.
+{
+  "properties": {
+    "after": {
+      "default": null,
+      "description": "emit N context lines after each match (-A)",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "before": {
+      "default": null,
+      "description": "emit N context lines before each match (-B)",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "context": {
+      "default": null,
+      "description": "Return N lines around each match — this turns a grep into a focused window read. To pull a value's whole table, grep one of its values (or the parameter name) with context ~20-40, instead of reading the whole document. Both sides; -A/-B override a side (-C).",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "count": {
+      "default": null,
+      "description": "output only a count of matching lines per chunk, not the lines (-c)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "file_type": {
+      "default": null,
+      "description": "restrict to a single file type (-t)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fixed": {
+      "default": null,
+      "description": "Match the pattern as literal characters, with no regex meaning (`|`, `.`, `*` match themselves). Usually leave this off — use it only to find text that itself contains regex symbols (-F).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "glob": {
+      "default": null,
+      "description": "only files whose path matches this ripgrep -g glob, e.g. **/* (all) or *<name-fragment>*",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ignore_case": {
+      "default": null,
+      "description": "case-insensitive matching (-i)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "line_number": {
+      "default": null,
+      "description": "Show each match's line number within the chunk — the position of the hit, so you can point at where a value sits or read a window around that line (-n).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "max_count": {
+      "default": null,
+      "description": "stop after N matching lines per chunk (-m)",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "multiline": {
+      "default": null,
+      "description": "let the pattern span lines: `.` matches newlines, matched against the whole chunk (-U)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "only_matching": {
+      "default": null,
+      "description": "print only the matched substring(s), one per line, not the whole line (-o)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "Search only this document — the same path `glob`/`read`/`search` show (a trailing `#chunk` is ignored). Omit to search the whole base.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pattern": {
+      "description": "The text to find. It is a regex by default, so `A|B` matches A or B, `[0-9]+` matches digits, `.` matches any character; plain text also works as-is. For a value list, grep one value or the parameter name with `context` to pull its table window.",
+      "type": "string"
+    },
+    "scope": {
+      "default": null,
+      "description": "Restrict results to one document or path-glob (e.g. `manual.pdf` or `guides/**`). A bare path matches that document; glob metacharacters pass through. ANDed with `path`/`glob` when set. Omit to search the whole corpus.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "word": {
+      "default": null,
+      "description": "match whole words only (-w)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "pattern"
+  ],
+  "type": "object"
+}
+
+=== index
+Update the index + structural graph. No args: incremental over the whole knowledge base. force=true: full rebuild from scratch. path=<doc>: reindex just that one document (picks up an in-place edit).
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "force": {
+      "default": null,
+      "description": "rebuild the whole index from scratch (was the `reindex` tool)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "reindex just this one indexed document path (from grep/read), instead of the whole corpus",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}
+
+=== neighbors
+List a node's DIRECT structural edges (its actual typed relationships — e.g. what it REFERENCES, what CONSTRAINS it), one hop, each with the real edge direction (-> outgoing, <- incoming) and a `read(path#n)` anchor. Pass a `node` id (from `glossary`) or a chunk `path`+`n`. Filter with `edge_types` (relation names) and `direction` (out/in/both). This is FACTUAL graph structure — for fuzzy 'similar cases' use `related`; for how two nodes connect (possibly across documents) use `reach`. Empty => no such edges.
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "as_of": {
+      "default": null,
+      "description": "show the graph as it was valid on this date (ISO-8601); a neighbor outside its validity interval is hidden. Timeless nodes are always shown. Filters the surrounding neighbors only, not the anchor `node` itself.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "direction": {
+      "default": null,
+      "description": "which edges: `out`, `in`, or `both` (default `both`)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "edge_types": {
+      "default": null,
+      "description": "keep only these edge/relation types (e.g. REFERENCES); omit for all",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "n": {
+      "default": null,
+      "description": "chunk number from a search/read (use with `path`)",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "node": {
+      "default": null,
+      "description": "graph node id (from a `glossary` line, e.g. `sym:...`)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "document path from a search result (use with `n` instead of `node`)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scope": {
+      "default": null,
+      "description": "Restrict results to one document or path-glob (e.g. `manual.pdf` or `guides/**`). A bare path matches that document; glob metacharacters pass through. Omit to search the whole corpus.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}
+
+=== note
+Create, fully replace, or (with append=true) extend a notebook note bound to an indexed document. Notes are free-form: pick any extension (e.g. `.md`) that fits the content. Without append, an existing file is OVERWRITTEN; pass append=true to add to it. The `.csp` extension is a special validated limit-table format (tab-separated rows, first line = column headers) used only by the constraint-graph workflow — don't use it for ordinary notes. Use `fd`/read/del afterward with the note path `fd` shows (`<document>/<file>`).
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "append": {
+      "default": null,
+      "description": "Add to the existing file instead of replacing it. For a `.csp`, content is data rows placed under the existing header (repeating the header line is fine — it is deduplicated); for other files, content is appended as-is. Pass JSON boolean true (string \"true\" is also accepted).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "content": {
+      "description": "Full file content (replaces the note if it exists, unless append=true). Free-form content is stored as-is. Only a `.csp` note is validated on write: the reply echoes the parsed columns and row count, and a malformed table (empty header cell, ragged row) is rejected without writing",
+      "type": "string"
+    },
+    "doc": {
+      "description": "Indexed document path from grep/read (#n stripped server-side)",
+      "type": "string"
+    },
+    "file": {
+      "description": "Note filename with extension — free-form; choose any extension that fits the content (e.g. `.md` for a report or table, `.txt` for a jotting). Special case: `.csp` is a validated limit table (tab-separated rows, first line = column headers) used only by the constraint-graph workflow (graph_build) — do not reach for it for ordinary notes",
+      "type": "string"
+    }
+  },
+  "required": [
+    "doc",
+    "file",
+    "content"
+  ],
+  "type": "object"
+}
+
+=== purge
+Delete the index + graph for the knowledge base.
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {},
+  "type": "object"
+}
+
+=== reach
+Cross-document reasoning bridge — the ONE traversal tool, two directions. Omit `to` for DISCOVERY: walk `relation` forward from `from`, crossing document boundaries on shared mentions (the bridge, on by default), and return every node reached as a candidate answer — use this to resolve a relational multi-hop instead of inferring it from prose. Pass `to` for VERIFY: does a grounded path from `from` to that specific candidate exist (a self-check on an answer you already produced)? `relation` fuzzy-matches an ontology edge type (omit = all chaining relations, undirected). Each hop prints its real edge direction (--REL--> / <--REL--) with a `read(path#n)` anchor, or `↝ bridged on "<term>"` where the reasoning crossed a document — never a silent jump; that same `path#n` token grounds a node's `source_path` (omit it for an ungrounded query-side node). Give `from`/`to` as node ids (from `glossary`) or as `from_path`+`from_n` / `to_path`+`to_n` chunk refs. `max_depth` defaults to 6 (max 12); `bridge` defaults to true (false = graph-only, in-document connectivity — this reproduces the old `path` tool). For a node's own direct edges use `neighbors`.
+{
+  "properties": {
+    "bridge": {
+      "default": null,
+      "description": "cross-document bridge: when an in-graph chain dead-ends, resolve its mention to same-named nodes in OTHER documents and continue there (default true). false = graph-only, in-document connectivity — this reproduces the old `path` tool exactly when combined with to+no relation.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "from": {
+      "default": null,
+      "description": "start: graph node id (or use from_path+from_n)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "from_n": {
+      "default": null,
+      "description": "start: chunk number (use with from_path)",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "from_path": {
+      "default": null,
+      "description": "start: document path (use with from_n instead of from)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "max_depth": {
+      "default": null,
+      "description": "max edges to search (default 6, capped at 12)",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "relation": {
+      "default": null,
+      "description": "relation to follow, fuzzy-matched to the ontology's real edge types (e.g. \"located\" matches LOCATED_IN); omit for ALL chaining relations (undirected — 'is this connected at all')",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scope": {
+      "default": null,
+      "description": "Restrict results to one document or path-glob (e.g. `manual.pdf` or `guides/**`). A bare path matches that document; glob metacharacters pass through. Omit to search the whole corpus.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "to": {
+      "default": null,
+      "description": "end: graph node id to VERIFY a connection to (or use to_path+to_n); omit for DISCOVERY — find every node `from` reaches along `relation`",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "to_n": {
+      "default": null,
+      "description": "end: chunk number (use with to_path)",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "to_path": {
+      "default": null,
+      "description": "end: document path (use with to_n instead of to)",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [],
+  "type": "object"
+}
+
+=== read
+Read material by reference. Usually a document chunk: pass the copy-ready `path#n` token exactly as a search/grep/read result showed it (or `path` plus chunk number `n` separately; for PDFs `n` is the page). It returns the chunk's WHOLE text — for a large chunk that is a lot, and a table in its middle is easy to under-read; when you only need a value or its table, `grep` that value with `context` and read just the window instead. If a PDF table page is hard to read as text, call read again with `page_image: true` to return a 200 DPI JPEG instead (requires the server started with --vision). Returns the full text plus prev/next chunk references, also `path#n`; if `n` is out of range the reply states the valid range. That same `path#n` token is what a node's `source_path` takes to ground it — an ungrounded query-side node should OMIT `source_path` entirely. You may ALSO pass a graph NODE id (e.g. a Resolution id like `res:4506ffa9` from a `glossary` line) as `path` on its own — it returns that node plus every evidence chunk it and its 1-hop chain MENTION, each labelled with where it came from. The `#n` after a document path is a page number (PDF) or a heading from a search/grep result; a node handle goes in `path` by itself rather than appended after a `#`. If you do append a node handle to a document path, read still resolves it to that node's grounded chunk.
+{
+  "properties": {
+    "include_images": {
+      "default": null,
+      "description": "include embedded images (default true)",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "n": {
+      "default": 0,
+      "description": "chunk number to read — the n in a `path#n` reference (page number for PDFs). Omit when `path` already carries the `#n` anchor.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "page_image": {
+      "default": null,
+      "description": "PDF only: return a raster of page `n` as JPEG (200 DPI) instead of text/embeds. Use when tables or layout are hard to read as text. Requires the server to be started with --vision.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "path": {
+      "description": "the copy-ready `path#n` token exactly as a search/grep/read result showed it (or just the document path, paired with `n` below)",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "type": "object"
+}
+
+=== related
+Broaden a `glossary` hit — list OTHER solved cases linked to the same node. Call AFTER `glossary` when the cause→resolution chain is close but not quite right, you want alternates, or before running another search. Pass the reasoning-node `node` id copied from the glossary line (the token before `[Symptom]`/`[Cause]`/`[Resolution]`, e.g. `sym:...`), or a chunk `path` + `n`. Each line is prefixed and has a `read(path#n)` anchor: `SIMILAR` — paraphrase cases that share evidence; `COMMUNITY` — other nodes in the same problem cluster (same `comm N` as the glossary suffix), top by centrality. Empty → try another glossary term or fall back to search/grep. For the node's OWN chain, use `glossary` — not related.
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "as_of": {
+      "default": null,
+      "description": "show the graph as it was valid on this date (ISO-8601); a related node outside its validity interval is hidden. Timeless nodes are always shown. Filters the surrounding related nodes only, not the anchor `node` itself.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "n": {
+      "default": null,
+      "description": "chunk number — the n in a `path#n` reference from a search result",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "node": {
+      "default": null,
+      "description": "reasoning-node id from a `glossary` line (e.g. `sym:...`) — call after glossary to find alternate/similar cases",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "document path, exactly as shown in a search result (use with `n` instead of `node`)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scope": {
+      "default": null,
+      "description": "Restrict results to one document or path-glob (e.g. `manual.pdf` or `guides/**`). A bare path matches that document; glob metacharacters pass through. Omit to search the whole corpus.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}
+
+=== resolve
+Resolve a name to existing graph node ids (entity resolution).
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "scope": {
+      "default": null,
+      "description": "Restrict results to one document or path-glob (e.g. `manual.pdf` or `guides/**`). A bare path matches that document; glob metacharacters pass through. Omit to search the whole corpus.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "type": "object"
+}
+
+=== search
+Full-text search over the knowledge base — natural-language keywords (morphology-aware, BM25-ranked), NOT a regex. Returns ranked hits, one per line as `path#n · label · snippet`. Open a hit with `read(path#n)` — copy that leading token exactly as shown; the same token is what a node's `source_path` takes to ground it. Scope with optional glob/file_type filters; for an exact token or code use `grep` instead. Hits are ranked best-first — the top few usually contain the answer, so read those rather than running many searches.
+{
+  "properties": {
+    "file_type": {
+      "default": null,
+      "description": "restrict to a single file type (-t)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "glob": {
+      "default": null,
+      "description": "only documents whose path matches this ripgrep -g glob, e.g. **/* (all) or *<name-fragment>*",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "limit": {
+      "default": null,
+      "description": "max hits (default 50)",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "query": {
+      "description": "natural-language keywords (morphology-aware, BM25-ranked) — NOT a regex",
+      "type": "string"
+    },
+    "scope": {
+      "default": null,
+      "description": "Restrict results to one document or path-glob (e.g. `manual.pdf` or `guides/**`). A bare path matches that document; glob metacharacters pass through. Omit to search the whole corpus.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "type": "object"
+}
+
+=== sql
+Run a read-only SQL SELECT over the reasoning graph to compute/aggregate/rank/filter/traverse-by-join over facts and edges; an empty query returns the schema. Tables: nodes(id, node_type, label), edges(efrom, edge_type, eto), node_validity(node_id, valid_from, ...), edges_labeled(src_label, edge_type, dst_label, efrom, eto). This is SQLite (read-only SELECT). LIKE is case-insensitive incl. Cyrillic; ILIKE is accepted and treated as LIKE; no trailing ';' needed.
+{
+  "properties": {
+    "sql": {
+      "default": "",
+      "description": "read-only SQL SELECT over the reasoning graph; empty (or omitted) returns the schema instead of running a query",
+      "type": "string"
+    }
+  },
+  "required": [],
+  "type": "object"
+}
+
