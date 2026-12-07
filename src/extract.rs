@@ -235,7 +235,7 @@ mod sniff_tests {
         let mut buf = Vec::new();
         {
             let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             for name in ["[Content_Types].xml", part] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(b"<x/>").unwrap();
@@ -250,7 +250,7 @@ mod sniff_tests {
         let mut buf = Vec::new();
         {
             let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zw.start_file("mimetype", opts).unwrap();
             zw.write_all(mime.as_bytes()).unwrap();
             zw.finish().unwrap();
@@ -311,7 +311,7 @@ mod sniff_tests {
         let mut buf = Vec::new();
         {
             let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            let opts = zip::write::SimpleFileOptions::default();
             zw.start_file("readme", opts).unwrap();
             zw.write_all(b"hello").unwrap();
             zw.finish().unwrap();
