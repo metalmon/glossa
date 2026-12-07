@@ -6,17 +6,20 @@ pub mod recovery;
 pub mod registry;
 pub mod retrieval_progress;
 
-// The per-tool modules below hold one tool each; every entry point stays importable from
-// `glossa::tools::<name>`, so no caller in `mcp.rs`, `main.rs` or the eval crate moves.
-mod discover;
-mod glossary;
-mod graph_meta;
-mod graph_nav;
-mod grep;
-mod notes;
-mod read;
-mod search;
-mod source;
+// The per-tool modules below hold one tool each. Each is public, because a tool is more
+// than its default rendering — the command line asks `grep` for DATA and renders it its
+// own way. Every entry point is also re-exported, so no existing caller in `mcp.rs`,
+// `main.rs` or the eval crate moves: `tools::grep` names the module and the function
+// both, in their separate namespaces.
+pub mod discover;
+pub mod glossary;
+pub mod graph_meta;
+pub mod graph_nav;
+pub mod grep;
+pub mod notes;
+pub mod read;
+pub mod search;
+pub mod source;
 pub use discover::{fd, glob};
 pub use glossary::{glossary, glossary_with_query, glossary_with_query_counted};
 pub use graph_meta::{checklist_coverage_report, graph_stats, node_inspect, sql};

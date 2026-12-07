@@ -317,6 +317,11 @@ enum Cmd {
         /// ANDed with --glob when both are set.
         #[arg(long)]
         scope: Option<String>,
+        /// Search ONE document, or one notebook note addressed `<document>/<file>` (e.g.
+        /// `scan.pdf/ocr.md`) — the same argument the `grep` tool takes. A note is where a scanned
+        /// document's recognised text lives, so without this the command line could not reach it.
+        #[arg(long = "path")]
+        doc_path: Option<String>,
         #[arg(short = 'A', long, help = "N context lines after each match (-A)")]
         after: Option<usize>,
         #[arg(short = 'B', long, help = "N context lines before each match (-B)")]
@@ -2285,6 +2290,7 @@ fn main() -> anyhow::Result<()> {
             glob,
             file_type,
             scope,
+            doc_path,
             after,
             before,
             context,
@@ -2312,29 +2318,54 @@ fn main() -> anyhow::Result<()> {
                 max_count,
                 multiline,
                 line_cap: None,
-                path: None,
+                path: doc_path,
                 scope,
             };
-            let hits = glossa::grep::grep(&idx, &pattern, &opts)?;
-            // CLI output contract: `grep` has no explicit `--format` flag (unlike `search`), so the
-            // pretty-vs-pipe gate mirrors `search`'s `OutputFormat::Auto` arm directly — TTY stdout
-            // gets the trailing summary, a pipe (the common `kb grep ... | ...` case) stays
-            // byte-for-byte grep-compatible with no extra trailing lines.
+            // This arm is a CLIENT of the grep tool, not a second implementation of it: the tool
+            // owns the notebook probe, the pattern pre-check, the line cap and the advisories, and
+            // before this it owned them for the MCP server alone — `kb grep` reached past it into
+            // the core and silently had none of them.
+            //
+            // The pretty-vs-pipe gate mirrors `search`'s `OutputFormat::Auto`: a pipe (the common
+            // `kb grep ... | ...` case) stays byte-for-byte grep-compatible with no extra lines,
+            // while a TTY takes the tool's own shape — the default window and line cap from
+            // `with_default_context`, hits grouped under their chunk heading, and the advisory that
+            // says why an answer is empty. A person at a terminal wants the same help the model
+            // gets; a pipe wants none of it.
             let pretty = glossa::cli_fmt::stdout_is_tty();
-            let mut match_count = 0usize;
-            let mut files: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for h in &hits {
-                println!("{}", h.display_line());
-                if h.kind != glossa::grep::HitKind::Context {
-                    match_count += 1;
-                    files.insert(h.path.as_str());
-                }
+            let opts = if pretty {
+                opts.with_default_context()
+            } else {
+                opts
+            };
+            let answer = glossa::tools::grep::answer(
+                &rr.state_base,
+                &idx,
+                &pattern,
+                &opts,
+                &glossa::trace::TraceLog::disabled(),
+            );
+            // A broken store and a refused pattern are both failures HERE, even though the model
+            // reads the refusal as content: a command line reports on stderr and exits non-zero,
+            // which is the contract a script relies on. The explanation itself is the tool's.
+            if let Some(e) = &answer.failed {
+                anyhow::bail!("{e}");
             }
+            if let Some(reason) = answer.rejection() {
+                anyhow::bail!("{reason}");
+            }
+            let (match_count, file_count) = answer.match_and_file_count();
             if pretty {
+                println!("{}", glossa::tools::grep::render_for_agent(&answer));
                 glossa::cli_fmt::summary(&[
                     ("matches", match_count.to_string()),
-                    ("files", files.len().to_string()),
+                    ("files", file_count.to_string()),
                 ]);
+            } else {
+                let body = glossa::tools::grep::render_for_pipe(&answer);
+                if !body.is_empty() {
+                    println!("{body}");
+                }
             }
             Ok(())
         }
