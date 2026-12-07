@@ -135,8 +135,10 @@ pub fn sniff(name: &str, bytes: &[u8]) -> Sniffed {
         }
     }
 
-    // 2. Formats with no signature to find. Here the name is the evidence, and a text format we
-    // have a real extractor for is worth naming; everything else falls to 3.
+    // 2. No signature matched. Either the format has none to find (text and its relatives), or the
+    // file is damaged enough that its container no longer parses — and in both cases the name is
+    // the only evidence left, so believe it. A truncated `.docx` is still a Word document to
+    // whoever receives it, and saying `octet-stream` there would be less true, not more careful.
     match claimed.as_str() {
         "md" | "markdown" => return doc("text/markdown", "md"),
         "csv" => return doc("text/csv", "csv"),
@@ -144,6 +146,55 @@ pub fn sniff(name: &str, bytes: &[u8]) -> Sniffed {
         "html" | "htm" => return doc("text/html", "html"),
         "json" => return doc("application/json", "json"),
         "txt" => return doc("text/plain", "txt"),
+        "pdf" => return doc("application/pdf", "pdf"),
+        "rtf" => return doc("application/rtf", "rtf"),
+        "docx" => {
+            return doc(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
+            )
+        }
+        "xlsx" => {
+            return doc(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "xlsx",
+            )
+        }
+        "xlsb" => {
+            return doc(
+                "application/vnd.ms-excel.sheet.binary.macroenabled.12",
+                "xlsb",
+            )
+        }
+        "pptx" => {
+            return doc(
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "pptx",
+            )
+        }
+        "doc" => return doc("application/msword", "doc"),
+        "xls" => return doc("application/vnd.ms-excel", "xls"),
+        "ppt" => return doc("application/vnd.ms-powerpoint", "ppt"),
+        "odt" => return doc("application/vnd.oasis.opendocument.text", "odt"),
+        "ods" => return doc("application/vnd.oasis.opendocument.spreadsheet", "ods"),
+        "odp" => return doc("application/vnd.oasis.opendocument.presentation", "odp"),
+        // Images are named here for the same reason as above, and carry the same answer as their
+        // signatures do: identified, but no text will come out of them.
+        "png" | "jpg" | "jpeg" | "gif" | "tif" | "tiff" | "webp" | "bmp" => {
+            let (mime, ext) = match claimed.as_str() {
+                "png" => ("image/png", "png"),
+                "gif" => ("image/gif", "gif"),
+                "tif" | "tiff" => ("image/tiff", "tif"),
+                "webp" => ("image/webp", "webp"),
+                "bmp" => ("image/bmp", "bmp"),
+                _ => ("image/jpeg", "jpg"),
+            };
+            return Sniffed {
+                mime,
+                ext,
+                extractable: false,
+            };
+        }
         _ => {}
     }
 
@@ -331,6 +382,29 @@ mod sniff_tests {
         let s = sniff("photo.png", b"\x89PNG\r\n\x1a\n");
         assert_eq!((s.ext, s.mime), ("png", "image/png"));
         assert!(!s.extractable);
+    }
+
+    /// A container damaged enough that it no longer parses is still what its name says it is, to
+    /// whoever receives it. This is what lets `get_source_file` deliver a mime from the bytes
+    /// without losing the answer the old extension table gave for a truncated file.
+    #[test]
+    fn a_damaged_container_keeps_the_name_s_answer() {
+        let truncated = &b"PK\x03\x04and then nothing useful"[..];
+        let s = sniff("report.docx", truncated);
+        assert_eq!(
+            s.mime,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(s.ext, "docx");
+        assert!(
+            s.extractable,
+            "a real extractor owns .docx, so we would try"
+        );
+
+        // And the same file with no name at all gets no invented answer.
+        let nameless = sniff("", truncated);
+        assert_eq!(nameless.ext, "");
+        assert!(!nameless.extractable);
     }
 
     /// Text formats share their bytes, so with no name this says "text" and refuses to invent an

@@ -29,35 +29,6 @@ pub struct SourceFileOut {
     pub file: Option<SourceBlob>,
     pub error: bool,
 }
-/// Document MIME by extension for source delivery. Unlike `read::mime_for` (image types only),
-/// this covers the corpus's document formats; unknown → `application/octet-stream`.
-fn source_mime(name: &str) -> &'static str {
-    let ext = std::path::Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    match ext.as_str() {
-        "pdf" => "application/pdf",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "doc" => "application/msword",
-        "xls" => "application/vnd.ms-excel",
-        "ppt" => "application/vnd.ms-powerpoint",
-        "rtf" => "application/rtf",
-        "md" => "text/markdown",
-        "txt" => "text/plain",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        "html" | "htm" => "text/html",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "tif" | "tiff" => "image/tiff",
-        _ => "application/octet-stream",
-    }
-}
 /// Resolve a citation reference to its backing corpus file, for delivery to the client as a
 /// cited source (not for reading its text — that is `read`).
 ///
@@ -160,14 +131,16 @@ pub fn get_source_file(
     }
     let size = bytes.len() as u64;
 
-    // Whole file when it fits. After a successful conversion `name` ends in .pdf, so
-    // `source_mime` yields application/pdf; the delivered bytes are the generated PDF.
+    // Whole file when it fits. The mime comes from `extract::sniff`, which reads the BYTES being
+    // delivered: a `.doc` that is really an OOXML package goes out as docx rather than as
+    // application/msword, which is what every client showed before. After a successful conversion
+    // the delivered bytes ARE a generated PDF, and they say so themselves.
     if size <= max_bytes {
         return SourceFileOut {
             text: convert_note
                 .unwrap_or_else(|| format!("delivered whole file: {real}{page_note}")),
             file: Some(SourceBlob {
-                mime: source_mime(&name).to_string(),
+                mime: crate::extract::sniff(&name, &bytes).mime.to_string(),
                 filename: name,
                 bytes,
             }),
@@ -250,6 +223,29 @@ mod tests {
         assert!(out.text.contains("converted"));
         assert!(out.text.contains("raw: true"));
     }
+    #[test]
+    /// The defect this closes, reported from a customer corpus whose document-management system
+    /// exports docx under the old extension: the delivered bytes were a Word package and the mime
+    /// said `application/msword`, so every client — not only one — showed the file wrongly. The
+    /// mime now comes from the bytes being delivered.
+    #[test]
+    fn a_doc_named_file_holding_a_docx_is_delivered_as_docx() {
+        let d = tempfile::tempdir().unwrap();
+        let mut doc = rdocx::Document::new();
+        doc.add_paragraph("Exported under the old extension.");
+        std::fs::write(d.path().join("export.doc"), doc.to_bytes().unwrap()).unwrap();
+        crate::index::store::index_dir(d.path(), true).unwrap();
+        let i = DocIndex::open_or_create(d.path()).unwrap();
+
+        let out = get_source_file(&i, None, "export.doc", None, DEFAULT_SOURCE_MAX_BYTES, true);
+        let f = out.file.expect("file delivered");
+        assert_eq!(f.filename, "export.doc", "the name is untouched");
+        assert_eq!(
+            f.mime, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "the mime describes the bytes, not the extension"
+        );
+    }
+
     #[test]
     fn get_source_file_raw_returns_original_docx() {
         let (_d, i) = docx_corpus();
