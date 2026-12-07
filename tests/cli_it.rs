@@ -263,6 +263,10 @@ fn grep_stdout_stays_pipe_compatible_no_summary() {
 /// The parity this closes: `kb grep` used to call the core directly, so the notebook — where a
 /// scanned document's recognised text lives — was reachable from the MCP tool and from nothing
 /// else. The command line now goes through the same tool and takes the same `path` argument.
+///
+/// Gated: without the `notebook` feature there is no note space to reach, and no `glossa::notebook`
+/// to write the fixture with.
+#[cfg(feature = "notebook")]
 #[test]
 fn grep_reaches_a_notebook_note_from_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
