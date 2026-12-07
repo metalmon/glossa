@@ -33,6 +33,137 @@ pub mod rtf;
 pub mod rtf_chart;
 pub mod text;
 
+/// What a file turns out to be, once its bytes have been asked instead of its name.
+pub struct Sniffed {
+    /// What to show it as. `application/octet-stream` when the bytes say nothing and there is no
+    /// usable name.
+    pub mime: &'static str,
+    /// The extension this file actually IS, which is what the rest of the pipeline keys off — so a
+    /// `.doc` holding an OOXML package reports `docx`. Empty when the bytes cannot say and no name
+    /// was given: `txt`, `md` and `csv` are the same bytes, and guessing between them would be
+    /// worse than admitting it.
+    pub ext: &'static str,
+    /// Whether a real extractor would read TEXT out of these bytes. False for an image (indexed by
+    /// filename, no pixels read) and for an unknown binary, which the catch-all would otherwise
+    /// slurp as text and index as mojibake.
+    pub extractable: bool,
+}
+
+/// Identify a file from its BYTES, with its name as a hint and nothing else consulted — no index,
+/// no corpus, no filesystem, no feature flags. A file dropped into a chat has no document key and
+/// sometimes no name at all, so this takes exactly what such a caller holds.
+///
+/// It exists because the rule "trust the body over the extension" was already settled here, on a
+/// real corpus (see `office::format_for_bytes`: a document-management system exported docx files
+/// under `.doc`, and 114 of 221 were lost), and a second copy of that rule elsewhere would diverge
+/// at the first refinement of this one. Clients outside this crate call THIS.
+///
+/// `name` may be empty. Only the extension of it is read; a path is accepted for convenience.
+pub fn sniff(name: &str, bytes: &[u8]) -> Sniffed {
+    let claimed = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let doc = |mime, ext| Sniffed {
+        mime,
+        ext,
+        extractable: true,
+    };
+
+    // 1. What the bytes say for themselves. A signature beats a name every time.
+    if bytes.starts_with(b"%PDF-") {
+        return doc("application/pdf", "pdf");
+    }
+    if let Some(f) = office::ooxml_format_from_package(bytes) {
+        return match f {
+            office_oxide::DocumentFormat::Xlsx => doc(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "xlsx",
+            ),
+            office_oxide::DocumentFormat::Pptx => doc(
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "pptx",
+            ),
+            // `ooxml_format_from_package` only ever answers with these three.
+            _ => doc(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
+            ),
+        };
+    }
+    if let Some(ext) = odf::odf_ext_from_package(bytes) {
+        return match ext {
+            "ods" => doc("application/vnd.oasis.opendocument.spreadsheet", "ods"),
+            "odp" => doc("application/vnd.oasis.opendocument.presentation", "odp"),
+            _ => doc("application/vnd.oasis.opendocument.text", "odt"),
+        };
+    }
+    if rtf::looks_like_rtf(bytes) {
+        return doc("application/rtf", "rtf");
+    }
+    // A legacy OLE2 container: a real `.doc`, `.xls` or `.ppt`. The container does not say WHICH
+    // of the three, so here the name is the only evidence there is — and when it is absent or
+    // claims something else, say what we actually know rather than pick one.
+    if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
+        return match claimed.as_str() {
+            "xls" => doc("application/vnd.ms-excel", "xls"),
+            "ppt" => doc("application/vnd.ms-powerpoint", "ppt"),
+            "doc" => doc("application/msword", "doc"),
+            _ => Sniffed {
+                mime: "application/x-ole-storage",
+                ext: "",
+                extractable: false,
+            },
+        };
+    }
+    for (magic, mime, ext) in [
+        (&b"\x89PNG"[..], "image/png", "png"),
+        (&b"\xff\xd8\xff"[..], "image/jpeg", "jpg"),
+        (&b"GIF8"[..], "image/gif", "gif"),
+        (&b"II*\x00"[..], "image/tiff", "tif"),
+        (&b"MM\x00*"[..], "image/tiff", "tif"),
+    ] {
+        if bytes.starts_with(magic) {
+            // Images ARE indexed — by filename, with no pixels read — so no text comes out of one.
+            // An intake path needs that answer before it offers the file as a source.
+            return Sniffed {
+                mime,
+                ext,
+                extractable: false,
+            };
+        }
+    }
+
+    // 2. Formats with no signature to find. Here the name is the evidence, and a text format we
+    // have a real extractor for is worth naming; everything else falls to 3.
+    match claimed.as_str() {
+        "md" | "markdown" => return doc("text/markdown", "md"),
+        "csv" => return doc("text/csv", "csv"),
+        "tsv" => return doc("text/tab-separated-values", "tsv"),
+        "html" | "htm" => return doc("text/html", "html"),
+        "json" => return doc("application/json", "json"),
+        "txt" => return doc("text/plain", "txt"),
+        _ => {}
+    }
+
+    // 3. Nothing claimed and nothing recognised. Valid UTF-8 is readable text and the catch-all
+    // would index it; anything else is a binary we would turn into mojibake, so say so.
+    if std::str::from_utf8(bytes).is_ok() {
+        Sniffed {
+            mime: "text/plain",
+            ext: "",
+            extractable: true,
+        }
+    } else {
+        Sniffed {
+            mime: "application/octet-stream",
+            ext: "",
+            extractable: false,
+        }
+    }
+}
+
 /// Extract one file's chunks into `sink`. Whole-file binary/doc formats (md/office/pdf) are read
 /// fully; csv/tsv/html and any other readable file stream from the path (constant memory).
 pub fn extract_file(path: &Path, sink: &mut dyn FnMut(Chunk)) -> anyhow::Result<()> {
@@ -90,6 +221,132 @@ pub fn extract_file(path: &Path, sink: &mut dyn FnMut(Chunk)) -> anyhow::Result<
             let ft = if other.is_empty() { "txt" } else { other };
             text::stream_text(path, ft, sink)
         }
+    }
+}
+
+#[cfg(test)]
+mod sniff_tests {
+    use super::*;
+    use std::io::{Cursor, Write as _};
+
+    /// A minimal package: the part names are what `ooxml_format_from_package` reads, and the
+    /// content-type part is what it requires before believing them.
+    fn ooxml(part: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ["[Content_Types].xml", part] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(b"<x/>").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    /// An ODF package declares itself in an entry named `mimetype`.
+    fn odf(mime: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("mimetype", opts).unwrap();
+            zw.write_all(mime.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    const CFB: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1and then some";
+
+    /// The case this exists for, and the one measured on a real corpus: the name says `.doc`, the
+    /// bytes are an OOXML package, and every consumer must be told `docx`.
+    #[test]
+    fn a_docx_under_a_doc_name_reports_docx() {
+        let s = sniff("export.doc", &ooxml("word/document.xml"));
+        assert_eq!(s.ext, "docx");
+        assert_eq!(
+            s.mime,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert!(s.extractable);
+    }
+
+    #[test]
+    fn a_real_legacy_doc_keeps_its_name() {
+        let s = sniff("old.doc", CFB);
+        assert_eq!((s.ext, s.mime), ("doc", "application/msword"));
+        assert!(s.extractable);
+    }
+
+    /// The container says OLE2 but not WHICH of the three legacy formats, so with no name there is
+    /// nothing to report but the container — and nothing we could extract from a guess.
+    #[test]
+    fn a_legacy_container_without_a_name_admits_it_cannot_say() {
+        let s = sniff("", CFB);
+        assert_eq!((s.ext, s.mime), ("", "application/x-ole-storage"));
+        assert!(!s.extractable);
+    }
+
+    #[test]
+    fn signatures_beat_the_name_for_every_container() {
+        assert_eq!(sniff("sheet.doc", &ooxml("xl/workbook.xml")).ext, "xlsx");
+        assert_eq!(
+            sniff("deck.xls", &ooxml("ppt/presentation.xml")).ext,
+            "pptx"
+        );
+        assert_eq!(
+            sniff("x.doc", &odf("application/vnd.oasis.opendocument.text")).ext,
+            "odt"
+        );
+        assert_eq!(sniff("note.doc", br"{\rtf1 hi}").ext, "rtf");
+        assert_eq!(sniff("scan.txt", b"%PDF-1.7\nrest").ext, "pdf");
+    }
+
+    /// An archive that is neither OOXML nor ODF must not be read as either — the package sniffs
+    /// require their own evidence and this one has none.
+    #[test]
+    fn a_plain_zip_is_not_mistaken_for_a_document() {
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("readme", opts).unwrap();
+            zw.write_all(b"hello").unwrap();
+            zw.finish().unwrap();
+        }
+        let s = sniff("bundle.zip", &buf);
+        assert_eq!(s.ext, "");
+        assert!(
+            !s.extractable,
+            "a zip of nothing in particular yields no text"
+        );
+    }
+
+    /// An image is indexed by filename with no pixels read, so an intake path must learn that no
+    /// text is coming before it offers the file as a source.
+    #[test]
+    fn an_image_is_identified_but_not_extractable() {
+        let s = sniff("photo.png", b"\x89PNG\r\n\x1a\n");
+        assert_eq!((s.ext, s.mime), ("png", "image/png"));
+        assert!(!s.extractable);
+    }
+
+    /// Text formats share their bytes, so with no name this says "text" and refuses to invent an
+    /// extension; with a name it believes it, because there is nothing else to go on.
+    #[test]
+    fn nameless_text_is_text_and_nameless_binary_is_not() {
+        let t = sniff("", b"just some words\n");
+        assert_eq!((t.ext, t.mime), ("", "text/plain"));
+        assert!(t.extractable);
+
+        let b = sniff("", b"\x00\x01\x02\xff\xfe");
+        assert_eq!((b.ext, b.mime), ("", "application/octet-stream"));
+        assert!(!b.extractable);
+
+        assert_eq!(sniff("notes.md", b"# hi").ext, "md");
+        assert_eq!(sniff("rows.csv", b"a,b").ext, "csv");
     }
 }
 
