@@ -489,9 +489,10 @@ mod tests {
         assert!(!names.contains(&"glossary") && !names.contains(&"reach"));
         assert!(names.contains(&"search") && names.contains(&"get_source_file"));
         // Every tool that can only answer FROM the graph goes with it. These two used to survive
-        // `--no-graph` ungated: a reader then spent a turn on an ontology for a graph it cannot
-        // query, or on `graph_stats` reaching a surface the flag was supposed to close (reported
-        // from the Volt integration, where a 4b did exactly that instead of searching).
+        // `--no-graph` ungated, so the advertised set offered an ontology for a graph that cannot
+        // be queried and a `graph_stats` reaching the surface the flag was supposed to close.
+        // Found by reading this catalog during the Volt integration — no model ever received the
+        // leak there (that client builds its own tool set), so there is no measured cost to cite.
         let avail = available_names(&ctx);
         assert!(
             !names.contains(&"get_ontology"),
