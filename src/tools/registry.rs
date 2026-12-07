@@ -226,7 +226,7 @@ pub fn catalog() -> Vec<ToolMeta> {
         agent(
             "get_ontology",
             Tier::Reader,
-            &[],
+            &[Gate::Graph],
             &[],
             schema_of::<Empty>(),
             DESC_GET_ONTOLOGY,
@@ -243,13 +243,17 @@ pub fn catalog() -> Vec<ToolMeta> {
         mcp_only("graph_update", Tier::Editor, &[Gate::Graph]),
         mcp_only("graph_generalize", Tier::Editor, &[Gate::Graph]),
         mcp_only("graph_doctor", Tier::Editor, &[Gate::Graph]),
-        mcp_only("graph_stats", Tier::Editor, &[]),
+        mcp_only("graph_stats", Tier::Editor, &[Gate::Graph]),
         mcp_only(
             "constraint_solve",
             Tier::Editor,
-            &[Gate::Feature("constraint")],
+            &[Gate::Feature("constraint"), Gate::Graph],
         ),
-        mcp_only("graph_build", Tier::Editor, &[Gate::Feature("constraint")]),
+        mcp_only(
+            "graph_build",
+            Tier::Editor,
+            &[Gate::Feature("constraint"), Gate::Graph],
+        ),
         // MCP-only Full
         mcp_only("purge", Tier::Full, &[Gate::Graph]),
     ]
@@ -484,6 +488,20 @@ mod tests {
         assert!(!names.contains(&"sql"), "D1: sql is graph-gated");
         assert!(!names.contains(&"glossary") && !names.contains(&"reach"));
         assert!(names.contains(&"search") && names.contains(&"get_source_file"));
+        // Every tool that can only answer FROM the graph goes with it. These two used to survive
+        // `--no-graph` ungated: a reader then spent a turn on an ontology for a graph it cannot
+        // query, or on `graph_stats` reaching a surface the flag was supposed to close (reported
+        // from the Volt integration, where a 4b did exactly that instead of searching).
+        let avail = available_names(&ctx);
+        assert!(
+            !names.contains(&"get_ontology"),
+            "ontology describes the graph"
+        );
+        assert!(!avail.contains("get_ontology"));
+        assert!(
+            !avail.contains("graph_stats"),
+            "graph_stats answers from the graph"
+        );
     }
 
     #[test]
@@ -568,6 +586,11 @@ mod tests {
                             // invariants
                             assert_eq!(names.contains("verify"), verify && graph_gate_ok(true));
                             assert_eq!(names.contains("sql"), graph_on); // D1
+                            assert_eq!(names.contains("get_ontology"), graph_on);
+                            assert_eq!(
+                                avail.contains("graph_stats"),
+                                graph_on && profile.allows(Tier::Editor)
+                            );
                             assert_eq!(names.contains("get_source_file"), !nsf);
                             let read = resolve_tools(&ctx)
                                 .into_iter()

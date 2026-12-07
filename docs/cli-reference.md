@@ -265,7 +265,7 @@ kb mcp dump-tz-tools [-d/--config-dir <DIR>]
 |------|-----|---------|
 | `-p, --profile <NAME>` | | Tool profile: `reader` \| `editor` \| `full`. Default `editor`. |
 | `-t, --trace` | | Log every tool call to `<root>/.glossa/traces/*.jsonl` (for the eval harness) |
-| `-G, --no-graph` | | Closes the graph gate — narrower than "read-only": `graph_stats` has no gate and survives it, and the notebook write tools (`note`/`del`) are gated separately and also survive. Full tool-by-tool breakdown: [mcp.md](mcp.md#profiles). |
+| `-G, --no-graph` | | Closes the graph gate — still narrower than "read-only": the notebook write tools (`note`/`del`) are gated separately and survive it. Full tool-by-tool breakdown: [mcp.md](mcp.md#profiles). |
 | `--vision` | `GLOSSA_VISION` | Enable image output in `read` (embedded figures, `page_image`), served as JPEG. Off by default — a figure-heavy page's base64 payload can overflow the stdio JSON-RPC frame. Safe on `--transport streamable-http`. |
 | `--source-file` | `GLOSSA_SOURCE_FILE` | Enable the `get_source_file` tool (delivers the original file behind a citation). Off by default — many clients can't consume the returned resource. |
 | `--transport <stdio\|streamable-http>` | `GLOSSA_MCP_TRANSPORT` | Default `stdio`. |
