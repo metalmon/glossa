@@ -1,58 +1,158 @@
 //! The `grep` tool: an exact-string search over chunk text and notebook notes.
 //!
-//! Moved out of `mod.rs` unchanged; the shared helpers it uses
-//! stay in the parent and arrive through `use super::*`.
+//! The tool answers with DATA — hits plus named advisories — and two renderers say it two ways:
+//! [`render_for_agent`] writes for a model, [`render_for_pipe`] stays byte-compatible with the
+//! shell tools a person pipes `kb grep` into. The seam sits here because those two audiences
+//! disagree about grouping and about advice, and about nothing else: what was FOUND is one answer.
+//!
+//! Before this split the command line called the core directly and silently missed everything the
+//! tool adds — notebook notes, the pattern pre-check, the line cap, the advisories. One behaviour
+//! change to `grep` had to be made twice, and the second one kept being forgotten.
 
 use super::*;
+use crate::grep::{GrepHit, HitKind};
 
-/// A notebook file's line-filtered grep: iterate `body.lines()`, keeping lines that match
+/// A named reason an answer is empty or thin. Data, not prose: an advisory is a fact about the
+/// answer, and its wording belongs to whoever is reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Advisory {
+    /// The pattern matched no line and is probably over-built.
+    TooSpecific,
+    /// The pattern spans with `.`+quantifier while `multiline` is off, so it cannot reach across
+    /// lines at all — a different problem from being too specific, and with a different fix.
+    DotStopsAtEndOfLine,
+    /// The pattern carries no regex syntax, so matching it literally is sound advice.
+    OfferFixedTrue,
+    /// It does carry regex syntax, so `fixed:true` would search for the metacharacters themselves.
+    WarnOffFixedTrue,
+    /// The regex engine refused the pattern (or one of its filters). The caller can rewrite it,
+    /// which is why this is an advisory and not a failure.
+    Rejected(String),
+}
+
+/// Which space answered: the corpus, or one notebook note addressed `<doc>/<file>`.
+pub enum Found {
+    Corpus,
+    /// A note answered. Which note is in the hits' `path`, so the variant carries nothing.
+    Note,
+}
+
+/// What a grep call found, before anybody decides how to say it.
+pub struct GrepAnswer {
+    pub hits: Vec<GrepHit>,
+    pub advisory: Vec<Advisory>,
+    pub found: Found,
+    /// The index walk failed. This is the ONLY error case: the query already compiled, so nothing
+    /// the caller rewrites will help. Everything else in here is content.
+    pub failed: Option<String>,
+}
+
+impl GrepAnswer {
+    /// The reason a rejected query was refused, if it was. A caller that reports failures out of
+    /// band (the command line, on stderr, with a non-zero exit) needs this separately from the
+    /// hits; a caller that answers a model renders it as content.
+    pub fn rejection(&self) -> Option<&str> {
+        self.advisory.iter().find_map(|a| match a {
+            Advisory::Rejected(e) => Some(e.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Matches and the documents they fall in — the two numbers the command line summarises. The
+    /// `line_no` field is irrelevant here, and context lines are not matches.
+    pub fn match_and_file_count(&self) -> (usize, usize) {
+        let mut files: Vec<&str> = Vec::new();
+        let mut matches = 0;
+        for h in &self.hits {
+            if h.kind != HitKind::Context {
+                matches += 1;
+                if !files.contains(&h.path.as_str()) {
+                    files.push(h.path.as_str());
+                }
+            }
+        }
+        (matches, files.len())
+    }
+}
+
+/// A notebook note's line-filtered grep: iterate `body.lines()`, keeping lines that match
 /// `pattern` under the same flag semantics (`fixed`/`ignore_case`/`word`) as the corpus grep —
-/// reusing its `prepare`/matcher so a notebook and a corpus grep agree on what counts as a
-/// match. Notebook files are short (no chunking), so every hit renders against a fixed `#1`,
-/// mirroring the corpus format `path:#ord: line`.
+/// reusing its `prepare`/matcher so a note and the corpus agree on what counts as a match. Notes
+/// are short (no chunking), so every hit carries a fixed `#1`.
 #[cfg(feature = "notebook")]
-fn grep_notebook_body(rel: &str, body: &str, pattern: &str, opts: &GrepOpts) -> String {
+fn note_answer(rel: String, body: &str, pattern: &str, opts: &GrepOpts) -> GrepAnswer {
+    let empty = |advisory| GrepAnswer {
+        hits: Vec::new(),
+        advisory,
+        found: Found::Note,
+        failed: None,
+    };
     if pattern.trim().is_empty() {
-        return "(no matches)".to_string();
+        return empty(Vec::new());
     }
     let (pattern, opts) = crate::grep::prepare(pattern, opts);
     let matcher = match crate::grep::build_matcher(&pattern, &opts) {
         Ok(m) => m,
-        // A pattern the regex engine refuses, same as the corpus grep below: the agent can
-        // rewrite it, so this says how instead of erroring.
-        Err(e) => return rejected_grep_pattern(&e.to_string()),
+        // A pattern the regex engine refuses, same as the corpus grep below: the caller can
+        // rewrite it, so this is an advisory rather than a failure.
+        Err(e) => return empty(vec![Advisory::Rejected(e.to_string())]),
     };
-    let hits: Vec<String> = body
+    let hits = body
         .lines()
         .filter(|l| matcher.is_match(l))
-        .map(|l| format!("{rel}:#1: {}", l.trim()))
+        .map(|l| GrepHit {
+            path: rel.clone(),
+            ord: 1,
+            line_no: 0,
+            line: l.trim().to_string(),
+            kind: HitKind::Match,
+        })
         .collect();
-    if hits.is_empty() {
-        "(no matches)".to_string()
-    } else {
-        hits.join("\n")
+    GrepAnswer {
+        hits,
+        advisory: Vec::new(),
+        found: Found::Note,
+        failed: None,
     }
 }
-/// A pattern the regex engine would not take. A REJECTED QUERY, not a broken store: it names the
-/// two things the agent can change about its next call, so it goes back as plain content —
-/// erroring on a fixable pattern is what makes a small model loop instead of rewriting it.
-fn rejected_grep_pattern(e: &str) -> String {
-    format!(
-        "grep error: {e}\nThat pattern failed as a regex. Set fixed:true to match it as a \
-         literal string, or simplify it to one or two distinctive words."
-    )
+
+/// Which advisories an empty corpus answer earns. Separated from the rendering so the REASONS are
+/// testable without reading prose, and so both surfaces reason identically about them.
+fn advise_on_empty(pattern: &str, opts: &GrepOpts) -> Vec<Advisory> {
+    // `fixed:true` is only sound advice for a pattern with no regex syntax in it. Told
+    // unconditionally, it is a trap, and the trap was observed: a 4b reader that got this nudge for
+    // `R750` answered with `R750|Dell|PowerEdge` AND `fixed:true`, which searches for that whole
+    // string including the pipes — a pattern that cannot match anything, ever.
+    let has_regex_syntax =
+        !opts.fixed && pattern.contains(['|', '*', '+', '?', '[', '(', '{', '\\', '^', '$']);
+    let fixed = if has_regex_syntax {
+        Advisory::WarnOffFixedTrue
+    } else {
+        Advisory::OfferFixedTrue
+    };
+    // A pattern that spans with `.`+quantifier while `multiline` is off is not over-specific: `.`
+    // stops at the end of a line (`dot_matches_new_line(opts.multiline)`, see `grep::build_regex`),
+    // and a chunk is a whole page or section, so the two halves sit on different lines. Measured on
+    // captured runs: 1661 grep calls over two corpora never set `multiline` once, and 52-63% of the
+    // `.*` proximity patterns came back empty. Naming the real cause first matters because the
+    // generic nudge tells the model to DROP the `.*` — the one change that cannot fix it.
+    if !opts.multiline && (pattern.contains(".*") || pattern.contains(".+")) {
+        vec![Advisory::DotStopsAtEndOfLine, fixed]
+    } else {
+        vec![Advisory::TooSpecific, fixed]
+    }
 }
-/// ripgrep-style literal/regex search; model text only. Also serves notebook files
-/// (feature-gated): a doc-scoped `opts.path` like `<doc>/<file>` is probed against the agent's
-/// on-disk notebook before falling through to the corpus grep below.
+
+/// Everything a grep call found, as data. Both surfaces call this; neither decides what the other
+/// says.
 #[cfg_attr(not(feature = "notebook"), allow(unused_variables))] // `root` is the notebook probe's
-pub fn grep(
+pub fn answer(
     root: &std::path::Path,
     idx: &DocIndex,
     pattern: &str,
     opts: &GrepOpts,
     trace: &TraceLog,
-) -> ToolOut {
+) -> GrepAnswer {
     #[cfg(feature = "notebook")]
     if let Some(p) = opts.path.as_deref() {
         if looks_like_notebook_path(p) {
@@ -62,15 +162,22 @@ pub fn grep(
                     json!({ "notebook": p, "pattern": pattern }),
                     json!({ "notebook": rel }),
                 );
-                return tool_answer(grep_notebook_body(&rel, &body, pattern, opts));
+                return note_answer(rel, &body, pattern, opts);
             }
         }
     }
-    // Probe the query's own compiles first, because `grep` flattens them and the index walk into
-    // one `Err`: a pattern (or `glob`/`scope` filter) the engines refuse is a rejected query the
-    // agent can rewrite, so it stays content — only what survives this probe is a broken store.
+    let rejected = |e: String| GrepAnswer {
+        hits: Vec::new(),
+        advisory: vec![Advisory::Rejected(e)],
+        found: Found::Corpus,
+        failed: None,
+    };
+    // Probe whether the query itself compiles first, because the core flattens that and the index
+    // walk into one `Err`: a pattern (or `glob`/`scope` filter) the engines refuse is a rejected
+    // query the caller can rewrite, so it stays content — only what survives this probe is a
+    // broken store.
     if let Err(e) = crate::grep::query_compiles(pattern, opts) {
-        return tool_answer(rejected_grep_pattern(&e.to_string()));
+        return rejected(e.to_string());
     }
     match crate::grep::grep(idx, pattern, opts) {
         Ok(hits) => {
@@ -85,57 +192,118 @@ pub fn grep(
                 json!({"pattern": pattern}),
                 json!({"hits": hits.len(), "paths": paths}),
             );
-            // Zero matches is an answer: the string is not in the corpus. Content, with a nudge.
-            tool_answer(if hits.is_empty() {
-                // Feedback in the glossary/sql spirit: a weak model tends to over-build the
-                // pattern (long `.*`/`|` regex) and match nothing. Steer it back to a simple literal
-                // instead of leaving it to guess why zero came back.
-                //
-                // EXCEPT when the pattern spans with `.`+quantifier and `multiline` is off: then the
-                // likeliest cause is not over-specificity but that `.` stops at the end of a line
-                // (`dot_matches_new_line(opts.multiline)`, see `grep::build_regex`), and a chunk is a
-                // whole page or section, so the two halves sit on different lines. Measured on
-                // captured runs: 1661 grep calls over two corpora never set `multiline` once, and
-                // 52-63% of the `.*` proximity patterns came back empty. Naming the real cause first
-                // matters because the generic nudge below tells the model to DROP the `.*` — the one
-                // change that cannot fix it.
-                // `fixed:true` is only sound advice for a pattern with no regex syntax in it. Told
-                // unconditionally, it is a trap, and the trap was observed: a 4b reader that got
-                // this nudge for `R750` answered with `R750|Dell|PowerEdge` AND `fixed:true`, which
-                // searches for that whole string including the pipes — a pattern that cannot match
-                // anything, ever. So the sentence is only offered when the pattern is already
-                // literal; when it carries regex syntax, say what dropping it would mean instead.
-                let has_regex_syntax = !opts.fixed
-                    && pattern.contains(['|', '*', '+', '?', '[', '(', '{', '\\', '^', '$']);
-                let literally = if has_regex_syntax {
-                    " Do NOT add fixed:true to this pattern — it would search for the regex \
-                     characters themselves; drop the alternation and grep ONE term instead."
-                } else {
-                    " If you meant your text literally, set fixed:true."
-                };
-                if !opts.multiline && (pattern.contains(".*") || pattern.contains(".+")) {
-                    format!(
-                        "(no matches) — the pattern matched no line, and it spans with `.`, which \
-                         STOPS at the end of a line. A chunk is a whole page or section, so the \
-                         parts you are joining are probably on DIFFERENT lines: retry this same \
-                         pattern with multiline:true. If that is still empty, the pattern is too \
-                         specific — try ONE or two distinctive words.{literally}"
-                    )
-                } else {
-                    format!(
-                        "(no matches) — the pattern matched no line. It is likely too specific: try \
-                         ONE or two distinctive words, not a long regex with .* or | \
-                         alternations.{literally} Fall back to search (morphology-aware BM25) when \
-                         you don't know the exact string."
-                    )
-                }
+            // Zero matches is an answer: the string is not in the corpus. Content, with advice.
+            let advisory = if hits.is_empty() {
+                advise_on_empty(pattern, opts)
             } else {
-                crate::grep::render_grouped(&hits)
-            })
+                Vec::new()
+            };
+            GrepAnswer {
+                hits,
+                advisory,
+                found: Found::Corpus,
+                failed: None,
+            }
         }
-        // The query compiled (probed above), so this is the index walk failing — broken, no
+        // The query compiled (probed above), so this is the index walk failing — broken, and no
         // rephrasing helps.
-        Err(e) => tool_failure(format!("grep error: {e}")),
+        Err(e) => GrepAnswer {
+            hits: Vec::new(),
+            advisory: Vec::new(),
+            found: Found::Corpus,
+            failed: Some(format!("grep error: {e}")),
+        },
+    }
+}
+
+/// The answer as a model reads it: hits grouped under one `path#ord` heading per chunk, and the
+/// advisories spelled out.
+///
+/// These sentences were selected against measured failures (see [`advise_on_empty`]), so they are
+/// reproduced here verbatim rather than rephrased — `tests/tool_answer_characterisation.rs` pins
+/// them from outside the crate for exactly that reason.
+pub fn render_for_agent(a: &GrepAnswer) -> String {
+    if let Some(e) = a.rejection() {
+        // A REJECTED QUERY, not a broken store: it names the two things the caller can change
+        // about its next call. Erroring on a fixable pattern is what makes a small model loop
+        // instead of rewriting it.
+        return format!(
+            "grep error: {e}\nThat pattern failed as a regex. Set fixed:true to match it as a \
+             literal string, or simplify it to one or two distinctive words."
+        );
+    }
+    if let Found::Note = a.found {
+        // A note's own shape, kept as it was: one line per hit, against a fixed `#1`.
+        if a.hits.is_empty() {
+            return "(no matches)".to_string();
+        }
+        return a
+            .hits
+            .iter()
+            .map(|h| format!("{}:#{}: {}", h.path, h.ord, h.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if !a.hits.is_empty() {
+        return render_grouped(&a.hits);
+    }
+    let literally = if a.advisory.contains(&Advisory::WarnOffFixedTrue) {
+        " Do NOT add fixed:true to this pattern — it would search for the regex characters \
+         themselves; drop the alternation and grep ONE term instead."
+    } else {
+        " If you meant your text literally, set fixed:true."
+    };
+    if a.advisory.contains(&Advisory::DotStopsAtEndOfLine) {
+        format!(
+            "(no matches) — the pattern matched no line, and it spans with `.`, which STOPS at the \
+             end of a line. A chunk is a whole page or section, so the parts you are joining are \
+             probably on DIFFERENT lines: retry this same pattern with multiline:true. If that is \
+             still empty, the pattern is too specific — try ONE or two distinctive \
+             words.{literally}"
+        )
+    } else {
+        format!(
+            "(no matches) — the pattern matched no line. It is likely too specific: try ONE or two \
+             distinctive words, not a long regex with .* or | alternations.{literally} Fall back \
+             to search (morphology-aware BM25) when you don't know the exact string."
+        )
+    }
+}
+
+/// The answer as a shell reads it: one `path#ord: line` per hit and nothing else, because whatever
+/// is on the other side of the pipe is parsing it. Advisories and failures are the caller's to
+/// report out of band — see [`GrepAnswer::rejection`].
+pub fn render_for_pipe(a: &GrepAnswer) -> String {
+    a.hits
+        .iter()
+        .map(|h| h.display_line())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Hits grouped under one `path#ord` heading per chunk: `: ` prefixes a match, `- ` a context
+/// line, and a run of blank context lines collapses to one.
+///
+/// Measured on one real reply before this grouping existed: 2268 of 3398 characters — 66.7% — were
+/// the `path#ord` prefix repeated on every line. A `-c`/`count` answer stays flat, because there is
+/// one number per chunk and no lines to group.
+pub fn render_grouped(hits: &[GrepHit]) -> String {
+    crate::grep::render_grouped(hits)
+}
+
+/// The tool as the MCP server and the eval harness call it: the agent rendering, with the
+/// error flag set only for a broken store.
+pub fn grep(
+    root: &std::path::Path,
+    idx: &DocIndex,
+    pattern: &str,
+    opts: &GrepOpts,
+    trace: &TraceLog,
+) -> ToolOut {
+    let a = answer(root, idx, pattern, opts, trace);
+    match &a.failed {
+        Some(e) => tool_failure(e.clone()),
+        None => tool_answer(render_for_agent(&a)),
     }
 }
 
@@ -155,7 +323,7 @@ mod tests {
     /// `Err` for a bad regex and for an index that would not walk, and `glob_docs` likewise — so
     /// this is what the `query_compiles`/`compile_glob` probes buy.
     #[test]
-    fn a_rejected_grep_or_glob_pattern_stays_content_not_an_error() {
+    fn a_rejected_grep_pattern_stays_content_not_an_error() {
         let (d, i) = idx();
         let t = TraceLog::disabled();
 
@@ -163,11 +331,6 @@ mod tests {
         let out = grep(d.path(), &i, "(", &GrepOpts::default(), &t);
         assert!(!out.error, "a rewritable pattern is guidance: {}", out.text);
         assert!(out.text.contains("fixed:true"), "{}", out.text);
-
-        // An unclosed character class: globset refuses it.
-        let out = glob(&i, "a[", &t);
-        assert!(!out.error, "a rewritable glob is guidance: {}", out.text);
-        assert!(out.text.contains("glob syntax"), "{}", out.text);
     }
     #[test]
     fn grep_trace_logs_distinct_paths() {
@@ -301,7 +464,7 @@ mod tests {
         );
     }
     #[test]
-    fn grep_and_glob_render() {
+    fn grep_renders_a_heading_per_chunk_and_reports_a_miss() {
         let (d, i) = idx();
         let t = TraceLog::disabled();
         // Heading style: the chunk ref is its own line (no trailing separator), the matched line
@@ -339,12 +502,17 @@ mod tests {
             no.contains("fixed:true"),
             "coaches toward a simpler literal: {no}"
         );
-        assert!(glob(&i, "*MODULE*", &t)
-            .text
-            .contains("MODULE.pdf  (1 chunks)"));
-        assert!(glob(&i, "*nomatch*", &t)
-            .text
-            .starts_with("(no documents match"));
+        assert!(
+            !grep(
+                d.path(),
+                &i,
+                "nomatchzzz",
+                &crate::grep::GrepOpts::default(),
+                &t
+            )
+            .error,
+            "zero matches is an answer, not a failure"
+        );
     }
     #[cfg(feature = "notebook")]
     #[test]
@@ -385,5 +553,81 @@ mod tests {
         let none = grep(dir.path(), &idx, "nomatchzzz", &opts, &TraceLog::disabled());
         assert_eq!(none.text, "(no matches)");
         assert!(!none.error, "a notebook grep with no match is an answer");
+    }
+
+    /// The advisories are DATA, so what an empty answer earns can be asserted without reading a
+    /// sentence. The wording is pinned separately, from outside the crate, in
+    /// `tests/tool_answer_characterisation.rs`.
+    #[test]
+    fn an_empty_answer_earns_named_advisories_not_prose() {
+        let plain = GrepOpts::default();
+        assert_eq!(
+            advise_on_empty("rhinoceros", &plain),
+            vec![Advisory::TooSpecific, Advisory::OfferFixedTrue],
+            "a literal pattern is offered the literal flag"
+        );
+        assert_eq!(
+            advise_on_empty("R750|Dell", &plain),
+            vec![Advisory::TooSpecific, Advisory::WarnOffFixedTrue],
+            "a pattern carrying regex syntax is warned OFF it"
+        );
+        assert_eq!(
+            advise_on_empty("brake.*aluminium", &plain),
+            vec![Advisory::DotStopsAtEndOfLine, Advisory::WarnOffFixedTrue],
+            "a spanning pattern is told the real cause first"
+        );
+        let multiline = GrepOpts {
+            multiline: true,
+            ..GrepOpts::default()
+        };
+        assert_eq!(
+            advise_on_empty("brake.*aluminium", &multiline),
+            vec![Advisory::TooSpecific, Advisory::WarnOffFixedTrue],
+            "with multiline already on, the line boundary is not the cause"
+        );
+        let fixed = GrepOpts {
+            fixed: true,
+            ..GrepOpts::default()
+        };
+        assert_eq!(
+            advise_on_empty("R750|Dell", &fixed),
+            vec![Advisory::TooSpecific, Advisory::OfferFixedTrue],
+            "already literal, so the metacharacter warning does not apply"
+        );
+    }
+
+    /// A pipe is parsed by whatever is on the other side of it, so the pipe rendering carries hits
+    /// and nothing else — no heading, no advisory, no summary.
+    #[test]
+    fn the_pipe_rendering_is_hits_and_nothing_else() {
+        let (d, i) = idx();
+        let t = TraceLog::disabled();
+        let a = answer(d.path(), &i, "timeout", &GrepOpts::default(), &t);
+        let body = render_for_pipe(&a);
+        assert!(
+            body.lines().all(|l| l.starts_with("MODULE.pdf#1")),
+            "every line leads with its own chunk ref: {body}"
+        );
+        assert_eq!(body.lines().count(), a.hits.len());
+        assert_eq!(a.match_and_file_count(), (1, 1));
+
+        let empty = answer(d.path(), &i, "nomatchzzz", &GrepOpts::default(), &t);
+        assert_eq!(
+            render_for_pipe(&empty),
+            "",
+            "an empty answer prints nothing"
+        );
+        assert!(
+            !empty.advisory.is_empty(),
+            "while the advisory is still there for whoever wants it"
+        );
+        assert!(empty.rejection().is_none(), "nothing was refused");
+
+        let refused = answer(d.path(), &i, "(", &GrepOpts::default(), &t);
+        assert!(
+            refused.rejection().is_some(),
+            "a refused pattern is reportable out of band"
+        );
+        assert!(refused.failed.is_none(), "and is not a store failure");
     }
 }

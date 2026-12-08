@@ -6,17 +6,20 @@ pub mod recovery;
 pub mod registry;
 pub mod retrieval_progress;
 
-// The per-tool modules below hold one tool each; every entry point stays importable from
-// `glossa::tools::<name>`, so no caller in `mcp.rs`, `main.rs` or the eval crate moves.
-mod discover;
-mod glossary;
-mod graph_meta;
-mod graph_nav;
-mod grep;
-mod notes;
-mod read;
-mod search;
-mod source;
+// The per-tool modules below hold one tool each. Each is public, because a tool is more
+// than its default rendering — the command line asks `grep` for DATA and renders it its
+// own way. Every entry point is also re-exported, so no existing caller in `mcp.rs`,
+// `main.rs` or the eval crate moves: `tools::grep` names the module and the function
+// both, in their separate namespaces.
+pub mod discover;
+pub mod glossary;
+pub mod graph_meta;
+pub mod graph_nav;
+pub mod grep;
+pub mod notes;
+pub mod read;
+pub mod search;
+pub mod source;
 pub use discover::{fd, glob};
 pub use glossary::{glossary, glossary_with_query, glossary_with_query_counted};
 pub use graph_meta::{checklist_coverage_report, graph_stats, node_inspect, sql};
@@ -764,6 +767,29 @@ mod tests {
     use super::*;
     use crate::index::store::DocIndex;
     use crate::model::Chunk;
+
+    /// A store failure reports a tool error, not content. This pins the shared helper every
+    /// tool draws that classification from — which is why it lives here, not in one tool's
+    /// module: `search`, `grep`, `glob`, `fd` and `read` all end their `Err` arm with it.
+    ///
+    /// Staging a real tantivy `Err` means corrupting a live index, which is not portable across CI
+    /// runners, so the three sites are covered by construction: each `Err` arm is the single
+    /// expression `tool_failure(format!("<tool> error: {e}"))`, and this pins what that produces —
+    /// the message unchanged, the flag set. `text_result` in `src/mcp.rs` turns that flag into
+    /// `isError`, pinned there by `a_failed_text_tool_maps_to_is_error`.
+    #[test]
+    fn tool_failure_sets_the_error_flag_and_keeps_the_message() {
+        for text in [
+            "search error: index closed",
+            "grep error: chunk walk failed",
+            "glob error: chunk walk failed",
+        ] {
+            let out = tool_failure(text.to_string());
+            assert!(out.error, "{}", out.text);
+            assert_eq!(out.text, text);
+            assert!(out.images.is_empty());
+        }
+    }
 
     use std::path::PathBuf;
 

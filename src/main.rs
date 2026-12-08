@@ -317,6 +317,11 @@ enum Cmd {
         /// ANDed with --glob when both are set.
         #[arg(long)]
         scope: Option<String>,
+        /// Search ONE document, or one notebook note addressed `<document>/<file>` (e.g.
+        /// `scan.pdf/ocr.md`) — the same argument the `grep` tool takes. A note is where a scanned
+        /// document's recognised text lives, so without this the command line could not reach it.
+        #[arg(long = "path")]
+        doc_path: Option<String>,
         #[arg(short = 'A', long, help = "N context lines after each match (-A)")]
         after: Option<usize>,
         #[arg(short = 'B', long, help = "N context lines before each match (-B)")]
@@ -1794,19 +1799,27 @@ fn main() -> anyhow::Result<()> {
                 glossa::index::store::ensure_fresh_at(&rr.roots, &rr.state_base)?; // file-first: pick up new/changed docs
                 let idx =
                     glossa::index::store::DocIndex::open_or_create_at(&rr.roots, &rr.state_base)?;
-                match_profile = idx.match_profile(&pattern).render();
-                // Route through the shared rerank stage so `kb search` order matches the MCP `search`
-                // tool. With no `[rerank]` config this is plain BM25 (identity) — output unchanged.
-                let (hits, _info) = glossa::retrieve::rerank::retrieve(
+                // Ask the TOOL for the answer, so this arm and the MCP `search` enter retrieval
+                // once, through the same door: same pool sizing, same rerank stage, same match
+                // profile. Before this the arm called `retrieve::rerank::retrieve` itself and
+                // recomputed the profile beside it — two call sites that agreed by hand.
+                // The rendering below stays the command line's own: a table for a terminal,
+                // grep-compatible lines for a pipe, neither of which a model ever reads.
+                let answer = glossa::tools::search::answer(
                     &idx,
                     &glossa_dir,
                     &pattern,
                     limit,
                     glob.as_deref(),
                     file_type.as_deref(),
+                    &glossa::trace::TraceLog::disabled(),
                     scope.as_deref(),
-                )?;
-                for h in hits {
+                );
+                if let Some(e) = &answer.failed {
+                    anyhow::bail!("{e}");
+                }
+                match_profile = answer.match_profile.clone();
+                for h in answer.hits {
                     // Lead with the copy-ready `path#ord` token (same ref the MCP tools + `kb read`
                     // consume), then the human location label + snippet; an empty label is omitted.
                     let loc = glossa::cli_fmt::display_location(&h.location);
@@ -2285,6 +2298,7 @@ fn main() -> anyhow::Result<()> {
             glob,
             file_type,
             scope,
+            doc_path,
             after,
             before,
             context,
@@ -2312,29 +2326,54 @@ fn main() -> anyhow::Result<()> {
                 max_count,
                 multiline,
                 line_cap: None,
-                path: None,
+                path: doc_path,
                 scope,
             };
-            let hits = glossa::grep::grep(&idx, &pattern, &opts)?;
-            // CLI output contract: `grep` has no explicit `--format` flag (unlike `search`), so the
-            // pretty-vs-pipe gate mirrors `search`'s `OutputFormat::Auto` arm directly — TTY stdout
-            // gets the trailing summary, a pipe (the common `kb grep ... | ...` case) stays
-            // byte-for-byte grep-compatible with no extra trailing lines.
+            // This arm is a CLIENT of the grep tool, not a second implementation of it: the tool
+            // owns the notebook probe, the pattern pre-check, the line cap and the advisories, and
+            // before this it owned them for the MCP server alone — `kb grep` reached past it into
+            // the core and silently had none of them.
+            //
+            // The pretty-vs-pipe gate mirrors `search`'s `OutputFormat::Auto`: a pipe (the common
+            // `kb grep ... | ...` case) stays byte-for-byte grep-compatible with no extra lines,
+            // while a TTY takes the tool's own shape — the default window and line cap from
+            // `with_default_context`, hits grouped under their chunk heading, and the advisory that
+            // says why an answer is empty. A person at a terminal wants the same help the model
+            // gets; a pipe wants none of it.
             let pretty = glossa::cli_fmt::stdout_is_tty();
-            let mut match_count = 0usize;
-            let mut files: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for h in &hits {
-                println!("{}", h.display_line());
-                if h.kind != glossa::grep::HitKind::Context {
-                    match_count += 1;
-                    files.insert(h.path.as_str());
-                }
+            let opts = if pretty {
+                opts.with_default_context()
+            } else {
+                opts
+            };
+            let answer = glossa::tools::grep::answer(
+                &rr.state_base,
+                &idx,
+                &pattern,
+                &opts,
+                &glossa::trace::TraceLog::disabled(),
+            );
+            // A broken store and a refused pattern are both failures HERE, even though the model
+            // reads the refusal as content: a command line reports on stderr and exits non-zero,
+            // which is the contract a script relies on. The explanation itself is the tool's.
+            if let Some(e) = &answer.failed {
+                anyhow::bail!("{e}");
             }
+            if let Some(reason) = answer.rejection() {
+                anyhow::bail!("{reason}");
+            }
+            let (match_count, file_count) = answer.match_and_file_count();
             if pretty {
+                println!("{}", glossa::tools::grep::render_for_agent(&answer));
                 glossa::cli_fmt::summary(&[
                     ("matches", match_count.to_string()),
-                    ("files", files.len().to_string()),
+                    ("files", file_count.to_string()),
                 ]);
+            } else {
+                let body = glossa::tools::grep::render_for_pipe(&answer);
+                if !body.is_empty() {
+                    println!("{body}");
+                }
             }
             Ok(())
         }
@@ -2431,7 +2470,15 @@ fn main() -> anyhow::Result<()> {
             let rr = resolve_inputs(path, &root_flags, state_dir.clone())?;
             glossa::index::store::ensure_fresh_at(&rr.roots, &rr.state_base)?; // file-first: pick up new/changed docs
             let idx = glossa::index::store::DocIndex::open_or_create_at(&rr.roots, &rr.state_base)?;
-            let docs = glossa::glob::glob_docs(&idx, &pattern)?;
+            // A glob the matcher refuses is a REJECTED QUERY, and the `grep` arm above now treats
+            // one the same way: report it, and say how to write one that works. Before this the
+            // bare globset message reached the user with no hint, even though the EMPTY answer
+            // below has carried that hint all along.
+            let docs = glossa::glob::glob_docs(&idx, &pattern).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e} — ripgrep -g glob syntax: use * or **/* or *.{{pdf,md}}; matches PATHS                      not content; use `kb grep` or `kb search` for text"
+                )
+            })?;
             if docs.is_empty() {
                 println!("(no documents match — ripgrep -g glob syntax: use * or **/* or *.{{pdf,md}}; matches PATHS not content; use `kb grep` or `kb search` for text)");
             } else {

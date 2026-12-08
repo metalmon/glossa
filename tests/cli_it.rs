@@ -260,6 +260,60 @@ fn grep_stdout_stays_pipe_compatible_no_summary() {
     );
 }
 
+/// The parity this closes: `kb grep` used to call the core directly, so the notebook — where a
+/// scanned document's recognised text lives — was reachable from the MCP tool and from nothing
+/// else. The command line now goes through the same tool and takes the same `path` argument.
+///
+/// Gated: without the `notebook` feature there is no note space to reach, and no `glossa::notebook`
+/// to write the fixture with.
+#[cfg(feature = "notebook")]
+#[test]
+fn grep_reaches_a_notebook_note_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("scan.md"),
+        b"# Scan
+
+no text layer here
+",
+    )
+    .unwrap();
+
+    // Index first, then write the note through the notebook itself rather than guessing its layout.
+    glossa::index::store::index_dir(dir.path(), true).unwrap();
+    let idx = glossa::index::store::DocIndex::open_or_create(dir.path()).unwrap();
+    let reply = glossa::notebook::note(
+        dir.path(),
+        &idx,
+        "scan.md",
+        "ocr.md",
+        "Recognised: torque 25 Nm on bolt M6.",
+        false,
+    );
+    assert!(
+        reply.starts_with("Noted"),
+        "fixture note not written: {reply}"
+    );
+
+    let assert = Command::cargo_bin("kb")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["grep", "--path", "scan.md/ocr.md", "torque"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    assert!(
+        stdout.contains("torque 25 Nm"),
+        "the note's line must be found:
+{stdout}"
+    );
+    assert!(
+        stdout.contains("scan.md/ocr.md"),
+        "and cited by its note address:
+{stdout}"
+    );
+}
+
 #[test]
 fn glob_ends_with_summary_block() {
     let dir = tempfile::tempdir().unwrap();

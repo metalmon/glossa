@@ -1,9 +1,16 @@
-//! The `search` tool: BM25 retrieval rendered for a caller.
+//! The `search` tool: BM25 retrieval, answered as data and rendered per audience.
 //!
-//! Moved out of `mod.rs` unchanged; the shared helpers it uses
-//! stay in the parent and arrive through `use super::*`.
+//! Like `grep`, this answers with DATA — hits, the match profile, and what happened to the pool —
+//! and [`render_for_agent`] is one way of saying it. The command line renders the same answer its
+//! own way (a table in a terminal, grep-compatible lines in a pipe) instead of entering retrieval
+//! a second time: before this it called `retrieve::rerank::retrieve` directly and recomputed the
+//! match profile itself, which is two call sites agreeing by hand.
+//!
+//! `kb search --scan` is deliberately NOT here: it walks the filesystem with no index at all, so
+//! there is no shared answer to render. Inventing a tool for it would be inventing a seam.
 
 use super::*;
+use crate::retrieve::rerank::RerankInfo;
 
 /// One `search` hit as the agent and the trace see it. `score` is the engine's native number
 /// (BM25, or the reranker's logit); `rel_bm25` and `rel_rerank` are the two normalized readings
@@ -19,14 +26,27 @@ fn hit_json(h: &RankedHit) -> serde_json::Value {
         "snippet": h.snippet,
     })
 }
+
+/// What a search call found, before anybody decides how to say it.
+pub struct SearchAnswer {
+    pub hits: Vec<RankedHit>,
+    /// Per-query corpus presence for the terms that were typed: a property of the QUERY against
+    /// the corpus, not of any hit, which is why it is one paragraph and not a column.
+    pub match_profile: Option<String>,
+    /// What happened to the candidate pool. `None` when the store failed.
+    pub rerank: Option<RerankInfo>,
+    /// The store could not be opened, searched, or the query could not be turned into something
+    /// runnable. The only error case: zero hits is an answer, not a failure.
+    pub failed: Option<String>,
+}
+
 /// BM25 search (optionally scoped), routed through the config-gated rerank stage
-/// (`retrieve::rerank::retrieve`): with no `[rerank]` config under `glossa_dir` this is plain BM25,
-/// byte-identical to before; with it configured, the hits carry the rerank score. Returns (model
-/// text + whether the store failed, hits for the caller's scoring). `scope` (when `Some`) is the friendly "restrict to one
-/// document" filter (bare path or glob, via `DocIndex::search_filtered`'s `scope` param) — a
-/// SEPARATE, ANDed filter alongside the existing raw ripgrep `glob`, not a replacement for it.
+/// (`retrieve::rerank::retrieve`): with no `[rerank]` config under `glossa_dir` this is plain BM25;
+/// with it configured, the hits carry the rerank score. `scope` (when `Some`) is the friendly
+/// "restrict to one document" filter (bare path or glob) — a SEPARATE, ANDed filter alongside the
+/// raw ripgrep `glob`, not a replacement for it.
 #[allow(clippy::too_many_arguments)]
-pub fn search(
+pub fn answer(
     idx: &DocIndex,
     glossa_dir: &std::path::Path,
     query: &str,
@@ -35,7 +55,7 @@ pub fn search(
     file_type: Option<&str>,
     trace: &TraceLog,
     scope: Option<&str>,
-) -> (ToolOut, Vec<RankedHit>) {
+) -> SearchAnswer {
     match crate::retrieve::rerank::retrieve(
         idx,
         glossa_dir,
@@ -63,32 +83,71 @@ pub fn search(
                     json!({"pool": info.pool, "returned": hits.len(), "applied": false, "fallback": reason}),
                 );
             }
-            // Zero hits is an ANSWER, not a failure: the agent asked whether the corpus says
-            // something and learned that it does not. Only the `Err` arm below is broken.
-            let body = if hits.is_empty() {
-                "(no results)".to_string()
-            } else {
-                hits.iter()
-                    .map(|h| h.display_line())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            // BEHAVIOUR CHANGE: every caller of this function now gets one extra paragraph after
-            // the hit list (or after "(no results)") — the match profile, appended once per
-            // query, never per hit (see `DocIndex::match_profile`). That reaches the MCP `search`
-            // tool and the eval harness's `run_search` (both forward `body` to the model verbatim).
-            // `kb search`'s index-search arm does NOT go through this function — it renders its
-            // own text in `main.rs`/`cli_fmt.rs`, which adds the same signal separately there.
-            let body = match idx.match_profile(query).render() {
-                Some(profile) => format!("{body}\n\n{profile}"),
-                None => body,
-            };
-            (tool_answer(body), hits)
+            SearchAnswer {
+                match_profile: idx.match_profile(query).render(),
+                hits,
+                rerank: Some(info),
+                failed: None,
+            }
         }
-        // The index could not be opened, searched, or the query could not be turned into something
-        // runnable. There is no better-phrased call: the store failed, so this reports `isError`
-        // rather than handing the agent a note that reads like a result.
-        Err(e) => (tool_failure(format!("search error: {e}")), Vec::new()),
+        Err(e) => SearchAnswer {
+            hits: Vec::new(),
+            match_profile: None,
+            rerank: None,
+            failed: Some(format!("search error: {e}")),
+        },
+    }
+}
+
+/// The answer as a model reads it: one `path#n · label · snippet` per hit, or `(no results)`, then
+/// the match profile as its own paragraph.
+pub fn render_for_agent(a: &SearchAnswer) -> String {
+    // Zero hits is an ANSWER, not a failure: the caller asked whether the corpus says something
+    // and learned that it does not.
+    let body = if a.hits.is_empty() {
+        "(no results)".to_string()
+    } else {
+        a.hits
+            .iter()
+            .map(|h| h.display_line())
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    };
+    // The match profile follows the hit list (or the `(no results)` sentinel) once per query,
+    // never per hit — see `DocIndex::match_profile`.
+    match &a.match_profile {
+        Some(profile) => format!(
+            "{body}
+
+{profile}"
+        ),
+        None => body,
+    }
+}
+
+/// The tool as the MCP server and the eval harness call it: the agent rendering plus the hits,
+/// with the error flag set only for a broken store.
+#[allow(clippy::too_many_arguments)]
+pub fn search(
+    idx: &DocIndex,
+    glossa_dir: &std::path::Path,
+    query: &str,
+    limit: usize,
+    glob: Option<&str>,
+    file_type: Option<&str>,
+    trace: &TraceLog,
+    scope: Option<&str>,
+) -> (ToolOut, Vec<RankedHit>) {
+    let a = answer(idx, glossa_dir, query, limit, glob, file_type, trace, scope);
+    match &a.failed {
+        Some(e) => (tool_failure(e.clone()), Vec::new()),
+        None => {
+            let body = render_for_agent(&a);
+            (tool_answer(body), a.hits)
+        }
     }
 }
 
@@ -102,33 +161,12 @@ mod tests {
 
     use crate::tools::testdata::*;
 
-    /// A store failure in `search`, `grep` or `glob` reports a tool error, not content — the same
-    /// classification `read` and `get_source_file` got, drawn by the same `tool_failure`.
-    ///
-    /// Staging a real tantivy `Err` means corrupting a live index, which is not portable across CI
-    /// runners, so the three sites are covered by construction: each `Err` arm is the single
-    /// expression `tool_failure(format!("<tool> error: {e}"))`, and this pins what that produces —
-    /// the message unchanged, the flag set. `text_result` in `src/mcp.rs` turns that flag into
-    /// `isError`, pinned there by `a_failed_text_tool_maps_to_is_error`.
-    #[test]
-    fn a_failed_search_grep_or_glob_is_a_tool_error_not_an_answer() {
-        for text in [
-            "search error: index closed",
-            "grep error: chunk walk failed",
-            "glob error: chunk walk failed",
-        ] {
-            let out = tool_failure(text.to_string());
-            assert!(out.error, "{}", out.text);
-            assert_eq!(out.text, text);
-            assert!(out.images.is_empty());
-        }
-    }
     /// Zero results is an ANSWER: the agent asked whether the corpus holds something and learned
     /// that it does not. The regression guard for the line above — the `isError` flag must not
     /// leak from the broken arms onto the empty ones.
     #[test]
-    fn an_empty_search_grep_or_glob_result_is_content_not_an_error() {
-        let (d, i) = idx();
+    fn an_empty_search_is_content_not_an_error() {
+        let (_d, i) = idx();
         let t = TraceLog::disabled();
         let gd = tempfile::tempdir().unwrap(); // no [rerank] -> plain BM25
 
@@ -143,14 +181,6 @@ mod tests {
             "zero-frequency term must be unmistakable: {}",
             out.text
         );
-
-        let out = grep(d.path(), &i, "nomatchzzz", &GrepOpts::default(), &t);
-        assert!(!out.error, "zero matches is an answer: {}", out.text);
-        assert!(out.text.starts_with("(no matches)"), "{}", out.text);
-
-        let out = glob(&i, "*nomatchzzz*", &t);
-        assert!(!out.error, "an empty mask is an answer: {}", out.text);
-        assert!(out.text.starts_with("(no documents match"), "{}", out.text);
     }
     #[test]
     fn search_renders_numbered_or_empty() {
