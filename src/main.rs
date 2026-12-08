@@ -1799,19 +1799,27 @@ fn main() -> anyhow::Result<()> {
                 glossa::index::store::ensure_fresh_at(&rr.roots, &rr.state_base)?; // file-first: pick up new/changed docs
                 let idx =
                     glossa::index::store::DocIndex::open_or_create_at(&rr.roots, &rr.state_base)?;
-                match_profile = idx.match_profile(&pattern).render();
-                // Route through the shared rerank stage so `kb search` order matches the MCP `search`
-                // tool. With no `[rerank]` config this is plain BM25 (identity) — output unchanged.
-                let (hits, _info) = glossa::retrieve::rerank::retrieve(
+                // Ask the TOOL for the answer, so this arm and the MCP `search` enter retrieval
+                // once, through the same door: same pool sizing, same rerank stage, same match
+                // profile. Before this the arm called `retrieve::rerank::retrieve` itself and
+                // recomputed the profile beside it — two call sites that agreed by hand.
+                // The rendering below stays the command line's own: a table for a terminal,
+                // grep-compatible lines for a pipe, neither of which a model ever reads.
+                let answer = glossa::tools::search::answer(
                     &idx,
                     &glossa_dir,
                     &pattern,
                     limit,
                     glob.as_deref(),
                     file_type.as_deref(),
+                    &glossa::trace::TraceLog::disabled(),
                     scope.as_deref(),
-                )?;
-                for h in hits {
+                );
+                if let Some(e) = &answer.failed {
+                    anyhow::bail!("{e}");
+                }
+                match_profile = answer.match_profile.clone();
+                for h in answer.hits {
                     // Lead with the copy-ready `path#ord` token (same ref the MCP tools + `kb read`
                     // consume), then the human location label + snippet; an empty label is omitted.
                     let loc = glossa::cli_fmt::display_location(&h.location);
@@ -2462,7 +2470,15 @@ fn main() -> anyhow::Result<()> {
             let rr = resolve_inputs(path, &root_flags, state_dir.clone())?;
             glossa::index::store::ensure_fresh_at(&rr.roots, &rr.state_base)?; // file-first: pick up new/changed docs
             let idx = glossa::index::store::DocIndex::open_or_create_at(&rr.roots, &rr.state_base)?;
-            let docs = glossa::glob::glob_docs(&idx, &pattern)?;
+            // A glob the matcher refuses is a REJECTED QUERY, and the `grep` arm above now treats
+            // one the same way: report it, and say how to write one that works. Before this the
+            // bare globset message reached the user with no hint, even though the EMPTY answer
+            // below has carried that hint all along.
+            let docs = glossa::glob::glob_docs(&idx, &pattern).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e} — ripgrep -g glob syntax: use * or **/* or *.{{pdf,md}}; matches PATHS                      not content; use `kb grep` or `kb search` for text"
+                )
+            })?;
             if docs.is_empty() {
                 println!("(no documents match — ripgrep -g glob syntax: use * or **/* or *.{{pdf,md}}; matches PATHS not content; use `kb grep` or `kb search` for text)");
             } else {
