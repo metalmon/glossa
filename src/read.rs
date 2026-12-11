@@ -291,38 +291,39 @@ pub fn render_pdf_page(path: &Path, page: u64) -> anyhow::Result<Option<DocImage
 }
 
 fn extract_zip_media(path: &Path, max: usize) -> anyhow::Result<Vec<DocImage>> {
-    let bytes = std::fs::read(path)?;
-    let reader = std::io::Cursor::new(bytes);
-    let mut archive = match zip::ZipArchive::new(reader) {
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    let file = std::fs::File::open(path)?;
+    let mut archive = match zip::ZipArchive::new(file) {
         Ok(a) => a,
         Err(_) => return Ok(Vec::new()), // not a zip → no images
     };
-    let media_names: Vec<String> = archive
-        .file_names()
-        .filter_map(Result::ok)
-        .filter(|n| {
-            n.starts_with("word/media/")
-                || n.starts_with("xl/media/")
-                || n.starts_with("ppt/media/")
-                // ODF (odt/ods/odp) stores embedded images under Pictures/ at
-                // the zip root, not under an OOXML-style media/ subdirectory.
-                || n.starts_with("Pictures/")
-        })
-        .map(|s| s.to_string())
-        .collect();
 
     let mut out = Vec::new();
-    for name in media_names {
+    for i in 0..archive.len() {
         if out.len() >= max {
             break;
         }
-        let Some(mime) = mime_for(&name) else {
-            continue;
-        };
         use std::io::Read;
-        let mut entry = match archive.by_name(&name) {
+        let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(_) => continue,
+        };
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        if !(name.starts_with("word/media/")
+            || name.starts_with("xl/media/")
+            || name.starts_with("ppt/media/")
+            // ODF (odt/ods/odp) stores embedded images under Pictures/ at
+            // the zip root, not under an OOXML-style media/ subdirectory.
+            || name.starts_with("Pictures/"))
+        {
+            continue;
+        }
+        let Some(mime) = mime_for(&name) else {
+            continue;
         };
         let mut buf = Vec::new();
         if entry.read_to_end(&mut buf).is_err() {
@@ -701,6 +702,13 @@ mod image_tests {
         assert!(extract_images(&dir.path().join("p.htm"), 1, 0)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn extract_zip_media_max_zero_does_not_open_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.docx");
+        assert!(extract_images(&path, 1, 0).unwrap().is_empty());
     }
 
     #[test]

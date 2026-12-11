@@ -3,7 +3,7 @@ use crate::index::multilang::{default_detector, multilang_analyzer};
 use crate::model::{Chunk, Location};
 use anyhow::Context;
 use ignore::WalkBuilder;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use tantivy::collector::TopDocs;
@@ -618,17 +618,16 @@ impl DocIndex {
         // `test_deduplication` shows `"be be"` yielding a single term per field. Emitting a clause
         // per occurrence instead double-counts a repeated word — caught by the parity test against
         // the old implementation (score 7.12 vs 4.33 on `alpha bravo alpha`).
-        let mut seen: Vec<Vec<String>> = Vec::new();
+        let mut seen: HashSet<Vec<String>> = HashSet::new();
         for piece in query.split_whitespace() {
             let toks = self.leaf_tokens(piece)?;
             if toks.is_empty() {
                 continue;
             }
             let key: Vec<String> = toks.iter().map(|(_, t)| t.clone()).collect();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
             let term = |t: &str| tantivy::Term::from_field_text(self.fields.body, t);
             // Term vs phrase mirrors `query_parser::generate_literals_for_str`: one token is a
             // `TermQuery`, several are a `PhraseQuery` over the analyzer's `(position, term)` pairs
@@ -852,7 +851,7 @@ impl DocIndex {
                     .unwrap_or(0)
             }
         };
-        let mut seen: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut seen: HashSet<(Vec<String>, Vec<String>)> = HashSet::new();
         let mut terms: Vec<TermMatch> = Vec::new();
         for piece in query.split_whitespace() {
             // Same word-boundary rule as `SimpleTokenizer`/`TermAnalyzer::terms`: split on
@@ -868,10 +867,9 @@ impl DocIndex {
             let key_ru: Vec<String> = subtoks.iter().map(|t| ru.stem(t).into_owned()).collect();
             let key_en: Vec<String> = subtoks.iter().map(|t| en.stem(t).into_owned()).collect();
             let identity = (key_ru.clone(), key_en.clone());
-            if seen.contains(&identity) {
+            if !seen.insert(identity) {
                 continue;
             }
-            seen.push(identity);
             let chunk_freq = if key_ru == key_en {
                 freq_for(&key_en)
             } else {
