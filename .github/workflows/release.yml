@@ -374,10 +374,18 @@ jobs:
             sha="$(jq -r "$2.sha256" "$work/$1.json")"
             [ "$rel" != null ] || { echo "manifest has no $2" >&2; exit 1; }
             echo "==> $rel"
-            curl -fsSL -o "$work/$(basename "$rel")" "$base/$1/redist/$rel"
-            echo "${sha}  $work/$(basename "$rel")" | sha256sum -c -
-            # The Windows redistributables are zips, not tarballs.
-            unzip -q -o "$work/$(basename "$rel")" -d "$work"
+            # A FIXED local name, not the manifest's basename: it is the only thing from the
+            # manifest that reaches a shell/PowerShell command line, and nothing downstream needs
+            # it — `find` below locates the DLLs by their own names inside the extracted tree.
+            zip="$work/pkg.zip"
+            curl -fsSL -o "$zip" "$base/$1/redist/$rel"
+            echo "${sha}  $zip" | sha256sum -c -
+            # The Windows redistributables are zips, not tarballs. Extracted with PowerShell rather
+            # than `unzip`: the windows runner image no longer carries unzip, and the row died here
+            # with `unzip: command not found` (exit 127) AFTER both builds had already succeeded.
+            # Expand-Archive is a native Windows binary, so the MSYS paths from `mktemp -d` have to
+            # be translated first — it cannot resolve `/tmp/...` itself.
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$zip")' -DestinationPath '$(cygpath -w "$work")' -Force"
           }
           fetch cuda  '.cuda_cudart."windows-x86_64"'
           fetch cuda  '.libcublas."windows-x86_64"'
