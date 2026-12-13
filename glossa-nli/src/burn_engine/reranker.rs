@@ -215,8 +215,9 @@ impl RerankForward for InProcessBurnReranker {
 mod tests {
     use super::*;
 
-    /// The staged weights dir the other burn tests are gated on. CI has no 1.5 GB model, so these
-    /// skip there and the compile is what CI proves.
+    /// The staged weights dir the other burn tests are gated on. CI now stages it (the burn job
+    /// fetches the published `-burn` safetensors), so these RUN there; the gate stays for a local
+    /// `cargo test` with no 1.4 GB model on disk.
     fn staged_model_dir() -> Option<PathBuf> {
         std::env::var("RERANK_SAFETENSORS_DIR")
             .ok()
@@ -252,8 +253,8 @@ mod tests {
         assert!(Arc::ptr_eq(&a.inner, &b.inner));
     }
 
-    /// Golden-parity + ordering (env-gated on `RERANK_SAFETENSORS_DIR`, so CI without the staged
-    /// 1.5GB model stays green). Loads the real bge-reranker-v2-m3 en-ru weights, runs the burn
+    /// Golden-parity + ordering (env-gated on `RERANK_SAFETENSORS_DIR`, which CI now sets; without the
+    /// staged 1.4 GB model it skips). Loads the real bge-reranker-v2-m3 en-ru weights, runs the burn
     /// forward on the fixed generic pair, and checks both the relevance order and the absolute
     /// logits against the verified torch/ONNX export.
     #[test]
