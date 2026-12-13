@@ -455,6 +455,10 @@ enum NliCmd {
         /// Fetch the int8 variant (`model.int8.onnx`), saved locally as `model.onnx`. CPU.
         #[arg(long)]
         int8: bool,
+        /// Fetch the burn/wgpu engine's weights instead: `model.safetensors` + tokenizer + config
+        /// from the `-burn` repo (f32 only — burn has no fp16/int8 path), for the `vulkan` row.
+        #[arg(long)]
+        burn: bool,
         /// Suppress the progress bar (it is already suppressed when stderr is not a terminal).
         #[arg(long = "no-progress")]
         no_progress: bool,
@@ -499,6 +503,12 @@ enum NliCmd {
         /// Optional Bearer api-key for the remote endpoint. Defaults to the corpus's.
         #[arg(long = "api-key")]
         api_key: Option<String>,
+        /// Print one machine-readable JSON object instead of the human report — the same facts,
+        /// with stable field names, for an installer that gates acceptance on this command. The
+        /// exit code is deliberately 0 even for NOT READY (the diagnosis IS the result), so read
+        /// `ready`/`verdict`, never `$?`.
+        #[arg(long)]
+        json: bool,
     },
     /// Measure what a larger batch buys the NLI gate on THIS device, under the deployment
     /// `[verify.nli]` describes, and print the budget to configure. Prints only — `nli set
@@ -641,6 +651,12 @@ enum RerankCmd {
         /// Served-model name for a Jina-family `--backend` (e.g. vLLM); omit for kbi / llama.cpp.
         #[arg(long = "model")]
         model: Option<String>,
+        /// Print one machine-readable JSON object instead of the human report — the same facts,
+        /// with stable field names, for an installer that gates acceptance on this command. The
+        /// exit code is deliberately 0 even for NOT READY (the diagnosis IS the result), so read
+        /// `ready`/`verdict`, never `$?`.
+        #[arg(long)]
+        json: bool,
     },
     /// Download the reranker ONNX + tokenizer into a local dir (the dir `[rerank].model_dir` points
     /// at). Simple mode pulls a precision variant from the default reranker repo; `--repo`/`--file`
@@ -666,6 +682,10 @@ enum RerankCmd {
         /// Fetch the int8 variant (`model.int8.onnx`), saved locally as `model.onnx`. CPU.
         #[arg(long)]
         int8: bool,
+        /// Fetch the burn/wgpu engine's weights instead: `model.safetensors` + tokenizer + config
+        /// from the `-burn` repo (f32 only — burn has no fp16/int8 path), for the `vulkan` row.
+        #[arg(long)]
+        burn: bool,
         /// Suppress the progress bar (it is already suppressed when stderr is not a terminal).
         #[arg(long = "no-progress")]
         no_progress: bool,
@@ -741,6 +761,11 @@ enum RerankCmd {
 /// is omitted (the convenient path); overridable via `--repo` for third-party models.
 const NLI_DEFAULT_REPO: &str = "metalmon80/rubert-nli-threeway-onnx";
 const RERANK_DEFAULT_REPO: &str = "metalmon80/bge-reranker-v2-m3-en-ru-onnx";
+/// The same two models as safetensors, for the burn/wgpu engine — which reads `.safetensors` and
+/// cannot read ONNX at all. The weights are the upstream ones unchanged (`cointegrated/...` and
+/// `qilowoq/...`), re-published so a deployment pins ONE account.
+const NLI_BURN_REPO: &str = "metalmon80/rubert-nli-threeway-burn";
+const RERANK_BURN_REPO: &str = "metalmon80/bge-reranker-v2-m3-en-ru-burn";
 
 /// Resolve the precision variant from the `download` flags. `--fp16`/`--int8` are mutually
 /// exclusive; a variant flag cannot combine with an explicit `--file` list. `None` ⇒ no variant
@@ -766,6 +791,16 @@ fn resolve_variant(
     })
 }
 
+/// The files a burn model directory needs: the safetensors weights plus the tokenizer and config
+/// every engine reads. Named here rather than in `download.rs`'s variant logic because this is not
+/// a precision variant — it is a different serialization of the same model, for a different engine.
+fn burn_files() -> Vec<String> {
+    ["model.safetensors", "tokenizer.json", "config.json"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// Resolve the effective HF repo: the explicit `--repo` when given, else the per-command baked
 /// default (the convenient path). Kept a pure fn so both branches are unit-tested without network.
 fn resolve_repo(repo: Option<String>, default_repo: &str) -> String {
@@ -778,14 +813,35 @@ fn resolve_repo(repo: Option<String>, default_repo: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn run_download(
     default_repo: &str,
+    burn_repo: &str,
     repo: Option<String>,
     revision: String,
     to: PathBuf,
     files: Vec<String>,
     fp16: bool,
     int8: bool,
+    burn: bool,
     no_progress: bool,
 ) -> Result<()> {
+    if burn && (fp16 || int8) {
+        anyhow::bail!(
+            "--burn cannot be combined with --fp16/--int8: those are ONNX precision variants, and              the burn engine reads safetensors (f32 only today)"
+        );
+    }
+    // `--burn` swaps BOTH the default repo and the file set; an explicit `--repo` still wins, so a
+    // third-party safetensors model is `--burn --repo <id>`.
+    let (default_repo, files) = if burn {
+        (
+            burn_repo,
+            if files.is_empty() {
+                burn_files()
+            } else {
+                files
+            },
+        )
+    } else {
+        (default_repo, files)
+    };
     let repo = resolve_repo(repo, default_repo);
     let variant = resolve_variant(fp16, int8, &files)?;
     let downloaded = if !files.is_empty() {
@@ -1151,16 +1207,19 @@ fn main() -> Result<()> {
                     files,
                     fp16,
                     int8,
+                    burn,
                     no_progress,
                 },
         } => run_download(
             NLI_DEFAULT_REPO,
+            NLI_BURN_REPO,
             repo,
             revision,
             to,
             files,
             fp16,
             int8,
+            burn,
             no_progress,
         ),
         Cmd::Nli {
@@ -1177,6 +1236,7 @@ fn main() -> Result<()> {
                     endpoint,
                     timeout_ms,
                     api_key,
+                    json,
                 },
         } => kb_eval::nli_check::nli_check(
             path,
@@ -1192,6 +1252,7 @@ fn main() -> Result<()> {
                 timeout_ms,
                 api_key,
             },
+            json,
         ),
         Cmd::Nli {
             cmd:
@@ -1259,6 +1320,7 @@ fn main() -> Result<()> {
                     api_key,
                     backend,
                     model,
+                    json,
                 },
         } => run_rerank_check(RerankCheckArgs {
             path,
@@ -1273,6 +1335,7 @@ fn main() -> Result<()> {
             api_key,
             backend,
             model,
+            json,
         }),
         Cmd::Rerank {
             cmd:
@@ -1283,16 +1346,19 @@ fn main() -> Result<()> {
                     files,
                     fp16,
                     int8,
+                    burn,
                     no_progress,
                 },
         } => run_download(
             RERANK_DEFAULT_REPO,
+            RERANK_BURN_REPO,
             repo,
             revision,
             to,
             files,
             fp16,
             int8,
+            burn,
             no_progress,
         ),
         Cmd::Rerank {
@@ -1351,6 +1417,7 @@ struct RerankCheckArgs {
     api_key: Option<String>,
     backend: Option<String>,
     model: Option<String>,
+    json: bool,
 }
 
 /// `kbx rerank check` — resolve the deployment from the corpus's `[rerank]`, with every flag as an
@@ -1413,6 +1480,7 @@ fn run_rerank_check(a: RerankCheckArgs) -> anyhow::Result<()> {
         a.gpu_mem_mb.or(cfg.ep_mem_limit_mb),
         a.batch_tokens.or(cfg.batch_tokens),
         a.intra_threads.or(cfg.intra_threads),
+        a.json,
     )
 }
 
@@ -3388,6 +3456,18 @@ mod tests {
             resolve_repo(Some("someone/other-model".to_string()), RERANK_DEFAULT_REPO),
             "someone/other-model"
         );
+    }
+
+    #[test]
+    fn burn_download_asks_for_safetensors_not_onnx() {
+        // The burn engine resolves `model.safetensors` (or the lone `*.safetensors`) in the model
+        // dir and cannot read ONNX at all, so a wrong name here produces a directory that loads on
+        // no engine — on a machine with no network to fix it from.
+        assert_eq!(
+            burn_files(),
+            vec!["model.safetensors", "tokenizer.json", "config.json"]
+        );
+        assert!(NLI_BURN_REPO.ends_with("-burn") && RERANK_BURN_REPO.ends_with("-burn"));
     }
 
     #[test]

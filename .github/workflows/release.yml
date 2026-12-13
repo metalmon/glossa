@@ -126,6 +126,15 @@ jobs:
           # Microsoft's CPU `libonnxruntime.so` beside the binary the way cuda13 does. Until then
           # `cuda13` covers the CPU case: with no card its provider fails to initialise and ONNX
           # Runtime falls back to the CPU execution provider.
+          # ONNX Runtime, LOAD-DYNAMIC, no execution provider at all: the CPU row. It exists because
+          # `cuda13` had been doing this job by accident — on a machine with no NVIDIA card its
+          # provider fails to initialise and ORT falls back to the CPU EP, which works, but makes an
+          # operator pick an archive named after hardware they do not have and carry 280 MB of CUDA
+          # provider to do it. (Measured on an Astra 1.8.7.65 VM with no GPU: deleting the CUDA and
+          # TensorRT providers from the unpacked cuda13 row left `scorer = loaded`, `ep_active = cpu`
+          # unchanged and cut it from 470 MB to 190 MB.) Same fetch step as cuda13, copying only the
+          # runtime core — see the `engine` filter there.
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: cpu,    kb_flags: "--features nli-cpu,tls,http-scorer", kbx_flags: "--features nli-cpu,http-scorer", build_server: true }
           # ONNX Runtime, LOAD-DYNAMIC: nothing is linked at build time, so the GPU-capable runtime
           # travels with the archive (cuda13, fetched below) or is supplied by the operator (rocm).
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer", kbx_flags: "--features nli-cuda,http-scorer", build_server: true, crt_static: true }
@@ -218,7 +227,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
           # Only the ONNX Runtime DLLs (onnxruntime.dll + onnxruntime_providers_*.dll). CUDA/cuDNN
           # runtime libs are NOT bundled (licensing) — they come from the target's CUDA 13 + cuDNN 9.
-          Get-ChildItem -Recurse ort-gpu -Filter "onnxruntime*.dll" | Copy-Item -Destination $dst -Force
+          # The TensorRT provider is excluded for the same reason as on Linux: glossa never selects
+          # that EP, so it is weight with no path to being used.
+          Get-ChildItem -Recurse ort-gpu -Filter "onnxruntime*.dll" |
+            Where-Object { $_.Name -notlike "*providers_tensorrt*" } |
+            Copy-Item -Destination $dst -Force
           Get-ChildItem "$dst/onnxruntime*.dll" | ForEach-Object { Write-Host "bundled: $($_.Name)" }
 
       - name: Fetch ONNX Runtime CUDA-13 shared libraries (Linux cuda13)
@@ -245,7 +258,7 @@ jobs:
         # there is no separate Linux `cpu` row (removed for an unrelated glibc reason, see the NOTE
         # above matrix.include), so with no CUDA card the provider fails to initialise and falls
         # back to the CPU execution provider using these same bundled libraries.
-        if: matrix.engine == 'cuda13' && runner.os == 'Linux'
+        if: (matrix.engine == 'cuda13' || matrix.engine == 'cpu') && runner.os == 'Linux'
         run: |
           set -euo pipefail
           ver="1.28.0"
@@ -259,7 +272,17 @@ jobs:
           mkdir -p "$dst"
           # Only the ONNX Runtime libraries. CUDA/cuDNN runtime libs are NOT bundled (licensing) —
           # they come from the target's CUDA 13 + cuDNN 9, exactly as on Windows.
-          find ort-gpu -name 'libonnxruntime*.so*' -exec cp -P {} "$dst/" \;
+          #
+          # Per row: the `cpu` row takes the runtime core and the shared-provider stub (~24 MB), and
+          # `cuda13` adds the CUDA provider (280 MB) it is named after. NEITHER takes
+          # `libonnxruntime_providers_tensorrt.so`: glossa never requests the TensorRT EP, and the
+          # file would drag libnvinfer/libnvonnxparser expectations into an air-gapped delivery for
+          # an execution provider nothing can select.
+          find ort-gpu \( -name 'libonnxruntime.so*' -o -name 'libonnxruntime_providers_shared.so' \) \
+            -exec cp -P {} "$dst/" \;
+          if [ "${{ matrix.engine }}" = cuda13 ]; then
+            find ort-gpu -name 'libonnxruntime_providers_cuda.so' -exec cp -P {} "$dst/" \;
+          fi
           # The wheel ships only the versioned soname (libonnxruntime.so.$ver) — pip's loader
           # resolves it by explicit path, so it carries no unversioned `libonnxruntime.so` symlink
           # the way Microsoft's own release archive did. Add it back: the ENGINE-NOTES/README
@@ -292,10 +315,15 @@ jobs:
       - name: Package the NVIDIA runtime the cuda13 build needs (Linux cuda13)
         # The glossa archive carries ONNX Runtime but not NVIDIA's own libraries (see the fetch
         # step above), so the cuda13 build only runs where CUDA 13 + cuDNN 9 are already installed
-        # — a provisioning job nobody on an air-gapped site can do. So publish exactly the five
-        # libraries `objdump -p libonnxruntime_providers_cuda.so` asks for as their own asset:
+        # — a provisioning job nobody on an air-gapped site can do. So publish the libraries
+        # `objdump -p libonnxruntime_providers_cuda.so` asks for as their own asset:
         #   libcudart, libcublas, libcublasLt, libcurand   (CUDA 13 redistributables)
         #   libcudnn                                       (cuDNN 9, the cuda13 build)
+        # The `libcudnn*.so*` glob below takes cuDNN 9's WHOLE family rather than `libcudnn.so.9`
+        # alone, which is most of this asset's ~989 MiB: that file is a thin dispatcher which
+        # dlopens the engine libraries (`libcudnn_engines_precompiled` is the bulk of them).
+        # Narrowing it needs evidence of which engine libraries a real GPU run opens
+        # (`/proc/<pid>/maps`), not a guess, so it stays whole until someone measures on a card.
         # `libcuda.so.1` is deliberately NOT here: it ships with the driver and is tied to it.
         # Separate archive on purpose — nothing is mixed into the upstream ONNX Runtime artifact,
         # and whoever has a provisioned machine just does not download it. Unpruned for now:

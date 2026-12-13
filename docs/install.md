@@ -22,12 +22,18 @@ Replace `{version}` with the tag you download, without the leading `v` (`0.5.9` 
 
 `{engine}` is the execution provider the GPU-accelerated parts (reranking, the NLI grounding gate)
 are built against. **It decides what must already be installed on the machine** — the wrong choice
-installs fine and then fails at query time, so take `none` unless you know the host has the runtime.
+installs fine and then fails at query time.
+
+On Linux, take `cpu` unless the machine has a card you intend to use: it is the row with no runtime
+requirement at all AND the full feature set. `none` is leaner still, but it is the only row built
+with `--no-default-features`, so it carries no reranker, no NLI gate and no `.glossa/notes` — pick
+it when you want BM25 retrieval and nothing else, not as the safe default.
 
 | Engine | Needs on the machine | Published for |
 |--------|----------------------|---------------|
-| `none` | nothing — CPU only. **Start here.** | every target |
-| `cuda13` | NVIDIA driver + CUDA 13 and cuDNN 9 libraries on the loader path | Linux x86_64, Windows |
+| `none` | nothing — CPU only, and **no ML at all**: no reranker, no NLI gate, no `.glossa/notes`. | every target |
+| `cpu` | nothing — the ONNX Runtime travels inside the archive. The CPU row with the full feature set. | Linux x86_64 |
+| `cuda13` | for the GPU: NVIDIA driver + CUDA 13 and cuDNN 9 on the loader path. **Without a card it still works**, on the CPU execution provider. | Linux x86_64, Windows |
 | `directml` | a DirectX 12 GPU with a current vendor driver | Windows only |
 | `rocm` | an AMD GPU with the ROCm runtime installed | Linux x86_64 only |
 | `vulkan` | a Vulkan 1.2+ driver (any vendor); bundles nothing else | Linux x86_64, Windows |
@@ -37,7 +43,23 @@ macOS Intel (`x86_64-apple-darwin`) has **only** the `none` archive.
 
 `glossa-{version}-{target}-cuda13-nvidia-runtime` is **not** an install target: it carries NVIDIA's
 CUDA 13 / cuDNN 9 libraries and no `kb` at all. Download it next to a `cuda13` install on a host
-that lacks those libraries, and unpack it beside `kb`.
+that lacks those libraries, and unpack it beside `kb`. A host with no NVIDIA card does not need it:
+the `cuda13` row's CUDA provider simply fails to initialise and ONNX Runtime falls back to the CPU
+execution provider — though on Linux the `cpu` row is the better choice for that machine, since it
+is the same engine without the GPU provider's bulk.
+
+### The ONNX Runtime and `ORT_DYLIB_PATH`
+
+The `cpu` and `cuda13` rows reach ONNX Runtime at RUNTIME rather than linking it, and both archives
+carry it next to the binaries. Nothing needs to be configured for that: with `ORT_DYLIB_PATH` unset,
+empty, or naming a file that no longer exists, `kb` uses the runtime sitting beside its own
+executable (and says so in the log for the dangling case). Set it — to an absolute path — only to
+point at a runtime somewhere else, which is what the `rocm` row requires, since no ROCm build of
+ONNX Runtime is published and the operator has to supply one.
+
+Whatever the row, `kbx nli check <corpus>` and `kbx rerank check --model-dir <dir>` are what prove
+the engine actually computes on this machine; `--json` on either gives an installer the same facts
+with stable field names. Read the verdict, not the exit code — a NOT READY diagnosis still exits 0.
 
 ## Manual install
 
