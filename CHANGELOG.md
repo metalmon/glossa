@@ -1,10 +1,98 @@
 # Changelog
 
-All notable changes to glossa are documented here. Release tags ship **`kb`**, **`kbx`**, and — in the GPU-execution-provider artifacts (cuda13 / DirectML / CoreML) — **`kbi`** (the inference server); `kb-train` and other utilities are built from source.
+All notable changes to glossa are documented here. Release tags ship **`kb`**, **`kbx`**, and — in every artifact that carries a scoring engine, which from 0.5.12 is every row but `none` (cpu, cuda13, rocm, vulkan, DirectML, CoreML) — **`kbi`** (the inference server); `kb-train` and other utilities are built from source.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+## [0.5.12] — 2026-12-14
+
+Driven by a pilot on Astra Linux SE 1.8.7.65 — an air-gapped machine with an AMD iGPU — where every
+assumption about which release row can run, and about what a green check means, was measured on the
+target instead of read off a comment.
+
+### Added
+
+- **A `cpu` release row for Linux.** `cuda13` had been doing that job by accident: on a machine with
+  no NVIDIA card its provider fails to initialise and ONNX Runtime falls back to the CPU execution
+  provider, so it works — but an operator picks an archive named after hardware they do not have, and
+  carries 280 MB of CUDA provider to do it. Measured on a GPU-less Astra VM with no CUDA libraries
+  installed: deleting the CUDA and TensorRT providers from the unpacked row left `scorer = loaded`,
+  `sanity = ran` and `ep_active = cpu` unchanged, and cut it from 470 MB to 190 MB. The new row is
+  load-dynamic with no execution provider, keeps the full default feature set (`notebook`, `tls`,
+  `http-scorer`, `kbi`), and bundles only `libonnxruntime.so` and its shared-provider stub, taken
+  from the same pinned wheel `cuda13` already verifies by digest. Linux had no CPU row before this
+  because the self-contained linking strategy cannot be built there at all — ort's bundled archive
+  wants glibc 2.38, above the deployment targets.
+
+- **`--json` on `kbx nli check` and `kbx rerank check`.** One object with stable field names
+  (`ready`, `verdict`, `engine`, `scorer_loaded`, `model_dir_ok`, `ep_active`, `sanity`,
+  `identity_ge_disjoint`; the reranker adds both sanity scores) instead of the human report, because
+  an installer on a customer machine has to decide, not read. Note that the exit code is still
+  deliberately 0 even for NOT READY — printing the diagnosis IS the result — so read `ready`, never
+  `$?`. The human output is untouched.
+
+- **`kbx nli download --burn` / `kbx rerank download --burn`.** The burn engine reads `.safetensors`
+  and cannot read ONNX at all, so the ONNX repos were no help to it and the `vulkan` row depended on
+  weights nobody could fetch. This fetches `model.safetensors` + tokenizer + config from the `-burn`
+  repositories (the upstream weights unchanged). f32 only, so it refuses to combine with the
+  `--fp16`/`--int8` precision flags.
+
+- **`extract::sniff(name, bytes)` — one public answer to "what is this file, really".** The rule
+  "trust the body over the extension" was settled inside the extractor on a real corpus, where a
+  document-management system exported docx files under `.doc` and 114 of 221 were lost until the
+  package was read rather than the suffix. That rule had no public door, so an integration was about
+  to take `zip` as a dependency and write a second copy of it. It consults the bytes first and the
+  name only as a hint, and takes no index, corpus, filesystem or feature flag.
+
+### Changed
+
+- **`kbx nli check` now fails a scorer that loaded and computes the wrong answer.** Its sanity probe
+  compares an identical hypothesis against a disjoint one, and that comparison was advisory: a
+  `false` printed as a note under a `=> READY` verdict. On an Astra VM whose software Vulkan device
+  could not allocate a 350 MB buffer, the wgpu worker thread panicked, the panic never reached the
+  main thread, and the report said `scorer = loaded` and `READY` over nonsense numbers. It is a gate
+  now — the same rule `kbx rerank check` has always applied to its own inversion guard. A deployment
+  that was relying on the old wording sees `not ready: … computing WRONG` where it used to see
+  `READY`; that is the point.
+
+- **`ep_active` stops claiming `cpu (no GPU EP configured)` on a burn build.** An execution provider
+  is an ONNX Runtime concept; the burn engine has none, and its stub probe was being rendered with
+  the ORT wording on a binary whose engine runs on Vulkan. It now says the backend selects its own
+  device and points at the `engine` line.
+
+- **The `cuda13` archives no longer carry `libonnxruntime_providers_tensorrt`.** Nothing in glossa
+  ever selects the TensorRT execution provider, so the file was weight with no path to being used —
+  and on an air-gapped delivery it drags expectations of libnvinfer with it. Both the Linux and the
+  Windows row drop it.
+
+- **`kb search` and `kb grep` are clients of their own tools.** Each used to call the retrieval or
+  grep internals directly, so the command line silently had none of what the tool adds — notebook
+  notes, the pattern pre-check, the line cap, the advisories — and one behaviour change had to be
+  written twice. What crosses the seam is now DATA (`SearchAnswer`, `GrepAnswer`), rendered two ways:
+  for a terminal, and for a model. The agent-facing wording is reproduced byte-for-byte.
+
+- **`read` streams images out of ZIP containers** instead of buffering the whole archive and
+  collecting every media path before extracting one, and **`search` de-duplicates query terms** with
+  hash sets rather than repeated scans.
+
+### Fixed
+
+- **`get_source_file` now labels the bytes it delivers, not the extension.** A `.doc` holding an
+  OOXML package — the shape that document-management system exports — went out to every client as
+  `application/msword`. The mime now comes from `extract::sniff` on the bytes being served.
+
+- **The Windows `cuda13` release row builds again.** It died in the NVIDIA-runtime packaging step
+  with `unzip: command not found` (exit 127) after both binaries had already built: the runner image
+  no longer carries `unzip`, and nothing pinned it. PowerShell's `Expand-Archive` replaces it, the
+  same idiom the ONNX Runtime step above already used.
+
+- **The burn reranker's parity test runs in CI.** It had been gated on an environment variable no
+  workflow ever set, so the XLM-R → burn key remap and the published weights were proven by the
+  compile and nothing else. The loader does reject a partial weight load, but "loads" and "scores
+  correctly" are different claims; CI now stages the weights for both burn models and makes the
+  second one.
 
 ## [0.5.11] — 2026-12-07
 

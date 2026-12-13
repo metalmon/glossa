@@ -243,8 +243,10 @@ overrides; precedence env > ontology > default):
 ```bash
 kbx nli download --to <dir>                      # fetch fp32 from the default repo
 kbx nli download --fp16 --to <dir>               # or --int8; saved locally as model.onnx
+kbx nli download --burn --to <dir>               # the burn engine's safetensors instead (f32 only)
 kbx nli set --model-dir <dir> --scorer in_process [--mode nli] [--device cuda]
 kbx nli check [PATH]                              # will the verifier run, or why it fails open to AC?
+kbx nli check [PATH] --json                       # the same facts, for a script
 kbx nli fit [PATH]                                # measure the batch_tokens budget for this device
 ```
 
@@ -257,13 +259,20 @@ given — `[verify] mode`) into `ontology.toml`, preserving the rest of the file
 single compute device (`cpu`|`cuda`|`directml`|`rocm`) with automatic CPU fallback. `nli check`
 reports the compiled engine and whether every precondition is met.
 
+`--burn` swaps both the repo and the file set: the burn engine reads `.safetensors` and cannot read
+ONNX at all, so this fetches `model.safetensors` + `tokenizer.json` + `config.json` from the `-burn`
+repo (the upstream weights unchanged). It refuses to combine with `--fp16`/`--int8` — those are ONNX
+precision variants, and burn has only f32 today.
+
 **Wiring the reranker** — the `kbx rerank` group mirrors `kbx nli` for the cross-encoder reranker:
 
 ```bash
 kbx rerank download [--fp16|--int8] --to <dir>   # fetch a variant (default repo; fp32 if no flag)
+kbx rerank download --burn --to <dir>            # the burn engine's safetensors instead (f32 only)
 kbx rerank set --model-dir <dir> --scorer in_process [--pool-size N] [--device cuda]
 kbx rerank check [PATH]                          # probes what [rerank] configures
 kbx rerank check --model-dir <dir> [--device cuda]   # ... or an explicit dir, overriding it
+kbx rerank check --model-dir <dir> --json        # the same facts, for a script
 kbx rerank fit [PATH]                            # measure the batch_tokens budget for this device
 ```
 
@@ -275,6 +284,15 @@ session's identity. Every flag overrides one piece of it, and a corpus whose `[r
 remote scorer is probed remotely without passing `--endpoint`. A green check means the model loads
 and ranks a relevant passage above an irrelevant one; whether a `search` really reranks is visible
 in the trace, where a hit carries `rel_rerank`.
+
+**Reading a check from a script.** Both checks take `--json`, printing one object with stable field
+names (`ready`, `verdict`, `engine`, `scorer_loaded`, `model_dir_ok`, `ep_active`, `sanity`,
+`identity_ge_disjoint`; the reranker adds both scores) instead of the human report. Read `ready` or
+the verdict line, **never the exit code** — printing the diagnosis IS the result, so both commands
+exit 0 even when they report NOT READY. Two things make a row untrustworthy rather than merely
+unready: an `ep_active` of the form `<ep> REQUESTED but FAILED`, which means it is computing
+somewhere other than where you asked; and a sanity probe that ran and came back inverted, which
+means the scorer loaded and computes the WRONG answer — that one is NOT READY, not an advisory note.
 
 The NLI engine is compiled in at build time — exactly one per binary: the **ORT** engine
 (`model.onnx`) or a **pure-Rust burn** engine (`.safetensors`), the latter as `burn-wgpu (vulkan)`

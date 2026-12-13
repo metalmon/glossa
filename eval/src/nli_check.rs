@@ -941,6 +941,11 @@ mod tests {
         // The shape measured on a GPU-less Astra VM: everything loaded, the probe ran, and the
         // numbers came back inverted because the wgpu worker could not allocate its buffer. This
         // used to report READY, which is the one answer an acceptance check must never get here.
+        //
+        // This REPLACES `probe_ran_with_false_comparison_is_still_ready`, which asserted exactly the
+        // opposite and existed to keep the comparison advisory. The reversal is deliberate: that
+        // reading was written before anything consumed the verdict as a decision, and a scorer that
+        // computes the wrong answer is not ready however cleanly it loaded.
         let mut f = ready_facts();
         f.probe = Probe::Ran {
             identity_ge_disjoint: false,
@@ -1028,20 +1033,6 @@ mod tests {
         let (ready, line) = nli_verdict(&f);
         assert!(!ready);
         assert!(line.contains("scorer failed to load"), "line was: {line}");
-    }
-
-    /// `Probe::Ran { identity_ge_disjoint: false }` proves the scorer loaded and ran real inference
-    /// end to end (session + tokenizer + 3-way output) — the comparison itself is advisory only
-    /// (a `false` points at a miswired scorer, not a language mismatch), so it must NOT block READY.
-    #[test]
-    fn probe_ran_with_false_comparison_is_still_ready() {
-        let mut f = ready_facts();
-        f.probe = Probe::Ran {
-            identity_ge_disjoint: false,
-        };
-        let (ready, line) = nli_verdict(&f);
-        assert!(ready, "line was: {line}");
-        assert_eq!(line, "READY");
     }
 
     #[test]
