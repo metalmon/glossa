@@ -1,6 +1,6 @@
 [package]
 name = "glossa"
-version = "0.5.11"
+version = "0.5.12"
 edition = "2021"
 
 [lib]
@@ -166,6 +166,12 @@ nli-burn-vulkan = ["nli-burn", "glossa-nli/nli-burn-vulkan"]
 # like kb-eval, so `-p glossa`'s CI stays download-binaries only.
 nli-directml = ["nli", "glossa-nli/nli-directml"]      # Windows all-vendor; self-contained
 nli-coreml   = ["nli", "glossa-nli/nli-coreml"]        # macOS; self-contained
+# CPU, load-dynamic: the engine CODE (`nli-dynamic`) plus ort's RUNTIME linking and NO execution
+# provider at all. This is the row a Linux release can actually ship: the self-contained `nli`
+# (download-binaries) cannot be built for Linux here — ort's archive wants glibc 2.38, above the
+# deployment targets — so an ONNX Runtime travelling BESIDE the binary is the only CPU path, and
+# this feature is what asks for one without dragging in a 280 MB GPU provider.
+nli-cpu      = ["nli-dynamic", "glossa-nli/nli-ort-dynamic"]  # CPU; load-dynamic, no EP
 nli-cuda     = ["nli-dynamic", "glossa-nli/nli-cuda"]  # NVIDIA; load-dynamic + onnxruntime-gpu dll
 nli-rocm     = ["nli-dynamic", "glossa-nli/nli-rocm"]  # AMD/Linux; load-dynamic + onnxruntime-gpu dll
 # Native TLS + mTLS on the streamable-http listener (§3b). OFF by default: the default build

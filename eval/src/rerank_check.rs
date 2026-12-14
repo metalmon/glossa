@@ -42,6 +42,68 @@ fn engine_label() -> &'static str {
     }
 }
 
+/// Report the sanity pair's outcome in whichever shape the caller asked for. Shared by the ORT and
+/// burn arms below, which differ only in how the reranker is loaded, never in how its verdict reads.
+/// Compiled for exactly the feature sets that have one of those arms — a build with no engine never
+/// scores anything, and an unused function is a hard error under CI's `-D warnings`.
+#[cfg(any(
+    feature = "nli-directml",
+    feature = "nli-coreml",
+    feature = "nli-cpu",
+    feature = "nli-cuda",
+    feature = "nli-rocm",
+    feature = "nli-burn",
+    feature = "nli-burn-cpu",
+))]
+fn report_scores(
+    scores: &[f32],
+    json: bool,
+    model_dir: &Path,
+    ep_active: Option<&str>,
+) -> Result<()> {
+    const READY: &str = "READY (relevant > irrelevant)";
+    const INVERTED: &str = "NOT READY: irrelevant scored >= relevant (inversion)";
+    let (ready, verdict) = match scores {
+        [rel, irr, ..] => (
+            rerank_check_ok(*rel, *irr),
+            if rerank_check_ok(*rel, *irr) {
+                READY.to_string()
+            } else {
+                INVERTED.to_string()
+            },
+        ),
+        _ => (
+            false,
+            format!(
+                "not ready: rerank() returned {} score(s), expected 2",
+                scores.len()
+            ),
+        ),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "command": "rerank-check",
+                "ready": ready,
+                "verdict": verdict,
+                "engine": engine_label(),
+                "model_dir": model_dir.display().to_string(),
+                "ep_active": ep_active,
+                "relevant_score": scores.first(),
+                "irrelevant_score": scores.get(1),
+            }))?
+        );
+        return Ok(());
+    }
+    if let [rel, irr, ..] = scores {
+        println!("relevant score   = {rel}");
+        println!("irrelevant score = {irr}");
+    }
+    println!("=> {verdict}");
+    Ok(())
+}
+
 /// `kbx rerank check --model-dir <dir> [--device D] [--gpu-id N] [--gpu-mem-mb N]`: probe
 /// the configured execution provider the same STRICT way `kbx nli check` does
 /// (`glossa_nli::probe_rerank_ep`, which builds a session with `.error_on_failure()` so a GPU EP
@@ -58,6 +120,9 @@ fn engine_label() -> &'static str {
 /// Printing the diagnosis IS the deliverable — a NOT READY verdict is not a process error, so this
 /// always returns `Ok(())` (a load/inference error while gathering facts still propagates as
 /// `Err`, matching `nli_check`'s IO-vs-diagnosis split).
+/// `json` swaps the human report for one machine-readable object — same facts, field names an
+/// installer can key off (the command exits 0 even when it reports NOT READY, so the exit code is
+/// not a signal). Keys are a contract: add, never rename.
 pub fn rerank_check(
     model_dir: PathBuf,
     device: Option<String>,
@@ -65,28 +130,32 @@ pub fn rerank_check(
     gpu_mem_mb: Option<usize>,
     batch_tokens: Option<usize>,
     intra_threads: Option<usize>,
+    json: bool,
 ) -> Result<()> {
-    println!("engine         = {}", engine_label());
-    println!("model_dir      = {}", model_dir.display());
-    // Printed because the budget is part of the session's identity (it is in the model cache key):
-    // a READY verdict is only about the configuration named here, and an operator comparing this
-    // against `[rerank]` needs to see which one was probed.
-    println!(
-        "batch_tokens   = {}",
-        batch_tokens.map_or_else(|| "unset (engine default)".to_string(), |n| n.to_string())
-    );
-    println!(
-        "intra_threads  = {}",
-        intra_threads.map_or_else(|| "unset (engine default)".to_string(), |n| n.to_string())
-    );
-    // Discoverability instead of a bigger default: taking ~300 MB per engine unasked was reverted
-    // once already, so the knob stays at one row per batch and the command people already run is
-    // where they learn a bigger one is measurable.
-    println!("               (`kbx rerank fit` measures what a larger batch_tokens buys here)");
+    if !json {
+        println!("engine         = {}", engine_label());
+        println!("model_dir      = {}", model_dir.display());
+        // Printed because the budget is part of the session's identity (it is in the model cache
+        // key): a READY verdict is only about the configuration named here, and an operator
+        // comparing this against `[rerank]` needs to see which one was probed.
+        println!(
+            "batch_tokens   = {}",
+            batch_tokens.map_or_else(|| "unset (engine default)".to_string(), |n| n.to_string())
+        );
+        println!(
+            "intra_threads  = {}",
+            intra_threads.map_or_else(|| "unset (engine default)".to_string(), |n| n.to_string())
+        );
+        // Discoverability instead of a bigger default: taking ~300 MB per engine unasked was
+        // reverted once already, so the knob stays at one row per batch and the command people
+        // already run is where they learn a bigger one is measurable.
+        println!("               (`kbx rerank fit` measures what a larger batch_tokens buys here)");
+    }
 
     #[cfg(any(
         feature = "nli-directml",
         feature = "nli-coreml",
+        feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
     ))]
@@ -106,29 +175,45 @@ pub fn rerank_check(
         // so an unusable runtime has to stop here with a verdict rather than be discovered by the
         // process dying. The verdict is the whole point of the command.
         if let Some(bad) = glossa::gate::ort_dylib_unavailable() {
-            println!(
-                "ep_active      = (not probed — probing would abort this process)\n\
-                 => not ready: ORT_DYLIB_PATH names {}, which does not exist, and no ONNX Runtime \
+            let verdict = format!(
+                "not ready: ORT_DYLIB_PATH names {}, which does not exist, and no ONNX Runtime \
                  sits beside the binary. Point it at a real onnxruntime library, or put one next \
                  to the binary and it will be used automatically.",
                 bad.display()
             );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "command": "rerank-check",
+                        "ready": false,
+                        "verdict": verdict,
+                        "engine": engine_label(),
+                        "model_dir": model_dir.display().to_string(),
+                        "ep_active": "(not probed — probing would abort this process)",
+                    }))?
+                );
+            } else {
+                println!(
+                    "ep_active      = (not probed — probing would abort this process)\n=> {verdict}"
+                );
+            }
             return Ok(());
         }
-        match glossa_nli::probe_rerank_ep(&model_dir, &ep, gpu_id, gpu_mem_mb) {
-            Ok(Some(name)) => println!("ep_active      = {name} (initialized)"),
-            Ok(None) => println!("ep_active      = cpu (no GPU EP configured)"),
+        let ep_active = match glossa_nli::probe_rerank_ep(&model_dir, &ep, gpu_id, gpu_mem_mb) {
+            Ok(Some(name)) => format!("{name} (initialized)"),
+            Ok(None) => "cpu (no GPU EP configured)".to_string(),
             Err(e) => {
                 let requested = ep
                     .iter()
                     .find(|p| p.as_str() != "cpu")
                     .map(String::as_str)
                     .unwrap_or("gpu");
-                println!(
-                    "ep_active      = {requested} REQUESTED but FAILED to init -> running on \
-                     CPU: {e}"
-                );
+                format!("{requested} REQUESTED but FAILED to init -> running on CPU: {e}")
             }
+        };
+        if !json {
+            println!("ep_active      = {ep_active}");
         }
 
         // Fixed, language-neutral, generic sanity pair — no corpus/gold values (see
@@ -147,25 +232,7 @@ pub fn rerank_check(
             intra_threads,
         )?;
         let scores = reranker.rerank(query, &[relevant, irrelevant])?;
-        match scores.as_slice() {
-            [rel_score, irr_score, ..] => {
-                println!("relevant score   = {rel_score}");
-                println!("irrelevant score = {irr_score}");
-                let ok = rerank_check_ok(*rel_score, *irr_score);
-                println!(
-                    "=> {}",
-                    if ok {
-                        "READY (relevant > irrelevant)"
-                    } else {
-                        "NOT READY: irrelevant scored >= relevant (inversion)"
-                    }
-                );
-            }
-            _ => println!(
-                "=> not ready: rerank() returned {} score(s), expected 2",
-                scores.len()
-            ),
-        }
+        report_scores(&scores, json, &model_dir, Some(&ep_active))?;
     }
 
     #[cfg(any(feature = "nli-burn", feature = "nli-burn-cpu"))]
@@ -186,30 +253,20 @@ pub fn rerank_check(
 
         let reranker = glossa_nli::InProcessBurnReranker::load(&model_dir)?;
         let scores = reranker.rerank(query, &[relevant, irrelevant])?;
-        match scores.as_slice() {
-            [rel_score, irr_score, ..] => {
-                println!("relevant score   = {rel_score}");
-                println!("irrelevant score = {irr_score}");
-                let ok = rerank_check_ok(*rel_score, *irr_score);
-                println!(
-                    "=> {}",
-                    if ok {
-                        "READY (relevant > irrelevant)"
-                    } else {
-                        "NOT READY: irrelevant scored >= relevant (inversion)"
-                    }
-                );
-            }
-            _ => println!(
-                "=> not ready: rerank() returned {} score(s), expected 2",
-                scores.len()
-            ),
-        }
+        // No execution provider to report: the burn backend picks its own device, and the engine
+        // line already names which backend this binary carries.
+        report_scores(
+            &scores,
+            json,
+            &model_dir,
+            Some("(n/a — the burn backend selects its own device; see `engine`)"),
+        )?;
     }
 
     #[cfg(not(any(
         feature = "nli-directml",
         feature = "nli-coreml",
+        feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
         feature = "nli-burn",
@@ -217,12 +274,25 @@ pub fn rerank_check(
     )))]
     {
         let _ = (device, gpu_id, gpu_mem_mb, batch_tokens, intra_threads);
-        println!(
-            "=> not ready: reranker not available in this kbx build (the reranker itself is \
-             CPU-capable in glossa, but this binary wasn't built with a feature that pulls it \
-             in) - rebuild kbx with --features nli-directml (or nli-cuda/nli-coreml/nli-rocm/ \
-             nli-burn) to enable it"
-        );
+        let verdict =
+            "not ready: reranker not available in this kbx build (the reranker itself is \
+                       CPU-capable in glossa, but this binary wasn't built with a feature that \
+                       pulls it in) - rebuild kbx with --features nli-directml (or \
+                       nli-cuda/nli-coreml/nli-rocm/nli-burn) to enable it";
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "command": "rerank-check",
+                    "ready": false,
+                    "verdict": verdict,
+                    "engine": engine_label(),
+                    "model_dir": model_dir.display().to_string(),
+                }))?
+            );
+        } else {
+            println!("=> {verdict}");
+        }
     }
 
     Ok(())
@@ -261,6 +331,7 @@ pub fn rerank_fit(opts: &FitOpts) -> Result<()> {
     #[cfg(any(
         feature = "nli-directml",
         feature = "nli-coreml",
+        feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
         feature = "nli-burn",
@@ -344,6 +415,7 @@ pub fn rerank_fit(opts: &FitOpts) -> Result<()> {
     #[cfg(not(any(
         feature = "nli-directml",
         feature = "nli-coreml",
+        feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
         feature = "nli-burn",

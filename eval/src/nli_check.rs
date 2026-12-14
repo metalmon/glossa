@@ -44,10 +44,11 @@ pub struct NliFacts {
 /// when no scorer resolved, so the probe never fired. `Errored` when the `entail()` call itself
 /// returned `Err` (session, tokenizer, or output-shape failure) — this DOES block READY, since it
 /// proves a loaded scorer can't actually run inference. `Ran { identity_ge_disjoint }` proves the
-/// opposite: session, tokenizer, and 3-way output all work end to end. The bool inside `Ran` does
-/// NOT gate READY (see [`nli_verdict`]): a well-trained model of any language should rank the
-/// identical hypothesis above the disjoint one, so a `false` hints at a miswired scorer (e.g. a
-/// wrong entail_index) rather than a language mismatch — it's surfaced as an advisory line only.
+/// opposite: session, tokenizer, and 3-way output all work end to end. The bool inside `Ran` GATES
+/// READY (see [`nli_verdict`]): a well-trained model of any language should rank the identical
+/// hypothesis above the disjoint one, so a `false` is a miswired scorer (wrong entail_index, wrong
+/// weights, a backend that failed mid-forward) rather than a language mismatch — and a scorer that
+/// computes the wrong answer is not ready, however cleanly it loaded.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Probe {
     NotRun,
@@ -58,10 +59,11 @@ pub enum Probe {
 /// Judge [`NliFacts`] into a `(ready, verdict_line)` pair. READY only when every gate passes, in
 /// this order (the returned line names the FIRST one that fails): mode isn't `ac` -> feature `nli`
 /// is built -> scorer is `"in_process"` -> `model_dir` is configured -> `model_dir` has both model
-/// files -> a scorer actually loaded -> the sanity probe RAN without error. (`ORT_DYLIB_PATH` is
-/// NOT a gate — see the note at the `scorer_built` check.) The probe's identity-vs-disjoint
-/// comparison is advisory only and never blocks READY (see [`Probe`]'s doc comment for why: a `false`
-/// points at a miswired scorer, not a language mismatch). Pure — no IO, no panics; safe to call with
+/// files -> a scorer actually loaded -> the sanity probe RAN without error -> that probe put
+/// identity at or above disjoint. (`ORT_DYLIB_PATH` is NOT a gate — see the note at the
+/// `scorer_built` check.) The identity-vs-disjoint comparison WAS advisory-only; it is a gate now,
+/// because an acceptance check on a machine nobody can reach has nothing else to tell a scorer that
+/// computes from a scorer that merely loaded. Pure — no IO, no panics; safe to call with
 /// any combination of facts (including ones
 /// that couldn't co-occur in practice, e.g. `probe: Probe::Ran { .. }` with `scorer_built: false`).
 pub fn nli_verdict(f: &NliFacts) -> (bool, String) {
@@ -118,6 +120,22 @@ pub fn nli_verdict(f: &NliFacts) -> (bool, String) {
         );
     }
     match &f.probe {
+        // A probe that RAN but put identity BELOW disjoint is a scorer that loaded and computes
+        // wrong — it used to print that as an advisory line under a READY verdict, which is the one
+        // shape an acceptance check cannot act on. Measured on an Astra VM whose software Vulkan
+        // device could not allocate a 350 MB buffer: the wgpu worker thread panicked, the panic did
+        // not reach the main thread, and the report said `scorer = loaded` + `READY` while the
+        // numbers were nonsense. `rerank check` has always failed its own inversion guard this way;
+        // this is the same rule for the same kind of evidence.
+        Probe::Ran {
+            identity_ge_disjoint: false,
+        } => (
+            false,
+            "not ready: sanity probe ran but identity scored BELOW disjoint — the scorer is loaded \
+             and computing WRONG (miswired entail_index, wrong weights, or a backend that failed \
+             mid-forward)"
+                .to_string(),
+        ),
         Probe::Ran { .. } => (true, "READY".to_string()),
         Probe::Errored(msg) => (
             false,
@@ -283,7 +301,9 @@ impl NliOverrides {
     }
 }
 
-pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides) -> Result<()> {
+/// `json` swaps the human report for one machine-readable object (see the `--json` branch below);
+/// every fact is the same, computed the same way.
+pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> Result<()> {
     let kbx_paths = crate::workspace::resolve(path);
     let glossa_dir = crate::workspace::glossa_dir(&kbx_paths.root);
     let mut cfg = VerifyConfig::resolve(&glossa_dir);
@@ -300,6 +320,29 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides) -> Result<()> {
     // Remote HTTP scorer: report endpoint reachability instead of a local model/EP probe (same
     // "make a silent fallback visible" intent as the `ep_active` line for the in-process path).
     if cfg.scorer.as_deref() == Some("http") {
+        // The remote path has no local model, no weights and no execution provider to report, so
+        // its object carries the three fields that do exist rather than nulls for the rest. An
+        // installer keys off `scorer_configured` to know which shape it is holding.
+        if json {
+            let reachable = cfg.endpoint.is_some();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "command": "nli-check",
+                    "ready": reachable,
+                    "verdict": if reachable {
+                        "remote scorer configured — see `endpoint`"
+                    } else {
+                        "not ready: scorer=http but no [verify.nli].endpoint is set"
+                    },
+                    "mode": mode,
+                    "engine": engine_label(),
+                    "scorer_configured": "http",
+                    "endpoint": cfg.endpoint,
+                }))?
+            );
+            return Ok(());
+        }
         println!("mode           = {mode}");
         println!("scorer         = http");
         match cfg.endpoint.as_deref() {
@@ -365,6 +408,7 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides) -> Result<()> {
         // own `nli`, so checking `nli` alone would misreport a GPU build as "feature not built".
         feature_built: cfg!(any(
             feature = "nli",
+            feature = "nli-cpu",
             feature = "nli-cuda",
             feature = "nli-directml",
             feature = "nli-coreml",
@@ -379,6 +423,113 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides) -> Result<()> {
         scorer_built,
         probe,
     };
+
+    // Captured rather than printed where it is computed: `--json` must report the same value the
+    // human block shows, and the probe below is the only place that knows it. `unused_mut` because
+    // a build with no engine feature never reaches the assignment.
+    #[allow(unused_mut)]
+    let mut ep_active: Option<String> = None;
+
+    // GPU execution-provider probe: the serving scorer is fail-open (no `.error_on_failure()`), so a
+    // CUDA/DirectML build that can't load its runtime silently runs on CPU with no signal. This
+    // STRICT probe (`glossa_nli::probe_gpu_ep`) rebuilds a minimal session with `.error_on_failure()`
+    // to report whether the configured GPU EP ACTUALLY initialized. Only reachable when the real ORT
+    // scorer path is compiled — i.e. the features that pull in the direct `glossa-nli` dep (plain
+    // `nli`/default builds don't, and are CPU-only anyway) — and only run when the model weights
+    // exist to build a session from.
+    #[cfg(any(
+        feature = "nli-directml",
+        feature = "nli-coreml",
+        feature = "nli-cpu",
+        feature = "nli-cuda",
+        feature = "nli-rocm",
+        feature = "nli-burn",
+        feature = "nli-burn-cpu",
+    ))]
+    if let Some(md) = cfg.model_dir.as_ref().filter(|d| model_weights_present(d)) {
+        // The probe is a SECOND entry into `ort`, and it runs after the report above has already
+        // said the scorer could not load. Without this guard it touches a dangling dylib path and
+        // takes the process with it: `ort`'s lazy init panics, the next touch panics where
+        // unwinding is forbidden, and the abort kills the very command an operator runs to find
+        // out what is wrong. (Measured: `kbx nli check` printed its whole report and then aborted.)
+        ep_active = Some(if let Some(bad) = glossa::gate::ort_dylib_unavailable() {
+            format!(
+                "(not probed — ORT_DYLIB_PATH names {} and no ONNX Runtime sits beside the \
+                 binary; probing would abort this process)",
+                bad.display()
+            )
+        } else if cfg!(any(feature = "nli-burn", feature = "nli-burn-cpu")) {
+            // An execution provider is an ORT concept; the burn engine has none, so its
+            // `probe_gpu_ep` is a stub returning `Ok(None)` — which this report used to render as
+            // "cpu (no GPU EP configured)" on a build whose engine was running on Vulkan. Say what
+            // is true instead: the backend is chosen by the feature set, named on the engine line.
+            "(n/a — the burn backend selects its own device; see `engine`)".to_string()
+        } else {
+            match glossa_nli::probe_gpu_ep(
+                md,
+                cfg.entail_index,
+                &cfg.execution_providers,
+                cfg.execution_provider_device,
+                cfg.execution_provider_mem_limit_mb,
+            ) {
+                Ok(Some(ep)) => format!("{ep} (initialized)"),
+                Ok(None) => "cpu (no GPU EP configured)".to_string(),
+                Err(e) => {
+                    // On failure the probe can't return the EP name, so label it from the
+                    // requested provider list (first non-cpu entry) to match "cuda REQUESTED
+                    // but FAILED".
+                    let requested = cfg
+                        .execution_providers
+                        .iter()
+                        .find(|p| p.as_str() != "cpu")
+                        .map(String::as_str)
+                        .unwrap_or("gpu");
+                    format!("{requested} REQUESTED but FAILED to init -> running on CPU: {e}")
+                }
+            }
+        });
+    }
+
+    // `--json`: the same facts, with field names an installer can key off. It exists because the
+    // acceptance check on a customer machine has to decide, not read — and the human block's
+    // wording is the only other signal (the command exits 0 even when it reports NOT READY, so the
+    // exit code says nothing). Keys here are a contract: add, never rename.
+    if json {
+        let (ready, verdict) = nli_verdict(&facts);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "command": "nli-check",
+                "ready": ready,
+                "verdict": verdict,
+                "mode": facts.mode,
+                "engine": engine_label(),
+                "feature_built": facts.feature_built,
+                "scorer_configured": facts.scorer,
+                "scorer_loaded": facts.scorer_built,
+                "model_dir": facts.model_dir.as_ref().map(|d| d.display().to_string()),
+                "model_dir_ok": facts.model_dir_exists,
+                "ort_dylib_path": dylib_path.as_ref().map(|p| p.display().to_string()),
+                "ort_dylib_exists": facts.dylib_set,
+                "ep_active": ep_active,
+                "sanity": match &facts.probe {
+                    Probe::Ran { .. } => "ran",
+                    Probe::Errored(_) => "errored",
+                    Probe::NotRun => "skipped",
+                },
+                "sanity_error": match &facts.probe {
+                    Probe::Errored(m) => Some(m.clone()),
+                    _ => None,
+                },
+                "identity_ge_disjoint": match &facts.probe {
+                    Probe::Ran { identity_ge_disjoint } => Some(*identity_ge_disjoint),
+                    _ => None,
+                },
+                "batch_tokens": cfg.batch_tokens,
+            }))?
+        );
+        return Ok(());
+    }
 
     println!("mode           = {}", facts.mode);
     println!("engine         = {}", engine_label());
@@ -460,62 +611,6 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides) -> Result<()> {
         Probe::NotRun => println!("sanity         = (skipped — no scorer loaded)"),
     }
 
-    // GPU execution-provider probe: the serving scorer is fail-open (no `.error_on_failure()`), so a
-    // CUDA/DirectML build that can't load its runtime silently runs on CPU with no signal. This
-    // STRICT probe (`glossa_nli::probe_gpu_ep`) rebuilds a minimal session with `.error_on_failure()`
-    // to report whether the configured GPU EP ACTUALLY initialized. Only reachable when the real ORT
-    // scorer path is compiled — i.e. the features that pull in the direct `glossa-nli` dep (plain
-    // `nli`/default builds don't, and are CPU-only anyway) — and only run when the model weights
-    // exist to build a session from.
-    #[cfg(any(
-        feature = "nli-directml",
-        feature = "nli-coreml",
-        feature = "nli-cuda",
-        feature = "nli-rocm",
-        feature = "nli-burn",
-        feature = "nli-burn-cpu",
-    ))]
-    if let Some(md) = cfg.model_dir.as_ref().filter(|d| model_weights_present(d)) {
-        // The probe is a SECOND entry into `ort`, and it runs after the report above has already
-        // said the scorer could not load. Without this guard it touches a dangling dylib path and
-        // takes the process with it: `ort`'s lazy init panics, the next touch panics where
-        // unwinding is forbidden, and the abort kills the very command an operator runs to find
-        // out what is wrong. (Measured: `kbx nli check` printed its whole report and then aborted.)
-        if let Some(bad) = glossa::gate::ort_dylib_unavailable() {
-            println!(
-                "ep_active      = (not probed — ORT_DYLIB_PATH names {} and no ONNX Runtime sits \
-                 beside the binary; probing would abort this process)",
-                bad.display()
-            );
-        } else {
-            match glossa_nli::probe_gpu_ep(
-                md,
-                cfg.entail_index,
-                &cfg.execution_providers,
-                cfg.execution_provider_device,
-                cfg.execution_provider_mem_limit_mb,
-            ) {
-                Ok(Some(ep)) => println!("ep_active      = {ep} (initialized)"),
-                Ok(None) => println!("ep_active      = cpu (no GPU EP configured)"),
-                Err(e) => {
-                    // On failure the probe can't return the EP name, so label it from the
-                    // requested provider list (first non-cpu entry) to match "cuda REQUESTED
-                    // but FAILED".
-                    let requested = cfg
-                        .execution_providers
-                        .iter()
-                        .find(|p| p.as_str() != "cpu")
-                        .map(String::as_str)
-                        .unwrap_or("gpu");
-                    println!(
-                        "ep_active      = {requested} REQUESTED but FAILED to init -> running \
-                         on CPU: {e}"
-                    );
-                }
-            }
-        }
-    }
-
     // The budget belongs in this report for the same reason `rerank check` prints it: it is part of
     // the session's identity, so a READY verdict is only about the configuration named here. The
     // pointer at `fit` is the whole discoverability plan — the default stays at one row per batch,
@@ -564,6 +659,7 @@ pub fn nli_fit(
     #[cfg(any(
         feature = "nli-directml",
         feature = "nli-coreml",
+        feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
         feature = "nli-burn",
@@ -669,6 +765,7 @@ pub fn nli_fit(
     #[cfg(not(any(
         feature = "nli-directml",
         feature = "nli-coreml",
+        feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
         feature = "nli-burn",
@@ -840,6 +937,25 @@ mod tests {
     }
 
     #[test]
+    fn probe_ran_but_identity_below_disjoint_blocks() {
+        // The shape measured on a GPU-less Astra VM: everything loaded, the probe ran, and the
+        // numbers came back inverted because the wgpu worker could not allocate its buffer. This
+        // used to report READY, which is the one answer an acceptance check must never get here.
+        //
+        // This REPLACES `probe_ran_with_false_comparison_is_still_ready`, which asserted exactly the
+        // opposite and existed to keep the comparison advisory. The reversal is deliberate: that
+        // reading was written before anything consumed the verdict as a decision, and a scorer that
+        // computes the wrong answer is not ready however cleanly it loaded.
+        let mut f = ready_facts();
+        f.probe = Probe::Ran {
+            identity_ge_disjoint: false,
+        };
+        let (ready, line) = nli_verdict(&f);
+        assert!(!ready);
+        assert!(line.contains("computing WRONG"), "line was: {line}");
+    }
+
+    #[test]
     fn mode_ac_blocks_first() {
         let mut f = ready_facts();
         f.mode = "ac".to_string();
@@ -917,20 +1033,6 @@ mod tests {
         let (ready, line) = nli_verdict(&f);
         assert!(!ready);
         assert!(line.contains("scorer failed to load"), "line was: {line}");
-    }
-
-    /// `Probe::Ran { identity_ge_disjoint: false }` proves the scorer loaded and ran real inference
-    /// end to end (session + tokenizer + 3-way output) — the comparison itself is advisory only
-    /// (a `false` points at a miswired scorer, not a language mismatch), so it must NOT block READY.
-    #[test]
-    fn probe_ran_with_false_comparison_is_still_ready() {
-        let mut f = ready_facts();
-        f.probe = Probe::Ran {
-            identity_ge_disjoint: false,
-        };
-        let (ready, line) = nli_verdict(&f);
-        assert!(ready, "line was: {line}");
-        assert_eq!(line, "READY");
     }
 
     #[test]

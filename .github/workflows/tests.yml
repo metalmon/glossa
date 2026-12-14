@@ -139,9 +139,29 @@ jobs:
           curl -fsSL "$base/tokenizer.json" -o "$RUNNER_TEMP/burn-nli/tokenizer.json"
           ls -l "$RUNNER_TEMP/burn-nli"
 
+      # Same reasoning for the RERANKER half, which the `vulkan` row ships too: its golden-parity
+      # test (`burn_reranker_matches_golden_and_orders`) is gated on `RERANK_SAFETENSORS_DIR` and had
+      # never been given one, so the key remap (XLM-R -> burn tree) and the published weights were
+      # proven by nothing. The loader rejects a partial load, but "loads" and "scores correctly" are
+      # different claims and only this test makes the second one. 1.4 GB, fetched per run — the
+      # alternative is shipping a row whose scoring nobody has checked.
+      - name: fetch burn reranker weights (parity fixtures)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/burn-rerank"
+          base=https://huggingface.co/metalmon80/bge-reranker-v2-m3-en-ru-burn/resolve/main
+          curl -fsSL "$base/model.safetensors" -o "$RUNNER_TEMP/burn-rerank/model.safetensors"
+          curl -fsSL "$base/tokenizer.json" -o "$RUNNER_TEMP/burn-rerank/tokenizer.json"
+          # `config.json` too, unlike the NLI dir above: the reranker reads its layer count, hidden
+          # size and `layer_norm_eps` from it (the NLI engine has those baked in), so without it the
+          # load fails before any parity is measured.
+          curl -fsSL "$base/config.json" -o "$RUNNER_TEMP/burn-rerank/config.json"
+          ls -l "$RUNNER_TEMP/burn-rerank"
+
       - name: cargo test (glossa-nli, burn engine, CPU backend)
         env:
           GLOSSA_NLI_BURN_TEST_MODEL: ${{ runner.temp }}/burn-nli
+          RERANK_SAFETENSORS_DIR: ${{ runner.temp }}/burn-rerank
         run: cargo test -p glossa-nli --release --locked --no-default-features --features nli-burn-cpu
 
       - name: cargo build (kb-eval, burn engine wiring, CPU backend)

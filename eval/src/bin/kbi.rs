@@ -354,6 +354,7 @@ fn main() {
     any(
         feature = "nli-directml",
         feature = "nli-coreml",
+        feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm"
     )
