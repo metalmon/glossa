@@ -238,10 +238,21 @@ pub(crate) fn execute_tool(
         } else {
             args
         };
+        // A page IMAGE of a chunk already read as text is NOT the same ground (that is the whole
+        // recovery path for a scan with no text layer), so the id carries the modality — same
+        // rule, same helper, as the MCP server's dedup key.
+        let page_image = a
+            .get("page_image")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         a.get("path")
             .and_then(|v| v.as_str())
             .filter(|p| !p.is_empty())
-            .map(|p| vec![p.to_string()])
+            .map(|p| {
+                vec![glossa::tools::retrieval_progress::read_signal_id(
+                    p, page_image,
+                )]
+            })
             .unwrap_or_default()
     } else {
         ids

@@ -1347,12 +1347,16 @@ impl GlossaServer {
         // Tracked id = what was actually read, so distinct chunks/nodes are distinct: `path#n` for a
         // chunk (a bare `path` gets the `#n` appended); a node handle in `path` collapses to itself.
         // This is what keeps `read(doc#2)` and `read(doc#6)` from folding into one id under dedup.
+        // The MODALITY rides along too (`read_signal_id`): a scan's empty text read and the page
+        // image that follows it are different ground, and the body below literally tells the reader
+        // to ask for the image.
         // A display/canvas call passes `raw:true`, which bypasses the tracker entirely (spec §4.3).
-        let key = if a.path.contains('#') {
+        let chunk_ref = if a.path.contains('#') {
             a.path.clone()
         } else {
             format!("{}#{}", a.path, a.n)
         };
+        let key = crate::tools::retrieval_progress::read_signal_id(&chunk_ref, page_image);
         Ok(read_common(
             &self.state_base,
             &h.idx(),
@@ -3716,6 +3720,47 @@ mod tests {
         assert!(
             tr.contains("first chunk body") && !tr.contains("already called"),
             "raw read returns content with no recovery response: {tr}"
+        );
+    }
+
+    /// The documented recovery for a page with no text layer — "read it again with page_image:
+    /// true" — must survive the anti-loop. Same path, same chunk, different MODALITY.
+    #[tokio::test]
+    async fn read_page_image_after_text_read_is_not_a_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("d.md"), b"# H1\nfirst chunk body\n").unwrap();
+        index_dir(dir.path(), true).unwrap();
+        let srv = GlossaServer::new_for_test(
+            dir.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags {
+                dedup: true,
+                ..Default::default()
+            },
+        );
+        let rd = |page_image: Option<bool>| ReadArgs {
+            path: "d.md".into(),
+            n: 1,
+            include_images: None,
+            page_image,
+            raw: None,
+        };
+        let _ = srv.read(Parameters(rd(None))).await.unwrap();
+        // The image follow-up on the SAME chunk: a distinct id, so the body comes back (here, the
+        // "PDF only" note — what matters is that the anti-loop did not eat it).
+        let out = srv.read(Parameters(rd(Some(true)))).await.unwrap();
+        let t = format!("{out:?}");
+        assert!(
+            !t.contains("already called"),
+            "a page_image read after a text read of the same chunk must not be a repeat: {t}"
+        );
+        // ...and the image read is itself governed on repeat, so the modality split doesn't just
+        // hand the reader a free second call.
+        let again = srv.read(Parameters(rd(Some(true)))).await.unwrap();
+        assert!(
+            format!("{again:?}").contains("already called"),
+            "an identical page_image read must still trip the anti-loop: {again:?}"
         );
     }
 

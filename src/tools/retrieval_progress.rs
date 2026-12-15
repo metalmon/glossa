@@ -101,6 +101,25 @@ impl RetrievalProgress {
     }
 }
 
+/// Novelty id (and dedup key) for ONE `read` call: the chunk/node reference, plus the MODALITY
+/// when the page was asked for as an image.
+///
+/// A scanned page read as text comes back empty and the body tells the reader to ask for the same
+/// page again with `page_image: true`. Keyed on the reference alone, that follow-up is an exact
+/// repeat and the anti-loop swaps the rendered page for a "you already called this" nudge — the one
+/// recovery the tool itself just recommended. The image read is genuinely new ground, so it gets
+/// its own id.
+///
+/// The TEXT form is byte-identical to the bare reference on purpose: it still collides with the
+/// `path#n` ids `search` surfaces, which is what makes re-reading a hit count as no new ground.
+pub fn read_signal_id(chunk_ref: &str, page_image: bool) -> String {
+    if page_image {
+        format!("{chunk_ref} (page_image)")
+    } else {
+        chunk_ref.to_string()
+    }
+}
+
 /// Whether a tool NAME surfaces retrieval result-ids that should feed [`RetrievalProgress`] — the
 /// id-producing reader tools (`search`/`glossary`/`related`/`neighbors`/`reach`/`sql`/`read`). Write
 /// and non-id tools (`glob`/`grep`/`get_source_file`/`graph_stats`/`resolve`, and any unknown name)

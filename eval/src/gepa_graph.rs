@@ -343,12 +343,21 @@ fn rollout_one(
         let (mut body, ids, images) =
             crate::backend::glossa_tools::exec(name, args, &cfg.work, idx, graph, spec, &trace);
         // Mirror openai::execute_tool: `read`'s surfaced id is its `path` arg (glossa_tools::exec
-        // returns no ids for read itself).
+        // returns no ids for read itself), plus the modality when the page was asked for as an
+        // image — a scan's page image is new ground, not a re-read.
         let ids = if name == "read" {
+            let page_image = args
+                .get("page_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             args.get("path")
                 .and_then(|v| v.as_str())
                 .filter(|p| !p.is_empty())
-                .map(|p| vec![p.to_string()])
+                .map(|p| {
+                    vec![glossa::tools::retrieval_progress::read_signal_id(
+                        p, page_image,
+                    )]
+                })
                 .unwrap_or_default()
         } else {
             ids
