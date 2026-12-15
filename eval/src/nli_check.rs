@@ -476,12 +476,25 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
             // is true instead: the backend is chosen by the feature set, named on the engine line.
             "(n/a — the burn backend selects its own device; see `engine`)".to_string()
         } else {
+            // Resolution failing is not swallowed: `probe_gpu_ep` then reports that the provider
+            // was requested without its options, which the `Err` arm below renders as REQUESTED
+            // but FAILED rather than as plain CPU.
+            let vitisai = if cfg
+                .execution_providers
+                .first()
+                .is_some_and(|p| p == "vitisai")
+            {
+                glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache).ok()
+            } else {
+                None
+            };
             match glossa_nli::probe_gpu_ep(
                 md,
                 cfg.entail_index,
                 &cfg.execution_providers,
                 cfg.execution_provider_device,
                 cfg.execution_provider_mem_limit_mb,
+                vitisai.as_ref(),
             ) {
                 Ok(Some(ep)) => format!("{ep} (initialized)"),
                 Ok(None) => "cpu (no GPU EP configured)".to_string(),
@@ -693,6 +706,17 @@ pub fn nli_fit(
                 bad.display()
             );
         }
+        // Resolved once and handed to both the probe and the load, so the fit measures the session
+        // it will actually serve with.
+        let vitisai = if cfg
+            .execution_providers
+            .first()
+            .is_some_and(|p| p == "vitisai")
+        {
+            Some(glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache)?)
+        } else {
+            None
+        };
         let ep_bound = matches!(
             glossa_nli::probe_gpu_ep(
                 &model_dir,
@@ -700,6 +724,7 @@ pub fn nli_fit(
                 &cfg.execution_providers,
                 cfg.execution_provider_device,
                 cfg.execution_provider_mem_limit_mb,
+                vitisai.as_ref(),
             ),
             Ok(Some(_))
         );
@@ -718,6 +743,7 @@ pub fn nli_fit(
             cfg.execution_provider_mem_limit_mb,
             None,
             None,
+            vitisai.as_ref(),
         )?;
         let samples = sweep(
             &NliTarget {
@@ -945,14 +971,12 @@ mod tests {
         assert!(err.contains("gpu_id"), "{err}");
 
         let mut cfg = VerifyConfig::resolve(&g);
-        assert!(
-            NliOverrides {
-                device: Some("vitisai".to_string()),
-                ..Default::default()
-            }
-            .apply(&mut cfg)
-            .is_ok()
-        );
+        assert!(NliOverrides {
+            device: Some("vitisai".to_string()),
+            ..Default::default()
+        }
+        .apply(&mut cfg)
+        .is_ok());
     }
 
     fn ready_facts() -> NliFacts {

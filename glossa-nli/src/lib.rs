@@ -135,6 +135,7 @@ pub fn load_nli(
     mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     intra_threads: Option<usize>,
+    vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Nli> {
     InProcessNli::load(
         model_dir,
@@ -144,6 +145,7 @@ pub fn load_nli(
         mem_limit_mb,
         batch_tokens,
         intra_threads,
+        vitisai,
     )
 }
 
@@ -160,6 +162,7 @@ pub fn load_nli(
     _mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     _intra_threads: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Nli> {
     let nli = InProcessBurnNli::load(model_dir, entail_index)?;
     Ok(match batch_tokens {
@@ -228,6 +231,7 @@ pub fn probe_gpu_ep(
     _providers: &[String],
     _device_id: Option<i32>,
     _mem_limit_mb: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Option<String>> {
     Ok(None)
 }
@@ -265,8 +269,7 @@ pub fn vitisai_kv(opts: &VitisAiOpts) -> Vec<(&'static str, String)> {
 /// believes it has an NPU — is the exact failure this whole path exists to avoid.
 pub fn vitisai_opts(
     config_file: Option<&std::path::Path>,
-    cache_dir: Option<&std::path::Path>,
-    state_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
     ryzen_ai_path: Option<&std::path::Path>,
 ) -> anyhow::Result<VitisAiOpts> {
     let config_file = match config_file {
@@ -289,9 +292,7 @@ pub fn vitisai_opts(
         );
     }
 
-    let cache_dir = cache_dir
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| state_dir.join("vitisai-cache"));
+    let cache_dir = cache_dir.to_path_buf();
     std::fs::create_dir_all(&cache_dir).map_err(|e| {
         anyhow::anyhow!(
             "VitisAI cache dir {} could not be created: {e} — without it the provider recompiles \
@@ -309,11 +310,10 @@ pub fn vitisai_opts(
 /// [`vitisai_opts`] with `RYZEN_AI_PATH` read from the environment.
 pub fn vitisai_opts_from_env(
     config_file: Option<&std::path::Path>,
-    cache_dir: Option<&std::path::Path>,
-    state_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
 ) -> anyhow::Result<VitisAiOpts> {
     let ryzen = std::env::var_os("RYZEN_AI_PATH").map(std::path::PathBuf::from);
-    vitisai_opts(config_file, cache_dir, state_dir, ryzen.as_deref())
+    vitisai_opts(config_file, cache_dir, ryzen.as_deref())
 }
 
 #[cfg(feature = "nli-ort")]
@@ -360,7 +360,8 @@ mod ort_engine {
     }
 
     /// `MODEL_CACHE`'s key: `(canonicalized model_dir, providers, device_id, mem_limit_mb,
-    /// batch_tokens, intra_threads)`. Factored out to satisfy `clippy::type_complexity`.
+    /// batch_tokens, intra_threads, vitisai (config_file, cache_dir))`. Factored out to satisfy
+    /// `clippy::type_complexity`.
     type ModelCacheKey = (
         PathBuf,
         Vec<String>,
@@ -368,8 +369,35 @@ mod ort_engine {
         Option<usize>,
         Option<usize>,
         Option<usize>,
+        Option<(PathBuf, PathBuf)>,
     );
     type ModelCache = harness::LoadOnce<ModelCacheKey, Inner>;
+
+    /// Build [`ModelCacheKey`]. Pure, so the "two callers must not share a session" rule is
+    /// unit-testable without loading a model. The VitisAI options enter as their two paths: a
+    /// different `vaip_config.json` compiles the graph differently, and a different cache
+    /// directory is a different compiled artifact.
+    fn nli_cache_key(
+        model_dir: &Path,
+        providers: &[String],
+        device_id: Option<i32>,
+        mem_limit_mb: Option<usize>,
+        batch_tokens: Option<usize>,
+        intra_threads: Option<usize>,
+        vitisai: Option<&crate::VitisAiOpts>,
+    ) -> ModelCacheKey {
+        (
+            model_dir
+                .canonicalize()
+                .unwrap_or_else(|_| model_dir.to_path_buf()),
+            providers.to_vec(),
+            device_id,
+            mem_limit_mb,
+            batch_tokens,
+            intra_threads,
+            vitisai.map(|o| (o.config_file.clone(), o.cache_dir.clone())),
+        )
+    }
 
     /// Process-global load-once cache, keyed by [`ModelCacheKey`]. A different EP set, GPU device,
     /// GPU memory limit, batch budget or thread count is a different ONNX session (spec §2.1a), so
@@ -445,6 +473,10 @@ mod ort_engine {
         /// `batch_tokens` and `intra_threads` are `None` for the engine default; both are
         /// properties of the SESSION, so both join the cache key — two callers pointing at one
         /// model dir with different values must not silently share whichever loaded first.
+        // Every argument is a session property that joins the cache key; grouping them into a
+        // struct would move the same list one level down for no reader's benefit, and the public
+        // `load_nli` wrapper already carries this allow for the same reason.
+        #[allow(clippy::too_many_arguments)]
         pub fn load(
             model_dir: &Path,
             entail_index: usize,
@@ -453,16 +485,16 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<Self> {
-            let cache_key = (
-                model_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| model_dir.to_path_buf()),
-                providers.to_vec(),
+            let cache_key = nli_cache_key(
+                model_dir,
+                providers,
                 device_id,
                 mem_limit_mb,
                 batch_tokens,
                 intra_threads,
+                vitisai,
             );
             let inner = MODEL_CACHE.get_or_try_init(cache_key, "nli model", || {
                 let built = Arc::new(Self::build_inner(
@@ -716,7 +748,32 @@ mod ort_engine {
         providers: &[String],
         device_id: Option<i32>,
         mem_limit_mb: Option<usize>,
+        vitisai: Option<&crate::VitisAiOpts>,
     ) -> anyhow::Result<Option<String>> {
+        // VitisAI is checked BEFORE the dispatch list, because it is never in it:
+        // `compiled_gpu_providers` returns empty for "vitisai" by design, and falling through to
+        // the early return below would report "nothing to probe" — indistinguishable, in the
+        // report, from a CPU-only deployment. Registration is strict by nature here: the generic
+        // append returns the EP's own error rather than falling back.
+        #[cfg(feature = "nli-vitisai")]
+        if providers.iter().any(|p| p == "vitisai") {
+            let opts = vitisai.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device = \"vitisai\" needs its provider options (vaip_config.json + a cache \
+                     directory) and none were resolved"
+                )
+            })?;
+            let model_path = resolve_model_file(model_dir)?;
+            build_session(
+                &model_path,
+                Vec::new(),
+                mem_limit_mb,
+                harness::DEFAULT_INTRA_THREADS,
+                Some(opts),
+            )?;
+            return Ok(Some("vitisai".to_string()));
+        }
+        let _ = vitisai;
         let Some(name) = compiled_gpu_providers(providers).into_iter().next() else {
             return Ok(None); // CPU-only (or no GPU EP compiled) — nothing to probe.
         };
@@ -828,6 +885,9 @@ mod ort_engine {
                 mem_limit_mb,
                 batch_tokens,
                 intra_threads,
+                // The reranker shares `ModelCacheKey` but not the NPU path yet — see the design's
+                // non-goals. `None` keeps its key shape identical to before.
+                None,
             );
             let inner = RERANK_CACHE.get_or_try_init(cache_key, "rerank model", || {
                 let built = Arc::new(Self::build_inner(
@@ -1203,6 +1263,7 @@ mod ort_engine {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("model load should succeed against a real GLOSSA_NLI_TEST_MODEL dir");
             let scores = nli
@@ -1399,6 +1460,31 @@ mod ort_engine {
             );
         }
 
+        #[test]
+        fn session_cache_key_separates_distinct_vitisai_cache_dirs() {
+            // The options are a property of the SESSION, exactly like batch_tokens: two callers on
+            // one model dir with different caches must not share whichever loaded first.
+            let opts = |cache: &str| crate::VitisAiOpts {
+                config_file: PathBuf::from("/x/vaip_config.json"),
+                cache_dir: PathBuf::from(cache),
+            };
+            let key = |v: Option<&crate::VitisAiOpts>| {
+                nli_cache_key(
+                    Path::new("/m"),
+                    &["vitisai".to_string()],
+                    None,
+                    None,
+                    None,
+                    None,
+                    v,
+                )
+            };
+            let (a, b) = (opts("/a"), opts("/b"));
+            assert_ne!(key(Some(&a)), key(Some(&b)));
+            assert_ne!(key(Some(&a)), key(None));
+            assert_eq!(key(None), key(None));
+        }
+
         /// A GUARD, not a red-green cycle: `compiled_gpu_name` has no `vitisai` arm and must not
         /// grow one. The VitisAI provider cannot be an `ExecutionProviderDispatch` at all
         /// (`ExecutionProviderDispatch::new` is `pub(crate)` in `ort`), so an arm here would have
@@ -1477,6 +1563,7 @@ mod ort_engine {
                 Path::new(&model_dir),
                 ENTAIL_IDX,
                 &["cpu".to_string()],
+                None,
                 None,
                 None,
                 None,
@@ -1576,7 +1663,7 @@ mod ort_engine {
 
 #[cfg(test)]
 mod vitisai_tests {
-    use super::{VitisAiOpts, vitisai_kv, vitisai_opts};
+    use super::{vitisai_kv, vitisai_opts, VitisAiOpts};
     use std::path::{Path, PathBuf};
 
     /// A readable stand-in for `vaip_config.json`; its contents are never parsed by us.
@@ -1605,14 +1692,9 @@ mod vitisai_tests {
     #[test]
     fn vitisai_opts_error_names_the_missing_config() {
         let dir = tempfile::tempdir().unwrap();
-        let err = vitisai_opts(
-            Some(Path::new("/nope/vaip_config.json")),
-            None,
-            dir.path(),
-            None,
-        )
-        .expect_err("a missing config file is a configuration error, not a CPU fallback")
-        .to_string();
+        let err = vitisai_opts(Some(Path::new("/nope/vaip_config.json")), dir.path(), None)
+            .expect_err("a missing config file is a configuration error, not a CPU fallback")
+            .to_string();
         assert!(err.contains("vaip_config.json"), "{err}");
     }
 
@@ -1624,7 +1706,7 @@ mod vitisai_tests {
         let blocker = dir.path().join("a-file");
         std::fs::write(&blocker, b"").unwrap();
         let cache = blocker.join("cache");
-        let err = vitisai_opts(Some(&cfg), Some(&cache), dir.path(), None)
+        let err = vitisai_opts(Some(&cfg), &cache, None)
             .expect_err("a cache dir that cannot be created is an error")
             .to_string();
         assert!(err.contains("cache"), "{err}");
@@ -1635,7 +1717,7 @@ mod vitisai_tests {
         // No explicit config and no RYZEN_AI_PATH: a configuration error that names the variable,
         // never a quiet fall back to CPU.
         let dir = tempfile::tempdir().unwrap();
-        let err = vitisai_opts(None, None, dir.path(), None)
+        let err = vitisai_opts(None, dir.path(), None)
             .expect_err("no config and no RYZEN_AI_PATH is an error")
             .to_string();
         assert!(err.contains("RYZEN_AI_PATH"), "{err}");
@@ -1647,7 +1729,7 @@ mod vitisai_tests {
         let voe = dir.path().join("voe-4.0-linux_x86_64");
         std::fs::create_dir_all(&voe).unwrap();
         let cfg = written_config(&voe);
-        let opts = vitisai_opts(None, None, dir.path(), Some(dir.path())).expect("derived");
+        let opts = vitisai_opts(None, dir.path(), Some(dir.path())).expect("derived");
         assert_eq!(opts.config_file, cfg);
         assert!(opts.cache_dir.is_dir(), "cache dir is created eagerly");
     }

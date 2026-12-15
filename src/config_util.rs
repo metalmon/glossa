@@ -126,10 +126,14 @@ mod tests {
 
     #[test]
     fn vitisai_rejects_gpu_id_and_mem_limit() {
-        let err = reject_device_options("vitisai", Some(0), None).unwrap_err().to_string();
+        let err = reject_device_options("vitisai", Some(0), None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("gpu_id"), "{err}");
         assert!(err.contains("vitisai"), "{err}");
-        let err = reject_device_options("vitisai", None, Some(512)).unwrap_err().to_string();
+        let err = reject_device_options("vitisai", None, Some(512))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("gpu_mem_mb"), "{err}");
         assert!(reject_device_options("vitisai", None, None).is_ok());
         assert!(reject_device_options("cuda", Some(0), Some(512)).is_ok());

@@ -56,7 +56,14 @@ mod engine {
     // Engine-neutral: `Nli`/`Reranker` resolve to whichever engine this build compiled, and
     // the two loaders take the full ORT argument list with the burn bodies ignoring what has
     // no analogue. The server has no business knowing which engine it is serving.
-    use glossa_nli::{load_nli, load_reranker, probe_gpu_ep, probe_rerank_ep, Nli, Reranker};
+    use glossa_nli::{
+        load_nli, load_reranker, probe_gpu_ep, probe_rerank_ep, vitisai_opts_from_env, Nli,
+        Reranker,
+    };
+
+    // Engine-neutral and therefore outside this module, so it stays testable on builds with no
+    // engine compiled in.
+    use super::vitisai_cache_from;
 
     use super::{parse_variant, resolve_model_dir};
     use crate::infer::cli::ServeArgs;
@@ -167,12 +174,24 @@ mod engine {
                 );
             }
             if let Some(d) = &self.nli_dir {
+                // The VitisAI provider needs AMD's config and a cache directory before any session
+                // exists. Unlike the serving path in `glossa::gate`, kbi has no corpus state dir to
+                // put the cache in — see `vitisai_cache_from`.
+                let vitisai = if self.providers.iter().any(|p| p == "vitisai") {
+                    Some(vitisai_opts_from_env(
+                        None,
+                        &vitisai_cache_from(std::env::var("GLOSSA_VERIFY_NLI_VITISAI_CACHE").ok()),
+                    )?)
+                } else {
+                    None
+                };
                 let ep = probe_gpu_ep(
                     d,
                     self.entail_index,
                     &self.providers,
                     self.gpu_id,
                     self.gpu_mem_mb,
+                    vitisai.as_ref(),
                 )
                 .ok()
                 .flatten();
@@ -184,6 +203,7 @@ mod engine {
                     self.gpu_mem_mb,
                     self.nli_batch_tokens,
                     None,
+                    vitisai.as_ref(),
                 )?;
                 *self.nli.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
                 *self.nli_ep.lock().unwrap_or_else(|e| e.into_inner()) = ep;
@@ -366,9 +386,33 @@ mod engine {
     }
 }
 
+/// Where `kbi` keeps VitisAI's compiled subgraphs. The server has no corpus state directory, and
+/// the model directory is shared and may be read-only, so the default is a stable spot in the
+/// system temp dir: losing it costs one recompile at the next start and nothing else.
+/// `GLOSSA_VERIFY_NLI_VITISAI_CACHE` overrides it — in a container that is how an operator keeps
+/// the cache outside the image.
+fn vitisai_cache_from(env: Option<String>) -> PathBuf {
+    env.filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("glossa-vitisai-cache"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vitisai_cache_prefers_the_env_var_over_the_temp_default() {
+        assert_eq!(
+            vitisai_cache_from(Some("/mnt/cache".to_string())),
+            PathBuf::from("/mnt/cache")
+        );
+        // kbi has no corpus state dir, and the model dir is shared and may be read-only — so the
+        // default is a stable spot in temp. Losing it costs one recompile, nothing else.
+        let d = vitisai_cache_from(None);
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
+        assert!(d.ends_with("glossa-vitisai-cache"), "{}", d.display());
+    }
 
     #[test]
     fn resolve_model_dir_prefers_explicit_dir() {
