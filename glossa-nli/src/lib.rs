@@ -232,6 +232,90 @@ pub fn probe_gpu_ep(
     Ok(None)
 }
 
+/// What the VitisAI execution provider needs to be registered: AMD's `vaip_config.json` and a
+/// directory to keep compiled subgraphs in. Engine-agnostic on purpose — it is two paths, and the
+/// burn stubs mirror the ORT signatures exactly, so the type has to exist on every engine build.
+///
+/// There is deliberately no `cache_key` field; see [`vitisai_kv`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VitisAiOpts {
+    pub config_file: std::path::PathBuf,
+    pub cache_dir: std::path::PathBuf,
+}
+
+/// The provider options, in the order ORT's generic
+/// `SessionOptionsAppendExecutionProvider(so, "VitisAI", keys, values, n)` wants them.
+///
+/// `cache_key` is NOT set. The EP derives one from the graph signature, and a key we pinned
+/// ourselves would hand a changed model whatever the previous model had cached.
+pub fn vitisai_kv(opts: &VitisAiOpts) -> Vec<(&'static str, String)> {
+    vec![
+        ("config_file", opts.config_file.display().to_string()),
+        ("cache_dir", opts.cache_dir.display().to_string()),
+    ]
+}
+
+/// Resolve the VitisAI options from explicit paths, falling back to the Ryzen AI installation.
+/// Pure: every input is a parameter, so this is unit-testable without touching the environment —
+/// same split as `kbx`'s `nli_verdict` against `nli_check`. [`vitisai_opts_from_env`] is the
+/// one-line wrapper that reads `RYZEN_AI_PATH`.
+///
+/// Nothing here fails open. A missing config file or an uncreatable cache directory is a
+/// configuration error, because the alternative — quietly scoring on CPU while the deployment
+/// believes it has an NPU — is the exact failure this whole path exists to avoid.
+pub fn vitisai_opts(
+    config_file: Option<&std::path::Path>,
+    cache_dir: Option<&std::path::Path>,
+    state_dir: &std::path::Path,
+    ryzen_ai_path: Option<&std::path::Path>,
+) -> anyhow::Result<VitisAiOpts> {
+    let config_file = match config_file {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let root = ryzen_ai_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device = \"vitisai\" needs AMD's vaip_config.json: set RYZEN_AI_PATH (the \
+                     Ryzen AI package sets it from /etc/profile.d/ryzen-ai-runtime.sh) or give an \
+                     explicit config path"
+                )
+            })?;
+            root.join("voe-4.0-linux_x86_64").join("vaip_config.json")
+        }
+    };
+    if !config_file.is_file() {
+        anyhow::bail!(
+            "VitisAI config file not found: {} — point at AMD's vaip_config.json",
+            config_file.display()
+        );
+    }
+
+    let cache_dir = cache_dir
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| state_dir.join("vitisai-cache"));
+    std::fs::create_dir_all(&cache_dir).map_err(|e| {
+        anyhow::anyhow!(
+            "VitisAI cache dir {} could not be created: {e} — without it the provider recompiles \
+             the graph on every start",
+            cache_dir.display()
+        )
+    })?;
+
+    Ok(VitisAiOpts {
+        config_file,
+        cache_dir,
+    })
+}
+
+/// [`vitisai_opts`] with `RYZEN_AI_PATH` read from the environment.
+pub fn vitisai_opts_from_env(
+    config_file: Option<&std::path::Path>,
+    cache_dir: Option<&std::path::Path>,
+    state_dir: &std::path::Path,
+) -> anyhow::Result<VitisAiOpts> {
+    let ryzen = std::env::var_os("RYZEN_AI_PATH").map(std::path::PathBuf::from);
+    vitisai_opts(config_file, cache_dir, state_dir, ryzen.as_deref())
+}
+
 #[cfg(feature = "nli-ort")]
 mod ort_engine {
     // Exactly one ORT linking strategy per build (bundled `download-binaries` vs. runtime
@@ -252,7 +336,10 @@ mod ort_engine {
     use std::sync::{Arc, Mutex};
 
     use ort::execution_providers::ExecutionProviderDispatch;
-    use ort::session::{builder::GraphOptimizationLevel, Session};
+    use ort::session::{
+        builder::{GraphOptimizationLevel, SessionBuilder},
+        Session,
+    };
     use ort::value::Tensor;
     use tokenizers::{
         PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, TruncationStrategy,
@@ -463,6 +550,7 @@ mod ort_engine {
                 eps,
                 mem_limit_mb,
                 intra_threads.unwrap_or(harness::DEFAULT_INTRA_THREADS),
+                None,
             )?;
 
             Ok(Inner {
@@ -512,11 +600,70 @@ mod ort_engine {
     /// Shared by the fail-open [`InProcessNli::build_inner`] and the strict [`probe_gpu_ep`] — the
     /// ONLY difference between the two is whether the caller applied `.error_on_failure()` to the
     /// dispatches it hands in, so both paths build byte-identically otherwise.
+    /// Register the VitisAI execution provider (AMD XDNA2 NPU) on `builder`, by name, through
+    /// ORT's generic provider append. Three other routes lead nowhere, all measured:
+    ///
+    /// - `ort::ep::Vitis` calls `SessionOptionsAppendExecutionProvider_VitisAI`, a symbol AMD's
+    ///   ONNX Runtime 1.30 does not export at all (`objdump -T` finds zero VitisAI symbols).
+    /// - `Environment::register_ep_library` expects a plugin EP, and
+    ///   `libonnxruntime_providers_vitisai.so` carries no `CreateEpFactories` — the call fails on
+    ///   exactly that symbol.
+    /// - [`dispatch_for_gpu_name`] cannot carry it: `ExecutionProviderDispatch::new` is
+    ///   `pub(crate)` in `ort`, so a dispatch is not constructible from outside that crate. That is
+    ///   why [`compiled_gpu_name`] deliberately returns `None` for `"vitisai"` — the registration
+    ///   for this one provider lives here instead, and a reader looking for a missing arm there
+    ///   should look here.
+    fn register_vitisai(
+        builder: &mut SessionBuilder,
+        opts: &crate::VitisAiOpts,
+    ) -> anyhow::Result<()> {
+        use ort::AsPointer;
+        use std::ffi::{CStr, CString};
+
+        let kv = crate::vitisai_kv(opts);
+        let to_c = |s: &str| {
+            CString::new(s).map_err(|_| anyhow::anyhow!("VitisAI option contains a NUL byte: {s}"))
+        };
+        let name = to_c("VitisAI")?;
+        let keys = kv
+            .iter()
+            .map(|(k, _)| to_c(k))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let values = kv
+            .iter()
+            .map(|(_, v)| to_c(v))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let key_ptrs: Vec<*const std::ffi::c_char> = keys.iter().map(|c| c.as_ptr()).collect();
+        let value_ptrs: Vec<*const std::ffi::c_char> = values.iter().map(|c| c.as_ptr()).collect();
+
+        // SAFETY: every pointer points into a `CString` that outlives the call, and the two arrays
+        // have the same length, which is what `num_keys` declares.
+        let status = unsafe {
+            (ort::api().SessionOptionsAppendExecutionProvider)(
+                builder.ptr_mut(),
+                name.as_ptr(),
+                key_ptrs.as_ptr(),
+                value_ptrs.as_ptr(),
+                kv.len(),
+            )
+        };
+        if !status.0.is_null() {
+            // SAFETY: a non-null status is an owned error we must read and then release.
+            let msg = unsafe { CStr::from_ptr((ort::api().GetErrorMessage)(status.0)) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { (ort::api().ReleaseStatus)(status.0) };
+            anyhow::bail!("onnx session VitisAI provider: {msg}");
+        }
+        Ok(())
+    }
+
     fn build_session(
         model_path: &Path,
         eps: Vec<ExecutionProviderDispatch>,
         mem_limit_mb: Option<usize>,
         intra_threads: usize,
+        vitisai: Option<&crate::VitisAiOpts>,
     ) -> anyhow::Result<Session> {
         let mut builder = Session::builder()
             .map_err(|e| anyhow::anyhow!("onnx session builder: {e}"))?
@@ -536,6 +683,12 @@ mod ort_engine {
             builder = builder
                 .with_memory_pattern(false)
                 .map_err(|e| anyhow::anyhow!("onnx session memory pattern: {e}"))?;
+        }
+        // One provider is registered here rather than in the dispatch list above — see
+        // `register_vitisai` for why it cannot be a dispatch. Order matters only in that it must
+        // precede `commit_from_file`, which is where ORT partitions the graph across providers.
+        if let Some(opts) = vitisai {
+            register_vitisai(&mut builder, opts)?;
         }
         builder
             .commit_from_file(model_path)
@@ -578,6 +731,7 @@ mod ort_engine {
             vec![dispatch.error_on_failure()],
             mem_limit_mb,
             harness::DEFAULT_INTRA_THREADS,
+            None,
         )?;
         Ok(Some(name.to_string()))
     }
@@ -774,6 +928,9 @@ mod ort_engine {
                 eps,
                 mem_limit_mb,
                 intra_threads.unwrap_or(harness::DEFAULT_INTRA_THREADS),
+                // The reranker is a separate model and out of scope here: the NPU path is being
+                // brought up for NLI first (see the design's non-goals).
+                None,
             )?;
             let input_names = session
                 .inputs()
@@ -902,6 +1059,7 @@ mod ort_engine {
             vec![dispatch.error_on_failure()],
             mem_limit_mb,
             harness::DEFAULT_INTRA_THREADS,
+            None,
         )?;
         Ok(Some(name.to_string()))
     }
@@ -1241,6 +1399,16 @@ mod ort_engine {
             );
         }
 
+        /// A GUARD, not a red-green cycle: `compiled_gpu_name` has no `vitisai` arm and must not
+        /// grow one. The VitisAI provider cannot be an `ExecutionProviderDispatch` at all
+        /// (`ExecutionProviderDispatch::new` is `pub(crate)` in `ort`), so an arm here would have
+        /// to return a dispatch that cannot be built. `register_vitisai` is where it belongs.
+        #[test]
+        fn compiled_gpu_name_never_claims_vitisai() {
+            assert_eq!(compiled_gpu_name("vitisai"), None);
+            assert!(compiled_gpu_providers(&["vitisai".to_string()]).is_empty());
+        }
+
         #[test]
         fn compiled_gpu_providers_cuda_gated_by_compiled_feature() {
             let input = vec!["cuda".to_string(), "cpu".to_string()];
@@ -1403,6 +1571,85 @@ mod ort_engine {
                 padded[0]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod vitisai_tests {
+    use super::{VitisAiOpts, vitisai_kv, vitisai_opts};
+    use std::path::{Path, PathBuf};
+
+    /// A readable stand-in for `vaip_config.json`; its contents are never parsed by us.
+    fn written_config(dir: &Path) -> PathBuf {
+        let p = dir.join("vaip_config.json");
+        std::fs::write(&p, b"{}").expect("write config");
+        p
+    }
+
+    #[test]
+    fn vitisai_kv_sets_config_and_cache_but_never_cache_key() {
+        // `cache_key` is deliberately absent: the EP derives it from the graph signature, and a
+        // key we pinned ourselves would hand a changed model whatever the old key cached.
+        let opts = VitisAiOpts {
+            config_file: PathBuf::from("/x/vaip_config.json"),
+            cache_dir: PathBuf::from("/y/cache"),
+        };
+        let kv = vitisai_kv(&opts);
+        assert_eq!(
+            kv.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec!["config_file", "cache_dir"]
+        );
+        assert!(!kv.iter().any(|(k, _)| *k == "cache_key"));
+    }
+
+    #[test]
+    fn vitisai_opts_error_names_the_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = vitisai_opts(
+            Some(Path::new("/nope/vaip_config.json")),
+            None,
+            dir.path(),
+            None,
+        )
+        .expect_err("a missing config file is a configuration error, not a CPU fallback")
+        .to_string();
+        assert!(err.contains("vaip_config.json"), "{err}");
+    }
+
+    #[test]
+    fn vitisai_opts_error_names_an_uncreatable_cache_dir() {
+        // Not silent: without a cache the EP recompiles the graph on every start.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = written_config(dir.path());
+        let blocker = dir.path().join("a-file");
+        std::fs::write(&blocker, b"").unwrap();
+        let cache = blocker.join("cache");
+        let err = vitisai_opts(Some(&cfg), Some(&cache), dir.path(), None)
+            .expect_err("a cache dir that cannot be created is an error")
+            .to_string();
+        assert!(err.contains("cache"), "{err}");
+    }
+
+    #[test]
+    fn vitisai_opts_error_names_ryzen_ai_path_when_unset() {
+        // No explicit config and no RYZEN_AI_PATH: a configuration error that names the variable,
+        // never a quiet fall back to CPU.
+        let dir = tempfile::tempdir().unwrap();
+        let err = vitisai_opts(None, None, dir.path(), None)
+            .expect_err("no config and no RYZEN_AI_PATH is an error")
+            .to_string();
+        assert!(err.contains("RYZEN_AI_PATH"), "{err}");
+    }
+
+    #[test]
+    fn vitisai_opts_derives_the_config_from_ryzen_ai_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let voe = dir.path().join("voe-4.0-linux_x86_64");
+        std::fs::create_dir_all(&voe).unwrap();
+        let cfg = written_config(&voe);
+        let opts = vitisai_opts(None, None, dir.path(), Some(dir.path())).expect("derived");
+        assert_eq!(opts.config_file, cfg);
+        assert!(opts.cache_dir.is_dir(), "cache dir is created eagerly");
     }
 }
 
