@@ -35,8 +35,11 @@ pub struct ServeArgs {
     /// Bind address. Default 127.0.0.1:8071 — NOT 8080 (that is the Glossa MCP's own default).
     #[arg(long, env = "GLOSSA_INFER_BIND", default_value = "127.0.0.1:8071")]
     pub bind: String,
-    /// Device: `cpu` | `cuda` | `directml` | `rocm` (default: `cpu`). Naming a GPU device adds an
-    /// automatic CPU fallback (e.g. `--device cuda` runs on the GPU, falling back to CPU).
+    /// Device: `cpu` | `cuda` | `directml` | `rocm` | `vitisai` (default: `cpu`). Naming a GPU
+    /// device adds an automatic CPU fallback (e.g. `--device cuda` runs on the GPU, falling back to
+    /// CPU). `vitisai` is the AMD XDNA2 NPU: it needs an explicit `--cache-dir` (or
+    /// `GLOSSA_VERIFY_NLI_VITISAI_CACHE`) for its compiled subgraphs, and takes neither `--gpu-id`
+    /// nor `--gpu-mem-mb`.
     #[arg(long = "device")]
     pub device: Option<String>,
     /// GPU device id the provider binds to.
