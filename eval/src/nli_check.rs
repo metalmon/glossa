@@ -265,7 +265,10 @@ impl NliOverrides {
     /// Fold the overrides into an already-resolved config, so the rest of the command reads one
     /// config and cannot forget a flag. `--endpoint` and `--model-dir` also decide the scorer,
     /// because asking to probe one is asking for that path rather than whatever the file says.
-    fn apply(self, cfg: &mut VerifyConfig) {
+    fn apply(self, cfg: &mut VerifyConfig) -> Result<()> {
+        // Read before the fields move: the refusal below weighs what the CLI asked for against the
+        // device that actually ends up selected.
+        let (cli_gpu_id, cli_gpu_mem_mb) = (self.gpu_id, self.gpu_mem_mb);
         if let Some(d) = self.model_dir {
             cfg.model_dir = Some(d);
             cfg.scorer = Some("in_process".to_string());
@@ -298,6 +301,14 @@ impl NliOverrides {
         if self.api_key.is_some() {
             cfg.api_key = self.api_key;
         }
+        // Hard refusal at the CLI, where a human typed the flag. The resolver only warns and drops
+        // (it is fail-open by construction), but a flag you passed and we ignored reads exactly
+        // like a flag we honored — so here it is an error. Config-sourced knobs are already gone
+        // by this point, so this never fires twice for the same value.
+        if let Some(device) = cfg.execution_providers.first() {
+            glossa::config_util::reject_device_options(device, cli_gpu_id, cli_gpu_mem_mb)?;
+        }
+        Ok(())
     }
 }
 
@@ -307,7 +318,7 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
     let kbx_paths = crate::workspace::resolve(path);
     let glossa_dir = crate::workspace::glossa_dir(&kbx_paths.root);
     let mut cfg = VerifyConfig::resolve(&glossa_dir);
-    overrides.apply(&mut cfg);
+    overrides.apply(&mut cfg)?;
     let cfg = cfg;
 
     let mode = match cfg.mode {
@@ -649,7 +660,7 @@ pub fn nli_fit(
     let kbx_paths = crate::workspace::resolve(path);
     let glossa_dir = crate::workspace::glossa_dir(&kbx_paths.root);
     let mut cfg = VerifyConfig::resolve(&glossa_dir);
-    overrides.apply(&mut cfg);
+    overrides.apply(&mut cfg)?;
     let cfg = cfg;
     let rerank = glossa::retrieve::config::RerankConfig::resolve(&glossa_dir);
 
@@ -913,6 +924,36 @@ pub fn write_nli_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_refuses_the_gpu_knobs_vitisai_cannot_honor() {
+        // Both inputs come from the overrides themselves, so the resolved config — and therefore
+        // the environment — cannot change the outcome.
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+
+        let mut cfg = VerifyConfig::resolve(&g);
+        let err = NliOverrides {
+            device: Some("vitisai".to_string()),
+            gpu_id: Some(0),
+            ..Default::default()
+        }
+        .apply(&mut cfg)
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("gpu_id"), "{err}");
+
+        let mut cfg = VerifyConfig::resolve(&g);
+        assert!(
+            NliOverrides {
+                device: Some("vitisai".to_string()),
+                ..Default::default()
+            }
+            .apply(&mut cfg)
+            .is_ok()
+        );
+    }
 
     fn ready_facts() -> NliFacts {
         NliFacts {

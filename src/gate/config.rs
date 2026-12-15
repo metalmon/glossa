@@ -250,6 +250,26 @@ impl VerifyConfig {
             }),
             nli_thresholds_defaulted: false,
         };
+        // `vitisai` takes neither a device id nor a memory cap: the VitisAI EP binds the one NPU
+        // and is configured by a config file plus a cache directory. Carrying these through would
+        // look, from the engine's side, exactly like honoring them, so they are dropped here and
+        // said out loud. This resolver stays fail-open by construction (see its doc comment) —
+        // the hard refusal lives at the CLI, where a human typed the flag.
+        if cfg
+            .execution_providers
+            .first()
+            .is_some_and(|p| p == "vitisai")
+        {
+            if let Some(id) = cfg.execution_provider_device.take() {
+                tracing::warn!(gpu_id = id, "device = vitisai takes no gpu_id; ignoring it");
+            }
+            if let Some(mb) = cfg.execution_provider_mem_limit_mb.take() {
+                tracing::warn!(
+                    gpu_mem_mb = mb,
+                    "device = vitisai takes no gpu_mem_mb; ignoring it"
+                );
+            }
+        }
         // A corpus that asks for NLI but has never been calibrated gets the conservative defaults
         // rather than silence. Without this, `is_nli_ready` was false, the scorer was never
         // called, and `mode = "nli"` ran plain AC while reporting itself as configured. `mode = Ac`
@@ -632,6 +652,33 @@ mod tests {
         );
         assert_eq!(c.execution_provider_device, Some(1));
         assert_eq!(c.execution_provider_mem_limit_mb, Some(512));
+    }
+
+    #[test]
+    fn vitisai_drops_the_gpu_knobs_it_cannot_honor() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("GLOSSA_VERIFY_NLI_DEVICE");
+        std::env::remove_var("GLOSSA_VERIFY_NLI_GPU_ID");
+        std::env::remove_var("GLOSSA_VERIFY_NLI_GPU_MEM_MB");
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(
+            g.join("ontology.toml"),
+            "[verify.nli]\nscorer=\"in_process\"\nmodel_dir=\"/x\"\ndevice=\"vitisai\"\ngpu_id=1\ngpu_mem_mb=512\n",
+        )
+        .unwrap();
+        let c = VerifyConfig::resolve(&g);
+        assert_eq!(
+            c.execution_providers,
+            vec!["vitisai".to_string(), "cpu".to_string()]
+        );
+        // The VitisAI EP binds the one NPU and exposes no memory cap: carrying these through
+        // would look, from the engine's side, exactly like honoring them.
+        assert_eq!(c.execution_provider_device, None);
+        assert_eq!(c.execution_provider_mem_limit_mb, None);
     }
 
     #[test]
