@@ -103,9 +103,9 @@ mod engine {
         rerank_batch_tokens: Option<usize>,
         fit: bool,
         fit_max_rows: usize,
-        /// Resolved once at build time so `warm` never re-reads the environment — see
-        /// [`vitisai_cache_from`].
-        vitisai_cache: PathBuf,
+        /// Resolved once at build time so `warm` never re-reads the environment, and `None`
+        /// whenever the NPU was not asked for — see [`vitisai_cache_from`].
+        vitisai_cache: Option<PathBuf>,
     }
 
     /// Resolve model dirs (downloading a variant if only a repo is given) and return a
@@ -127,6 +127,17 @@ mod engine {
             &cache,
             "rerank",
         )?;
+        let providers = glossa::config_util::expand_device(args.device.as_deref());
+        // Resolved here, not in `warm`, so a server asked for the NPU without a safe cache
+        // location fails before it binds a socket rather than at first load.
+        let vitisai_cache = if providers.iter().any(|p| p == "vitisai") {
+            Some(vitisai_cache_from(
+                std::env::var("GLOSSA_VERIFY_NLI_VITISAI_CACHE").ok(),
+                args.cache_dir.as_deref(),
+            )?)
+        } else {
+            None
+        };
         if nli_dir.is_none() && rerank_dir.is_none() {
             bail!("no model given: pass --nli-model-dir/--nli-repo and/or --rerank-model-dir/--rerank-repo");
         }
@@ -147,17 +158,14 @@ mod engine {
             nli_dir,
             rerank_dir,
             entail_index: args.entail_index,
-            providers: glossa::config_util::expand_device(args.device.as_deref()),
+            providers,
             gpu_id: args.gpu_id,
             gpu_mem_mb: args.gpu_mem_mb,
             nli_batch_tokens: args.nli_batch_tokens,
             rerank_batch_tokens: args.rerank_batch_tokens,
             fit: args.fit,
             fit_max_rows: args.fit_max_rows,
-            vitisai_cache: vitisai_cache_from(
-                std::env::var("GLOSSA_VERIFY_NLI_VITISAI_CACHE").ok(),
-                &cache,
-            ),
+            vitisai_cache,
         })
     }
 
@@ -184,10 +192,9 @@ mod engine {
                 // The VitisAI provider needs AMD's config and a cache directory before any session
                 // exists. Unlike the serving path in `glossa::gate`, kbi has no corpus state dir to
                 // put the cache in — see `vitisai_cache_from`.
-                let vitisai = if self.providers.iter().any(|p| p == "vitisai") {
-                    Some(vitisai_opts_from_env(None, &self.vitisai_cache)?)
-                } else {
-                    None
+                let vitisai = match &self.vitisai_cache {
+                    Some(cache) => Some(vitisai_opts_from_env(None, cache)?),
+                    None => None,
                 };
                 let ep = probe_gpu_ep(
                     d,
@@ -392,16 +399,28 @@ mod engine {
 
 /// Where `kbi` keeps VitisAI's compiled subgraphs: `GLOSSA_VERIFY_NLI_VITISAI_CACHE` when set — in
 /// a container that is how an operator keeps the cache outside the image — else a subdirectory of
-/// the server's own cache dir, the one that already holds the downloaded model weights.
+/// an EXPLICIT `--cache-dir`.
 ///
-/// Deliberately NOT a fixed name in the shared temp dir. These are compiled artifacts handed to the
-/// NPU, and on a multi-user host a world-writable `/tmp/<fixed name>` lets anyone pre-create it as
-/// a symlink or pre-seed its contents. The server's cache dir is already the trusted location for
-/// model weights, so it is the right one for what is compiled from them.
-fn vitisai_cache_from(env: Option<String>, server_cache_dir: &Path) -> PathBuf {
-    env.filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| server_cache_dir.join("vitisai-cache"))
+/// There is deliberately no third fallback. `--cache-dir`'s own default is a fixed name under
+/// `temp_dir()`, and on a multi-user host any other user can pre-create that path as a symlink or
+/// pre-seed its contents; what this directory holds is compiled artifacts handed to the NPU. So a
+/// server asked for `device = vitisai` without an explicit location refuses to start instead of
+/// inheriting that default quietly.
+// Unused on the `none` row: `mod engine`, its only caller, needs an engine compiled in.
+#[allow(dead_code)]
+fn vitisai_cache_from(env: Option<String>, explicit_cache_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = env.filter(|s| !s.trim().is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    match explicit_cache_dir {
+        Some(d) => Ok(d.join("vitisai-cache")),
+        None => bail!(
+            "device = \"vitisai\" needs an explicit cache location: pass --cache-dir or set \
+             GLOSSA_VERIFY_NLI_VITISAI_CACHE. The default cache dir is a fixed path under the \
+             shared temp dir, which another user on this host can pre-create or pre-seed, and \
+             this directory holds compiled artifacts handed to the NPU."
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -409,19 +428,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vitisai_cache_prefers_the_env_var_over_the_server_cache_dir() {
-        let server_cache = Path::new("/var/lib/kbi");
+    fn vitisai_cache_takes_the_env_var_or_an_explicit_cache_dir() {
         assert_eq!(
-            vitisai_cache_from(Some("/mnt/cache".to_string()), server_cache),
+            vitisai_cache_from(
+                Some("/mnt/cache".to_string()),
+                Some(Path::new("/var/lib/kbi"))
+            )
+            .unwrap(),
             PathBuf::from("/mnt/cache")
         );
-        // NOT a fixed name in the shared temp dir: compiled subgraphs are artifacts loaded into
-        // the NPU, and a world-writable /tmp/<fixed name> lets another user pre-seed or symlink
-        // them. kbi's own cache dir already holds the model weights, so it is the trusted place.
         assert_eq!(
-            vitisai_cache_from(None, server_cache),
-            server_cache.join("vitisai-cache")
+            vitisai_cache_from(None, Some(Path::new("/var/lib/kbi"))).unwrap(),
+            PathBuf::from("/var/lib/kbi/vitisai-cache")
         );
+    }
+
+    #[test]
+    fn vitisai_cache_refuses_to_default_into_the_shared_temp_dir() {
+        // `--cache-dir`'s own default is a fixed name under temp_dir(), which any other user on
+        // the host can pre-create as a symlink or pre-seed. These are artifacts handed to the NPU,
+        // so the server refuses to start rather than inherit that default silently.
+        let err = vitisai_cache_from(None, None).unwrap_err().to_string();
+        assert!(err.contains("--cache-dir"), "{err}");
+        assert!(err.contains("GLOSSA_VERIFY_NLI_VITISAI_CACHE"), "{err}");
     }
 
     #[test]
