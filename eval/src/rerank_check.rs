@@ -52,6 +52,7 @@ fn engine_label() -> &'static str {
     feature = "nli-cpu",
     feature = "nli-cuda",
     feature = "nli-rocm",
+    feature = "nli-vitisai",
     feature = "nli-burn",
     feature = "nli-burn-cpu",
 ))]
@@ -158,6 +159,7 @@ pub fn rerank_check(
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
     ))]
     {
         // `--device` is a single value with auto-CPU fallback; expand to the provider list the
@@ -269,6 +271,7 @@ pub fn rerank_check(
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
         feature = "nli-burn-cpu",
     )))]
@@ -334,6 +337,7 @@ pub fn rerank_fit(opts: &FitOpts) -> Result<()> {
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
     ))]
     {
@@ -418,6 +422,7 @@ pub fn rerank_fit(opts: &FitOpts) -> Result<()> {
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
     )))]
     {

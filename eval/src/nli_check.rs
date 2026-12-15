@@ -148,6 +148,56 @@ pub fn nli_verdict(f: &NliFacts) -> (bool, String) {
     }
 }
 
+/// Where the amdxdna driver publishes the NPU's own facts. `fw_version` and `vbnv` (the device
+/// name, e.g. `NPU Strix Halo`) both live here — measured on the prod machine, so no vendor tool
+/// is needed to read them.
+const NPU_SYSFS: &str = "/sys/class/accel/accel0/device";
+
+/// The NPU firmware version, or `None` when there is no NPU (or no driver bound to one).
+///
+/// Reported because a stale firmware is the one failure this whole path hides best: on 1.0.0.166
+/// the provider registered, the session built, the command went to the NPU and never came back —
+/// and `dmesg` said nothing at all. A version in the report is what turns that day into a minute.
+fn npu_firmware(sysfs_device_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(sysfs_device_dir.join("fw_version")).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// The `ep_active` line for one requested device. Pure, so the wording is pinned by tests rather
+/// than by reading a report.
+///
+/// `vitisai` gets its own three states because the generic ones lie about it: the VitisAI provider
+/// is never in the dispatch list (see `glossa_nli`'s `compiled_gpu_name`), so a build without the
+/// feature, or a registration that failed, both come out of the probe as "nothing to probe" — which
+/// renders as plain CPU and is indistinguishable from a CPU-only deployment. That is exactly the
+/// silence `kbx nli check` exists to break.
+///
+/// `registered` means the provider was appended and the session built. It is NOT proof that any
+/// subgraph landed on the NPU: only ORT's own INFO line (`Actually running on NPU <n>`) says how
+/// many did, and the probe cannot see it, so the label points the operator there instead of
+/// claiming more than it knows.
+// Unused on the `none` row, which compiles no engine and has no provider to report. Deliberately
+// an allow rather than a fourth copy of the per-engine feature list: those lists are exactly how
+// `nli-vitisai` came to be missing from the report in the first place.
+#[allow(dead_code)]
+fn ep_active_label(device: &str, compiled: bool, registered: bool) -> String {
+    if device != "vitisai" {
+        return format!("{device} (initialized)");
+    }
+    match (compiled, registered) {
+        (false, _) => "cpu (vitisai requested but not compiled in — rebuild with --features \
+                       nli-vitisai)"
+            .to_string(),
+        (true, false) => {
+            "cpu (vitisai requested, provider failed to register — see the error above)".to_string()
+        }
+        (true, true) => "vitisai (registered; ORT's \"Actually running on NPU <n>\" log line says \
+                         how many subgraphs landed on the NPU)"
+            .to_string(),
+    }
+}
+
 /// Whether `dir` holds the model weights THIS engine needs: the burn engine loads a
 /// `.safetensors` file (Plan 4), the ORT engine loads `model.onnx`. `tokenizer.json` is checked
 /// separately by the caller (both engines need it).
@@ -424,6 +474,7 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
             feature = "nli-directml",
             feature = "nli-coreml",
             feature = "nli-rocm",
+            feature = "nli-vitisai",
             feature = "nli-burn",
             feature = "nli-burn-cpu",
         )),
@@ -454,6 +505,7 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
         feature = "nli-burn-cpu",
     ))]
@@ -488,27 +540,42 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
             } else {
                 None
             };
-            match glossa_nli::probe_gpu_ep(
+            let probed = glossa_nli::probe_gpu_ep(
                 md,
                 cfg.entail_index,
                 &cfg.execution_providers,
                 cfg.execution_provider_device,
                 cfg.execution_provider_mem_limit_mb,
                 vitisai.as_ref(),
-            ) {
-                Ok(Some(ep)) => format!("{ep} (initialized)"),
-                Ok(None) => "cpu (no GPU EP configured)".to_string(),
-                Err(e) => {
-                    // On failure the probe can't return the EP name, so label it from the
-                    // requested provider list (first non-cpu entry) to match "cuda REQUESTED
-                    // but FAILED".
-                    let requested = cfg
-                        .execution_providers
-                        .iter()
-                        .find(|p| p.as_str() != "cpu")
-                        .map(String::as_str)
-                        .unwrap_or("gpu");
-                    format!("{requested} REQUESTED but FAILED to init -> running on CPU: {e}")
+            );
+            // `vitisai` never reaches the generic arms honestly: it is not in the dispatch list, so
+            // a build without the feature comes back as `Ok(None)` and would render as plain CPU.
+            if cfg
+                .execution_providers
+                .first()
+                .is_some_and(|p| p == "vitisai")
+            {
+                ep_active_label(
+                    "vitisai",
+                    cfg!(feature = "nli-vitisai"),
+                    matches!(probed, Ok(Some(_))),
+                )
+            } else {
+                match probed {
+                    Ok(Some(ep)) => format!("{ep} (initialized)"),
+                    Ok(None) => "cpu (no GPU EP configured)".to_string(),
+                    Err(e) => {
+                        // On failure the probe can't return the EP name, so label it from the
+                        // requested provider list (first non-cpu entry) to match "cuda REQUESTED
+                        // but FAILED".
+                        let requested = cfg
+                            .execution_providers
+                            .iter()
+                            .find(|p| p.as_str() != "cpu")
+                            .map(String::as_str)
+                            .unwrap_or("gpu");
+                        format!("{requested} REQUESTED but FAILED to init -> running on CPU: {e}")
+                    }
                 }
             }
         });
@@ -536,6 +603,10 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
                 "ort_dylib_path": dylib_path.as_ref().map(|p| p.display().to_string()),
                 "ort_dylib_exists": facts.dylib_set,
                 "ep_active": ep_active,
+                // `null` on every machine without an NPU, which is most of them. Present because
+                // the Volt installer gates acceptance on this command, and a stale NPU firmware
+                // fails in a way nothing else in the report can see (see `npu_firmware`).
+                "npu_firmware": npu_firmware(Path::new(NPU_SYSFS)),
                 "sanity": match &facts.probe {
                     Probe::Ran { .. } => "ran",
                     Probe::Errored(_) => "errored",
@@ -586,6 +657,15 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
     }
     if let Some(mb) = cfg.execution_provider_mem_limit_mb {
         println!("gpu_mem_mb     = {mb} MB");
+    }
+    // The JSON has carried `ep_active` all along and the human block did not, which left the one
+    // reader who cannot grep — a person running this on a customer machine — without the line that
+    // says whether the accelerator is actually in play.
+    if let Some(ep) = &ep_active {
+        println!("ep_active      = {ep}");
+    }
+    if let Some(fw) = npu_firmware(Path::new(NPU_SYSFS)) {
+        println!("npu_firmware   = {fw}");
     }
     println!(
         "ORT_DYLIB_PATH = {}",
@@ -686,6 +766,7 @@ pub fn nli_fit(
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
     ))]
     {
@@ -805,6 +886,7 @@ pub fn nli_fit(
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
     )))]
     {
@@ -950,6 +1032,48 @@ pub fn write_nli_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npu_firmware_reads_the_driver_sysfs_entry() {
+        // Measured on the prod machine: the amdxdna driver publishes
+        // /sys/class/accel/accel0/device/fw_version (1.1.2.65 there) and `vbnv` beside it, so the
+        // version needs no vendor tool. It is reported because a stale firmware is exactly what
+        // cost a day of the spike: the NPU accepted the command and never returned, and dmesg said
+        // nothing at all.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(npu_firmware(dir.path()), None);
+        std::fs::write(dir.path().join("fw_version"), b"1.1.2.65\n").unwrap();
+        assert_eq!(npu_firmware(dir.path()).as_deref(), Some("1.1.2.65"));
+    }
+
+    #[test]
+    fn ep_active_says_vitisai_is_not_compiled_in_rather_than_plain_cpu() {
+        let s = ep_active_label(
+            "vitisai", /*compiled=*/ false, /*registered=*/ false,
+        );
+        assert!(s.contains("vitisai"), "{s}");
+        assert!(s.contains("not compiled in"), "{s}");
+        assert_ne!(s, "cpu");
+        assert_ne!(s, "cpu (no GPU EP configured)");
+    }
+
+    #[test]
+    fn ep_active_distinguishes_a_failed_registration_from_a_live_provider() {
+        let failed = ep_active_label("vitisai", true, false);
+        assert!(failed.contains("failed to register"), "{failed}");
+        assert!(failed.starts_with("cpu"), "{failed}");
+
+        let live = ep_active_label("vitisai", true, true);
+        assert!(live.starts_with("vitisai"), "{live}");
+        // Registration is not proof that a subgraph landed on the NPU: only ORT's own INFO line
+        // says how many did, so the label points there instead of overclaiming.
+        assert!(live.contains("Actually running on NPU"), "{live}");
+    }
+
+    #[test]
+    fn ep_active_label_leaves_other_devices_to_the_existing_wording() {
+        assert_eq!(ep_active_label("cuda", true, true), "cuda (initialized)");
+    }
 
     #[test]
     fn cli_refuses_the_gpu_knobs_vitisai_cannot_honor() {

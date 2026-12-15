@@ -356,7 +356,8 @@ fn main() {
         feature = "nli-coreml",
         feature = "nli-cpu",
         feature = "nli-cuda",
-        feature = "nli-rocm"
+        feature = "nli-rocm",
+        feature = "nli-vitisai"
     )
 ))]
 mod tests {
