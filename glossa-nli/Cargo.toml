@@ -57,6 +57,13 @@ nli-directml = ["nli-ort-bundled", "ort/directml"]   # Windows all-vendor; works
 nli-coreml   = ["nli-ort-bundled", "ort/coreml"]     # macOS; self-contained
 nli-cuda     = ["nli-ort-dynamic", "ort/cuda"]       # NVIDIA; load-dynamic + runtime
 nli-rocm     = ["nli-ort-dynamic", "ort/rocm"]       # AMD/Linux; load-dynamic + runtime
+# AMD XDNA2 NPU (Ryzen AI). `load-dynamic` for the same reason as cuda/rocm and one more: the
+# runtime is the VENDOR's — AMD's own ONNX Runtime 1.30 out of the Ryzen AI package, pointed at by
+# ORT_DYLIB_PATH. No `ort/vitis`: that feature unlocks `ort::ep::Vitis`, which calls
+# `SessionOptionsAppendExecutionProvider_VitisAI` — a symbol ORT 1.30 does not export at all
+# (measured: `objdump -T` finds zero VitisAI symbols in libonnxruntime.so.1.30.0). We register the
+# provider by name through the generic append instead, which needs no feature.
+nli-vitisai  = ["nli-ort-dynamic"]                   # AMD NPU/Linux; load-dynamic + vendor runtime
 
 [dependencies]
 anyhow = "1"
