@@ -237,6 +237,7 @@ mod tests {
         let cfg = VerifyConfig {
             enabled: true,
             rare_df_frac: 0.5,
+            vitisai_cache: std::path::PathBuf::from("/nonexistent/vitisai-cache"),
             min_answer_tokens: 10,
             threshold_single: Some(0.8),
             threshold_multi: Some(0.9),
@@ -296,6 +297,7 @@ mod tests {
             enabled: true,
             rare_df_frac: 0.03,
             min_answer_tokens: 1,
+            vitisai_cache: std::path::PathBuf::from("/nonexistent/vitisai-cache"),
             threshold_single: Some(ac_thr),
             threshold_multi: Some(ac_thr),
             mode,
@@ -328,6 +330,7 @@ mod tests {
             enabled: true,
             rare_df_frac: 0.03,
             min_answer_tokens: 1,
+            vitisai_cache: std::path::PathBuf::from("/nonexistent/vitisai-cache"),
             threshold_single: Some(0.3),
             threshold_multi: Some(0.3),
             mode: crate::gate::config::VerifyMode::Combined,
