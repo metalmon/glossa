@@ -191,7 +191,9 @@ enabled here and has a calibrated threshold.
 > **`device = "vitisai"` — the AMD XDNA2 NPU (Ryzen AI).** Ships in the `rocm` archive, which
 > bundles no runtime: point `ORT_DYLIB_PATH` at AMD's own `libonnxruntime.so` from the Ryzen AI
 > package and let `RYZEN_AI_PATH` be set (the package's `/etc/profile.d/ryzen-ai-runtime.sh` does
-> it), which is where `vaip_config.json` is found. Linux only.
+> it), which is where `vaip_config.json` is found — or name that file directly with
+> `GLOSSA_VERIFY_NLI_VITISAI_CONFIG`, which is the way out if a future Ryzen AI release moves the
+> `voe-4.0-linux_x86_64` directory the derived path contains. Linux only.
 >
 > Four things are required and three of them fail quietly:
 >
