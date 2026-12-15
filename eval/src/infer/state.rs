@@ -103,6 +103,9 @@ mod engine {
         rerank_batch_tokens: Option<usize>,
         fit: bool,
         fit_max_rows: usize,
+        /// Resolved once at build time so `warm` never re-reads the environment — see
+        /// [`vitisai_cache_from`].
+        vitisai_cache: PathBuf,
     }
 
     /// Resolve model dirs (downloading a variant if only a repo is given) and return a
@@ -151,6 +154,10 @@ mod engine {
             rerank_batch_tokens: args.rerank_batch_tokens,
             fit: args.fit,
             fit_max_rows: args.fit_max_rows,
+            vitisai_cache: vitisai_cache_from(
+                std::env::var("GLOSSA_VERIFY_NLI_VITISAI_CACHE").ok(),
+                &cache,
+            ),
         })
     }
 
@@ -178,10 +185,7 @@ mod engine {
                 // exists. Unlike the serving path in `glossa::gate`, kbi has no corpus state dir to
                 // put the cache in — see `vitisai_cache_from`.
                 let vitisai = if self.providers.iter().any(|p| p == "vitisai") {
-                    Some(vitisai_opts_from_env(
-                        None,
-                        &vitisai_cache_from(std::env::var("GLOSSA_VERIFY_NLI_VITISAI_CACHE").ok()),
-                    )?)
+                    Some(vitisai_opts_from_env(None, &self.vitisai_cache)?)
                 } else {
                     None
                 };
@@ -386,15 +390,18 @@ mod engine {
     }
 }
 
-/// Where `kbi` keeps VitisAI's compiled subgraphs. The server has no corpus state directory, and
-/// the model directory is shared and may be read-only, so the default is a stable spot in the
-/// system temp dir: losing it costs one recompile at the next start and nothing else.
-/// `GLOSSA_VERIFY_NLI_VITISAI_CACHE` overrides it — in a container that is how an operator keeps
-/// the cache outside the image.
-fn vitisai_cache_from(env: Option<String>) -> PathBuf {
+/// Where `kbi` keeps VitisAI's compiled subgraphs: `GLOSSA_VERIFY_NLI_VITISAI_CACHE` when set — in
+/// a container that is how an operator keeps the cache outside the image — else a subdirectory of
+/// the server's own cache dir, the one that already holds the downloaded model weights.
+///
+/// Deliberately NOT a fixed name in the shared temp dir. These are compiled artifacts handed to the
+/// NPU, and on a multi-user host a world-writable `/tmp/<fixed name>` lets anyone pre-create it as
+/// a symlink or pre-seed its contents. The server's cache dir is already the trusted location for
+/// model weights, so it is the right one for what is compiled from them.
+fn vitisai_cache_from(env: Option<String>, server_cache_dir: &Path) -> PathBuf {
     env.filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("glossa-vitisai-cache"))
+        .unwrap_or_else(|| server_cache_dir.join("vitisai-cache"))
 }
 
 #[cfg(test)]
@@ -402,16 +409,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vitisai_cache_prefers_the_env_var_over_the_temp_default() {
+    fn vitisai_cache_prefers_the_env_var_over_the_server_cache_dir() {
+        let server_cache = Path::new("/var/lib/kbi");
         assert_eq!(
-            vitisai_cache_from(Some("/mnt/cache".to_string())),
+            vitisai_cache_from(Some("/mnt/cache".to_string()), server_cache),
             PathBuf::from("/mnt/cache")
         );
-        // kbi has no corpus state dir, and the model dir is shared and may be read-only — so the
-        // default is a stable spot in temp. Losing it costs one recompile, nothing else.
-        let d = vitisai_cache_from(None);
-        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
-        assert!(d.ends_with("glossa-vitisai-cache"), "{}", d.display());
+        // NOT a fixed name in the shared temp dir: compiled subgraphs are artifacts loaded into
+        // the NPU, and a world-writable /tmp/<fixed name> lets another user pre-seed or symlink
+        // them. kbi's own cache dir already holds the model weights, so it is the trusted place.
+        assert_eq!(
+            vitisai_cache_from(None, server_cache),
+            server_cache.join("vitisai-cache")
+        );
     }
 
     #[test]
