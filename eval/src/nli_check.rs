@@ -181,7 +181,7 @@ fn npu_firmware(sysfs_device_dir: &Path) -> Option<String> {
 // an allow rather than a fourth copy of the per-engine feature list: those lists are exactly how
 // `nli-vitisai` came to be missing from the report in the first place.
 #[allow(dead_code)]
-fn ep_active_label(device: &str, compiled: bool, registered: bool) -> String {
+fn ep_active_label(device: &str, compiled: bool, registered: bool, reason: Option<&str>) -> String {
     if device != "vitisai" {
         return format!("{device} (initialized)");
     }
@@ -189,9 +189,14 @@ fn ep_active_label(device: &str, compiled: bool, registered: bool) -> String {
         (false, _) => "cpu (vitisai requested but not compiled in — rebuild with --features \
                        nli-vitisai)"
             .to_string(),
-        (true, false) => {
-            "cpu (vitisai requested, provider failed to register — see the error above)".to_string()
-        }
+        // The reason is carried IN the line, not left to "see the error above": the three failures
+        // this covers — RYZEN_AI_PATH unset, a missing vaip_config.json, a cache dir that cannot be
+        // used — produce no other output, so a label that points at an error nobody printed is a
+        // dead end for the one person reading it.
+        (true, false) => match reason {
+            Some(why) => format!("cpu (vitisai requested, provider failed to register: {why})"),
+            None => "cpu (vitisai requested, provider failed to register)".to_string(),
+        },
         (true, true) => "vitisai (registered; ORT's \"Actually running on NPU <n>\" log line says \
                          how many subgraphs landed on the NPU)"
             .to_string(),
@@ -528,17 +533,20 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
             // is true instead: the backend is chosen by the feature set, named on the engine line.
             "(n/a — the burn backend selects its own device; see `engine`)".to_string()
         } else {
-            // Resolution failing is not swallowed: `probe_gpu_ep` then reports that the provider
-            // was requested without its options, which the `Err` arm below renders as REQUESTED
-            // but FAILED rather than as plain CPU.
-            let vitisai = if cfg
+            // The resolution error is KEPT, not dropped: it is the only thing that names the
+            // missing variable, path or directory, and the vitisai branch below puts it in the
+            // label. Dropping it left the operator with "see the error above" and no error above.
+            let (vitisai, vitisai_err) = if cfg
                 .execution_providers
                 .first()
                 .is_some_and(|p| p == "vitisai")
             {
-                glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache).ok()
+                match glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache) {
+                    Ok(opts) => (Some(opts), None),
+                    Err(e) => (None, Some(e.to_string())),
+                }
             } else {
-                None
+                (None, None)
             };
             let probed = glossa_nli::probe_gpu_ep(
                 md,
@@ -555,10 +563,16 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
                 .first()
                 .is_some_and(|p| p == "vitisai")
             {
+                // Either failure can be the one that matters: the options never resolved, or the
+                // provider itself refused. Whichever happened, its text goes in the line.
+                let reason = vitisai_err
+                    .clone()
+                    .or_else(|| probed.as_ref().err().map(|e| e.to_string()));
                 ep_active_label(
                     "vitisai",
                     cfg!(feature = "nli-vitisai"),
                     matches!(probed, Ok(Some(_))),
+                    reason.as_deref(),
                 )
             } else {
                 match probed {
@@ -1047,9 +1061,18 @@ mod tests {
     }
 
     #[test]
+    fn ep_active_carries_the_reason_a_registration_failed() {
+        // The three failures behind this label print nothing else, so the line has to hold the
+        // reason itself: RYZEN_AI_PATH unset, a missing vaip_config.json, an unusable cache dir.
+        let s = ep_active_label("vitisai", true, false, Some("RYZEN_AI_PATH is not set"));
+        assert!(s.contains("RYZEN_AI_PATH is not set"), "{s}");
+        assert!(s.contains("failed to register"), "{s}");
+    }
+
+    #[test]
     fn ep_active_says_vitisai_is_not_compiled_in_rather_than_plain_cpu() {
         let s = ep_active_label(
-            "vitisai", /*compiled=*/ false, /*registered=*/ false,
+            "vitisai", /*compiled=*/ false, /*registered=*/ false, None,
         );
         assert!(s.contains("vitisai"), "{s}");
         assert!(s.contains("not compiled in"), "{s}");
@@ -1059,11 +1082,11 @@ mod tests {
 
     #[test]
     fn ep_active_distinguishes_a_failed_registration_from_a_live_provider() {
-        let failed = ep_active_label("vitisai", true, false);
+        let failed = ep_active_label("vitisai", true, false, None);
         assert!(failed.contains("failed to register"), "{failed}");
         assert!(failed.starts_with("cpu"), "{failed}");
 
-        let live = ep_active_label("vitisai", true, true);
+        let live = ep_active_label("vitisai", true, true, None);
         assert!(live.starts_with("vitisai"), "{live}");
         // Registration is not proof that a subgraph landed on the NPU: only ORT's own INFO line
         // says how many did, so the label points there instead of overclaiming.
@@ -1072,7 +1095,10 @@ mod tests {
 
     #[test]
     fn ep_active_label_leaves_other_devices_to_the_existing_wording() {
-        assert_eq!(ep_active_label("cuda", true, true), "cuda (initialized)");
+        assert_eq!(
+            ep_active_label("cuda", true, true, None),
+            "cuda (initialized)"
+        );
     }
 
     #[test]

@@ -220,6 +220,17 @@ pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
         .first()
         .is_some_and(|p| p == "vitisai")
     {
+        // Say which of the two things is missing. Without this, a binary built without the
+        // provider reported whatever came next — typically an unset RYZEN_AI_PATH — and sent the
+        // operator hunting an environment variable for a problem that is the build.
+        if !cfg!(feature = "nli-vitisai") {
+            eprintln!(
+                "[verify.nli] device = \"vitisai\" but this binary was built without the \
+                 `nli-vitisai` feature: the provider cannot be registered, so scoring would run on \
+                 the CPU — falling back to AC-only. Use a build that carries it (the `rocm` row)."
+            );
+            return None;
+        }
         match glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache) {
             Ok(opts) => Some(opts),
             Err(e) => {

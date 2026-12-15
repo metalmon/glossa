@@ -112,6 +112,14 @@ mod engine {
     /// NOT-YET-READY state (empty pools, `ready = false`). The caller binds the socket, then calls
     /// [`ServerState::warm`].
     pub fn build_state(args: &ServeArgs) -> Result<ServerState> {
+        // First, before a model dir is resolved or downloaded: a knob the chosen device cannot
+        // honor is a configuration error, and finding that out after a 400 MB download helps
+        // nobody. `kbx nli check` refuses the same pair at its own CLI boundary.
+        glossa::config_util::reject_device_options(
+            args.device.as_deref().unwrap_or("cpu"),
+            args.gpu_id,
+            args.gpu_mem_mb,
+        )?;
         let cache = args.cache_dir();
         let nli_dir = resolve_model_dir(
             args.nli_model_dir.as_deref(),

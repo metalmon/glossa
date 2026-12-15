@@ -278,8 +278,8 @@ pub fn vitisai_opts(
             let root = ryzen_ai_path.ok_or_else(|| {
                 anyhow::anyhow!(
                     "device = \"vitisai\" needs AMD's vaip_config.json: set RYZEN_AI_PATH (the \
-                     Ryzen AI package sets it from /etc/profile.d/ryzen-ai-runtime.sh) or give an \
-                     explicit config path"
+                     Ryzen AI package sets it from /etc/profile.d/ryzen-ai-runtime.sh), or name \
+                     the file directly with GLOSSA_VERIFY_NLI_VITISAI_CONFIG"
                 )
             })?;
             root.join("voe-4.0-linux_x86_64").join("vaip_config.json")
@@ -293,6 +293,53 @@ pub fn vitisai_opts(
     }
 
     let cache_dir = cache_dir.to_path_buf();
+    // What lands in here is compiled and then handed to the NPU, so the directory itself is part
+    // of the trust boundary. Two checks, both cheap and dependency-free:
+    //
+    // - a symlink is refused outright (`symlink_metadata`, which does not follow it): on a shared
+    //   host, a pre-created link aims our writes somewhere else and our reads at someone's
+    //   contents;
+    // - a directory any group or other can write is refused for the same reason.
+    //
+    // Ownership is NOT verified — reading the current uid needs libc, which this crate does not
+    // depend on. Callers that can be asked for an explicit location do ask (see `kbi`).
+    match std::fs::symlink_metadata(&cache_dir) {
+        Ok(md) if md.file_type().is_symlink() => anyhow::bail!(
+            "VitisAI cache dir {} is a symlink; refusing to use it (it holds compiled artifacts \
+             handed to the NPU)",
+            cache_dir.display()
+        ),
+        #[cfg(unix)]
+        Ok(md) if md.is_dir() => {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = md.permissions().mode();
+            if mode & 0o022 != 0 {
+                anyhow::bail!(
+                    "VitisAI cache dir {} is group- or world-writable (mode {:o}); refusing to use \
+                     it (it holds compiled artifacts handed to the NPU)",
+                    cache_dir.display(),
+                    mode & 0o777
+                );
+            }
+        }
+        _ => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache_dir)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "VitisAI cache dir {} could not be created: {e} — without it the provider \
+                     recompiles the graph on every start",
+                    cache_dir.display()
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(&cache_dir).map_err(|e| {
         anyhow::anyhow!(
             "VitisAI cache dir {} could not be created: {e} — without it the provider recompiles \
@@ -307,13 +354,26 @@ pub fn vitisai_opts(
     })
 }
 
-/// [`vitisai_opts`] with `RYZEN_AI_PATH` read from the environment.
+/// [`vitisai_opts`] with the environment read: `RYZEN_AI_PATH` for the installation root, and
+/// `GLOSSA_VERIFY_NLI_VITISAI_CONFIG` for an explicit `vaip_config.json` when a caller passes none.
+///
+/// That second variable exists because the error says "or give an explicit config path", and a
+/// promise with nothing behind it is worse than no promise: the derived path hardcodes
+/// `voe-4.0-linux_x86_64`, which is a Ryzen AI version number, and an operator on the next layout
+/// needs a way out that does not involve waiting for us.
 pub fn vitisai_opts_from_env(
     config_file: Option<&std::path::Path>,
     cache_dir: &std::path::Path,
 ) -> anyhow::Result<VitisAiOpts> {
+    let from_env = std::env::var_os("GLOSSA_VERIFY_NLI_VITISAI_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let ryzen = std::env::var_os("RYZEN_AI_PATH").map(std::path::PathBuf::from);
-    vitisai_opts(config_file, cache_dir, ryzen.as_deref())
+    vitisai_opts(
+        config_file.or(from_env.as_deref()),
+        cache_dir,
+        ryzen.as_deref(),
+    )
 }
 
 #[cfg(feature = "nli-ort")]
@@ -504,6 +564,7 @@ mod ort_engine {
                     mem_limit_mb,
                     batch_tokens,
                     intra_threads,
+                    vitisai,
                 )?);
                 // Inside the build closure, so validation happens BEFORE the entry is visible.
                 // Publishing first and validating after leaves a session that cannot run its own
@@ -554,6 +615,11 @@ mod ort_engine {
             })
         }
 
+        // `vitisai` is threaded all the way down to `build_session`, NOT dropped here. It was
+        // dropped here once: `load` took it, put it in the cache key, and handed `build_inner` the
+        // six arguments it used to take — so every served query scored on CPU while `kbx nli check`
+        // (which builds its own session in `probe_gpu_ep`) reported the provider as registered.
+        #[allow(clippy::too_many_arguments)]
         fn build_inner(
             model_dir: &Path,
             providers: &[String],
@@ -561,6 +627,7 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<Inner> {
             let tokenizer_path = model_dir.join("tokenizer.json");
             let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
@@ -582,7 +649,7 @@ mod ort_engine {
                 eps,
                 mem_limit_mb,
                 intra_threads.unwrap_or(harness::DEFAULT_INTRA_THREADS),
-                None,
+                vitisai,
             )?;
 
             Ok(Inner {
@@ -1721,6 +1788,38 @@ mod vitisai_tests {
             .expect_err("no config and no RYZEN_AI_PATH is an error")
             .to_string();
         assert!(err.contains("RYZEN_AI_PATH"), "{err}");
+    }
+
+    /// Unix only: creating a symlink needs privileges on Windows, so CI (ubuntu) is this test's
+    /// arbiter, not a developer machine.
+    #[cfg(unix)]
+    #[test]
+    fn vitisai_opts_refuses_a_symlinked_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = written_config(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = dir.path().join("cache-link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let err = vitisai_opts(Some(&cfg), &link, None)
+            .expect_err("a symlinked cache dir aims our writes at someone else's directory")
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vitisai_opts_refuses_a_world_writable_cache_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = written_config(dir.path());
+        let cache = dir.path().join("loose");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = vitisai_opts(Some(&cfg), &cache, None)
+            .expect_err("anyone could pre-seed a world-writable cache")
+            .to_string();
+        assert!(err.contains("world-writable"), "{err}");
     }
 
     #[test]

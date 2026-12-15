@@ -364,6 +364,31 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// `kbx nli check` refuses these knobs with `device = vitisai`; so must the server, and before
+    /// it resolves a model dir — the refusal is a configuration error, not something to discover
+    /// after a download.
+    #[test]
+    fn serve_refuses_the_gpu_knobs_vitisai_cannot_honor() {
+        let cli = Cli::try_parse_from([
+            "kbi",
+            "--device",
+            "vitisai",
+            "--gpu-id",
+            "0",
+            "--nli-model-dir",
+            "/nonexistent",
+        ])
+        .unwrap();
+        let err = match kb_eval::infer::state::build_state(&cli.serve) {
+            Err(e) => e.to_string(),
+            Ok(_) => {
+                panic!("gpu_id means nothing to the VitisAI provider; build_state must refuse")
+            }
+        };
+        assert!(err.contains("gpu_id"), "{err}");
+        assert!(err.contains("vitisai"), "{err}");
+    }
+
     #[test]
     fn bare_flags_serve_and_the_subcommands_are_service_and_fit() {
         // Bare flags => serve (no subcommand), proving serve is the default (decision B).
