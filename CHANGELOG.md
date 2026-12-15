@@ -6,6 +6,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`kbi --cache-dir` no longer defaults into the shared temp directory.** It was
+  `<temp>/glossa-inference-cache`, a predictable path under a world-writable directory that any
+  other user on the host can pre-create as a symlink or pre-seed — and what lands there is model
+  weights, which this process loads and executes. The default is now a per-user location
+  (`$XDG_CACHE_HOME/glossa`, `%LOCALAPPDATA%\glossa`, or `$HOME/.cache/glossa`), and when none of
+  those can be determined `kbi` refuses to start rather than pick a shared path. Deployments that
+  relied on the old default will download once into the new one; pass `--cache-dir` to put the
+  models where they belong on that machine. A server pointed at explicit `--nli-model-dir` /
+  `--rerank-model-dir` resolves no cache dir at all and is unaffected.
+
 ### Added
 
 - **`device = "vitisai"` — NLI on the AMD XDNA2 NPU (Ryzen AI), Linux.** Ships in the `rocm`

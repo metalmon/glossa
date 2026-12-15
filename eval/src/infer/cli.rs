@@ -1,6 +1,6 @@
 //! `kbi` serve arguments (serve is the default — bare `kbi <flags>`). Pure clap struct (no ORT),
 //! so it compiles in every build.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 
@@ -26,7 +26,10 @@ pub struct ServeArgs {
     /// Reranker precision variant: fp32|fp16|int8 (default fp16).
     #[arg(long = "rerank-variant", default_value = "fp16")]
     pub rerank_variant: String,
-    /// Cache dir for auto-downloaded models (default: <temp>/glossa-inference-cache).
+    /// Cache dir for auto-downloaded models and for the NPU's compiled subgraphs. Default: a
+    /// per-user location (`$XDG_CACHE_HOME/glossa`, `%LOCALAPPDATA%\glossa`, or
+    /// `$HOME/.cache/glossa`) — never a shared temp path, because what lands here is loaded and
+    /// executed. On a deployment with a models directory of its own, point this at it.
     #[arg(long = "cache-dir")]
     pub cache_dir: Option<PathBuf>,
     /// Entailment softmax class index for the NLI model (from its id2label).
@@ -37,9 +40,8 @@ pub struct ServeArgs {
     pub bind: String,
     /// Device: `cpu` | `cuda` | `directml` | `rocm` | `vitisai` (default: `cpu`). Naming a GPU
     /// device adds an automatic CPU fallback (e.g. `--device cuda` runs on the GPU, falling back to
-    /// CPU). `vitisai` is the AMD XDNA2 NPU: it needs an explicit `--cache-dir` (or
-    /// `GLOSSA_VERIFY_NLI_VITISAI_CACHE`) for its compiled subgraphs, and takes neither `--gpu-id`
-    /// nor `--gpu-mem-mb`.
+    /// CPU). `vitisai` is the AMD XDNA2 NPU: its compiled subgraphs go under `--cache-dir` (or
+    /// `GLOSSA_VERIFY_NLI_VITISAI_CACHE`), and it takes neither `--gpu-id` nor `--gpu-mem-mb`.
     #[arg(long = "device")]
     pub device: Option<String>,
     /// GPU device id the provider binds to.
@@ -111,12 +113,54 @@ pub struct ServeArgs {
     pub service_name: Option<String>,
 }
 
+/// The per-user cache root, chosen from whichever of the three locations the platform sets. Pure,
+/// so the choice is pinned by a test rather than by the machine running it.
+///
+/// There is deliberately no fallback to the shared temp dir. What lands here is model weights —
+/// files this process loads and executes — and a predictable path under a world-writable directory
+/// can be pre-created as a symlink or pre-seeded by any other user on the host. Better to refuse
+/// and name `--cache-dir` than to download several hundred megabytes somewhere anyone can reach.
+fn default_cache_dir_from(
+    xdg_cache_home: Option<&Path>,
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(p) = xdg_cache_home {
+        return Ok(p.join("glossa"));
+    }
+    if let Some(p) = local_app_data {
+        return Ok(p.join("glossa"));
+    }
+    if let Some(p) = home {
+        return Ok(p.join(".cache").join("glossa"));
+    }
+    anyhow::bail!(
+        "no per-user cache directory could be determined (XDG_CACHE_HOME, LOCALAPPDATA and HOME \
+         are all unset): pass --cache-dir. Downloaded model weights are loaded and executed, so \
+         they are not written to a shared location."
+    )
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 impl ServeArgs {
-    /// The download cache dir (explicit `--cache-dir`, else a temp-based default).
-    pub fn cache_dir(&self) -> PathBuf {
-        self.cache_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("glossa-inference-cache"))
+    /// The download cache dir: explicit `--cache-dir`, else the per-user default (see
+    /// [`default_cache_dir_from`]). Fallible, because "nowhere safe to put it" is an answer.
+    pub fn cache_dir(&self) -> anyhow::Result<PathBuf> {
+        if let Some(d) = self.cache_dir.clone() {
+            return Ok(d);
+        }
+        default_cache_dir_from(
+            env_path("XDG_CACHE_HOME").as_deref(),
+            env_path("LOCALAPPDATA").as_deref(),
+            env_path("HOME")
+                .or_else(|| env_path("USERPROFILE"))
+                .as_deref(),
+        )
     }
 
     /// The RESOLVED Bearer key (see [`resolve_key`]). Use its `.is_some()` for the interlock's
@@ -248,5 +292,33 @@ mod tests {
         assert!(scm
             .windows(2)
             .any(|w| w == ["--service-name", "glossa-scorer"]));
+    }
+
+    #[test]
+    fn the_default_cache_dir_is_per_user_and_never_a_shared_temp_path() {
+        use std::path::Path;
+        let xdg = Path::new("/home/u/.cache");
+        let lad = Path::new("C:/Users/u/AppData/Local");
+        let home = Path::new("/home/u");
+        assert_eq!(
+            default_cache_dir_from(Some(xdg), None, Some(home)).unwrap(),
+            xdg.join("glossa")
+        );
+        assert_eq!(
+            default_cache_dir_from(None, Some(lad), None).unwrap(),
+            lad.join("glossa")
+        );
+        assert_eq!(
+            default_cache_dir_from(None, None, Some(home)).unwrap(),
+            home.join(".cache").join("glossa")
+        );
+        // With nothing to derive from it is an ERROR, not a fixed path under the shared temp dir:
+        // what lands in this directory is model weights, which are loaded and executed, and on a
+        // multi-user host anyone can pre-create or pre-seed a predictable temp path.
+        let err = default_cache_dir_from(None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--cache-dir"), "{err}");
+        assert!(!err.contains("temp"), "{err}");
     }
 }
