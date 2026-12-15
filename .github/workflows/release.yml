@@ -144,7 +144,13 @@ jobs:
           # 1.27.x/1.28.x versions pinned below — and no ROCm package is published anywhere), so
           # this row is the binary only and the operator points `ORT_DYLIB_PATH` at a ROCm-enabled
           # ONNX Runtime they built. Linux only — AMD on Windows is DirectML's job, above.
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: rocm,   kb_flags: "--features nli-rocm,tls,http-scorer", kbx_flags: "--features nli-rocm,http-scorer", build_server: true }
+          # It also carries `nli-vitisai`, the AMD XDNA2 NPU provider, because that row has exactly
+          # the same shape: load-dynamic, nothing bundled, the operator points `ORT_DYLIB_PATH` at
+          # a vendor runtime — there it is AMD's own ONNX Runtime from the Ryzen AI package. One
+          # archive, two providers, picked at runtime by `device`. The row name no longer describes
+          # all of its contents; renaming it touches the delivery kit's layout, so that is a
+          # separate decision (see ENGINE-NOTES below).
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: rocm,   kb_flags: "--features nli-rocm,nli-vitisai,tls,http-scorer", kbx_flags: "--features nli-rocm,nli-vitisai,http-scorer", build_server: true }
           # The pure-Rust engine: burn with the Vulkan/SPIR-V backend. NOT ONNX Runtime at all, so
           # there is nothing to install or bundle — any vendor's card with a Vulkan driver. This is
           # the practical answer for AMD, where no ROCm runtime is published. `kb` names the backend
@@ -310,6 +316,18 @@ jobs:
           If building ONNX Runtime from source is not something you want to own, prefer the
           `vulkan` archive: it is a pure-Rust engine that needs only a Vulkan driver, works on any
           vendor, and bundles nothing.
+
+          This archive ALSO carries the VitisAI provider for the AMD XDNA2 NPU (Ryzen AI), which
+          needs no ROCm at all. Its runtime is AMD's own, out of the Ryzen AI package, and the
+          shape is identical: nothing bundled, ORT_DYLIB_PATH points at the vendor's
+          libonnxruntime.so. Select it with `device = "vitisai"`. The row is still named `rocm`
+          because renaming it would move files in the delivery kit; the archive serves both.
+
+          For the NPU specifically, three things are not optional and fail quietly if missing:
+          firmware >= 1.1.x (on 1.0.0.166 the NPU accepts a command and never returns, with
+          nothing in dmesg), `--ulimit memlock=-1:-1` in a container, and XILINX_XRT pointing at
+          the XRT install. `kbx nli check --device vitisai --json` reports `ep_active` and
+          `npu_firmware`, which is how you tell.
           EOF
 
       - name: Package the NVIDIA runtime the cuda13 build needs (Linux cuda13)
