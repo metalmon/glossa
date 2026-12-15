@@ -452,7 +452,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn resolve_model_dir_prefers_explicit_dir() {
         let d = tempfile::tempdir().unwrap();
         let got = resolve_model_dir(
