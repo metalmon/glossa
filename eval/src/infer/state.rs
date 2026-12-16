@@ -239,9 +239,21 @@ mod engine {
                 *self.nli_ep.lock().unwrap_or_else(|e| e.into_inner()) = ep;
             }
             if let Some(d) = &self.rerank_dir {
-                let ep = probe_rerank_ep(d, &self.providers, self.gpu_id, self.gpu_mem_mb)
-                    .ok()
-                    .flatten();
+                // One resolution serves both models: the provider keys its cache by graph
+                // signature, so the NLI session and this one share the directory safely.
+                let vitisai = match &self.vitisai_cache {
+                    Some(cache) => Some(vitisai_opts_from_env(None, cache)?),
+                    None => None,
+                };
+                let ep = probe_rerank_ep(
+                    d,
+                    &self.providers,
+                    self.gpu_id,
+                    self.gpu_mem_mb,
+                    vitisai.as_ref(),
+                )
+                .ok()
+                .flatten();
                 let session = load_reranker(
                     d,
                     &self.providers,
@@ -249,6 +261,7 @@ mod engine {
                     self.gpu_mem_mb,
                     self.rerank_batch_tokens,
                     None,
+                    vitisai.as_ref(),
                 )?;
                 *self.rerank.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
                 *self.rerank_ep.lock().unwrap_or_else(|e| e.into_inner()) = ep;

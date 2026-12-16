@@ -26,6 +26,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   chosen at runtime. New `[verify.nli].vitisai_cache` (env `GLOSSA_VERIFY_NLI_VITISAI_CACHE`) says
   where compiled subgraphs live; `gpu_id` and `gpu_mem_mb` are now **rejected** with this device
   rather than ignored, because it binds the one NPU and exposes no memory cap.
+- **The reranker takes `device = "vitisai"` too.** Same provider, same registration path, same cache
+  directory (the provider keys its contents by graph signature, so both models coexist there and an
+  operator mounts one path): `[rerank] vitisai_cache`, `kbx rerank check --device vitisai`, and the
+  `kbi` reranker session. Verified on the NPU through `kbx nli check` first, which is why the
+  plumbing is shared rather than copied.
 - **`kbx nli check` reports `npu_firmware`** (read from the driver's own sysfs, no vendor tool) and
   prints `ep_active` in the human report, not only in `--json`. For `vitisai`, `ep_active`
   distinguishes "not compiled in" from "failed to register" from "registered" — the generic wording

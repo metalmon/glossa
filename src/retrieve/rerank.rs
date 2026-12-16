@@ -431,6 +431,31 @@ pub fn resolve_reranker(cfg: &RerankConfig) -> Option<Box<dyn Reranker>> {
         );
         return None;
     }
+    // Same two steps as the verifier's gate: say which thing is missing when the provider was asked
+    // for but is not in this build, and resolve its options before a session exists.
+    let vitisai = if cfg
+        .execution_providers
+        .first()
+        .is_some_and(|p| p == "vitisai")
+    {
+        if !glossa_nli::has_vitisai() {
+            eprintln!(
+                "[rerank] device = \"vitisai\" but this binary was built without the \
+                 `nli-vitisai` feature: the provider cannot be registered, so the reranker would \
+                 run on the CPU — skipping it instead. Use a build that carries it (the `rocm` row)."
+            );
+            return None;
+        }
+        match glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache) {
+            Ok(opts) => Some(opts),
+            Err(e) => {
+                eprintln!("[rerank] device = \"vitisai\": {e} — skipping the reranker");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     match glossa_nli::InProcessReranker::load(
         dir,
         &cfg.execution_providers,
@@ -438,6 +463,7 @@ pub fn resolve_reranker(cfg: &RerankConfig) -> Option<Box<dyn Reranker>> {
         cfg.ep_mem_limit_mb,
         cfg.batch_tokens,
         cfg.intra_threads,
+        vitisai.as_ref(),
     ) {
         Ok(r) => Some(Box::new(r)),
         Err(e) => {

@@ -39,6 +39,10 @@ pub struct RerankConfig {
     pub execution_providers: Vec<String>,
     pub ep_device: Option<i32>,
     pub ep_mem_limit_mb: Option<usize>,
+    /// Where the VitisAI execution provider keeps compiled subgraphs. Shares the NLI verifier's
+    /// directory on purpose: the provider derives its own key from each graph's signature, so two
+    /// models coexist there and the operator has one path to mount, not two.
+    pub vitisai_cache: PathBuf,
     /// Remote reranker (`scorer = "http"`) endpoint base URL; `None` ⇒ `resolve_reranker` cannot
     /// build an `HttpReranker`. Env `GLOSSA_RERANK_HTTP_ENDPOINT`.
     pub endpoint: Option<String>,
@@ -126,6 +130,11 @@ impl RerankConfig {
                 .or_else(|| ont.as_ref().and_then(|o| o.rerank_gpu_id())),
             ep_mem_limit_mb: env_usize("GLOSSA_RERANK_GPU_MEM_MB")
                 .or_else(|| ont.as_ref().and_then(|o| o.rerank_gpu_mem_mb())),
+            // Same env var and same directory as the verifier's: one cache to mount, and the
+            // provider keys its contents by graph signature anyway.
+            vitisai_cache: env_string("GLOSSA_VERIFY_NLI_VITISAI_CACHE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| glossa_dir.join("vitisai-cache")),
             endpoint: env_string("GLOSSA_RERANK_HTTP_ENDPOINT").or_else(|| {
                 ont.as_ref()
                     .and_then(|o| o.rerank_endpoint())
