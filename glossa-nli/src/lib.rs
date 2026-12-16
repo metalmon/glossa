@@ -180,6 +180,7 @@ pub fn load_reranker(
     mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     intra_threads: Option<usize>,
+    vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Reranker> {
     InProcessReranker::load(
         model_dir,
@@ -188,6 +189,7 @@ pub fn load_reranker(
         mem_limit_mb,
         batch_tokens,
         intra_threads,
+        vitisai,
     )
 }
 
@@ -200,6 +202,7 @@ pub fn load_reranker(
     _mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     _intra_threads: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Reranker> {
     let rr = InProcessBurnReranker::load(model_dir)?;
     Ok(match batch_tokens {
@@ -217,6 +220,7 @@ pub fn probe_rerank_ep(
     _providers: &[String],
     _device_id: Option<i32>,
     _mem_limit_mb: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Option<String>> {
     Ok(None)
 }
@@ -449,7 +453,7 @@ mod ort_engine {
     /// unit-testable without loading a model. The VitisAI options enter as their two paths: a
     /// different `vaip_config.json` compiles the graph differently, and a different cache
     /// directory is a different compiled artifact.
-    fn nli_cache_key(
+    fn session_cache_key(
         model_dir: &Path,
         providers: &[String],
         device_id: Option<i32>,
@@ -559,7 +563,7 @@ mod ort_engine {
             intra_threads: Option<usize>,
             vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<Self> {
-            let cache_key = nli_cache_key(
+            let cache_key = session_cache_key(
                 model_dir,
                 providers,
                 device_id,
@@ -954,19 +958,16 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<Self> {
-            let cache_key = (
-                model_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| model_dir.to_path_buf()),
-                providers.to_vec(),
+            let cache_key = session_cache_key(
+                model_dir,
+                providers,
                 device_id,
                 mem_limit_mb,
                 batch_tokens,
                 intra_threads,
-                // The reranker shares `ModelCacheKey` but not the NPU path yet — see the design's
-                // non-goals. `None` keeps its key shape identical to before.
-                None,
+                vitisai,
             );
             let inner = RERANK_CACHE.get_or_try_init(cache_key, "rerank model", || {
                 let built = Arc::new(Self::build_inner(
@@ -976,6 +977,7 @@ mod ort_engine {
                     mem_limit_mb,
                     batch_tokens,
                     intra_threads,
+                    vitisai,
                 )?);
                 // Inside the build closure, so this happens BEFORE the entry becomes visible: a
                 // session left in the map after its own budget failed is one the next caller picks
@@ -1028,6 +1030,9 @@ mod ort_engine {
                 })
         }
 
+        // Threaded to `build_session`, not dropped here — the NLI counterpart was dropped exactly
+        // here once, and the serving session then scored on CPU while the probe said otherwise.
+        #[allow(clippy::too_many_arguments)]
         fn build_inner(
             model_dir: &Path,
             providers: &[String],
@@ -1035,6 +1040,7 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<RerankInner> {
             let tokenizer_path = model_dir.join("tokenizer.json");
             let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
@@ -1067,9 +1073,7 @@ mod ort_engine {
                 eps,
                 mem_limit_mb,
                 intra_threads.unwrap_or(harness::DEFAULT_INTRA_THREADS),
-                // The reranker is a separate model and out of scope here: the NPU path is being
-                // brought up for NLI first (see the design's non-goals).
-                None,
+                vitisai,
             )?;
             let input_names = session
                 .inputs()
@@ -1185,7 +1189,29 @@ mod ort_engine {
         providers: &[String],
         device_id: Option<i32>,
         mem_limit_mb: Option<usize>,
+        vitisai: Option<&crate::VitisAiOpts>,
     ) -> anyhow::Result<Option<String>> {
+        // Before the dispatch list, for the same reason as the NLI probe: VitisAI is never in it,
+        // so falling through would report "nothing to probe" — which reads as CPU-only.
+        #[cfg(feature = "nli-vitisai")]
+        if providers.iter().any(|p| p == "vitisai") {
+            let opts = vitisai.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device = \"vitisai\" needs its provider options (vaip_config.json + a cache \
+                     directory) and none were resolved"
+                )
+            })?;
+            let model_path = resolve_model_file(model_dir)?;
+            build_session(
+                &model_path,
+                Vec::new(),
+                mem_limit_mb,
+                harness::DEFAULT_INTRA_THREADS,
+                Some(opts),
+            )?;
+            return Ok(Some("vitisai".to_string()));
+        }
+        let _ = vitisai;
         let Some(name) = compiled_gpu_providers(providers).into_iter().next() else {
             return Ok(None);
         };
@@ -1377,6 +1403,7 @@ mod ort_engine {
                 Some(1), // a 1 MB arena cannot hold a 64-row batch
                 Some(huge),
                 None,
+                None,
             ) {
                 Ok(_) => panic!("a budget of {huge} tokens must not load under a 1 MB arena"),
                 Err(e) => e.to_string(),
@@ -1398,10 +1425,10 @@ mod ort_engine {
             let args = || (Path::new(&dir), vec!["cpu".to_string()], Some(1usize));
             let (p, eps, cap) = args();
             let budget = Some(64 * DEFAULT_MAX_SEQ_LEN);
-            assert!(InProcessReranker::load(p, &eps, None, cap, budget, None).is_err());
+            assert!(InProcessReranker::load(p, &eps, None, cap, budget, None, None).is_err());
             let (p, eps, cap) = args();
             assert!(
-                InProcessReranker::load(p, &eps, None, cap, budget, None).is_err(),
+                InProcessReranker::load(p, &eps, None, cap, budget, None, None).is_err(),
                 "a second load with the same failing budget must fail the same way, not hit a \
                  cached session that never validated"
             );
@@ -1422,6 +1449,7 @@ mod ort_engine {
                 None,
                 Some(512),
                 None,
+                None,
             )
             .expect("load with a small budget");
             let large = InProcessReranker::load(
@@ -1430,6 +1458,7 @@ mod ort_engine {
                 None,
                 None,
                 Some(8192),
+                None,
                 None,
             )
             .expect("load with a large budget");
@@ -1448,6 +1477,7 @@ mod ort_engine {
                 None,
                 Some(512),
                 None,
+                None,
             )
             .expect("load again");
             assert!(Arc::ptr_eq(&small.inner, &again.inner));
@@ -1464,6 +1494,7 @@ mod ort_engine {
             let rr = InProcessReranker::load(
                 Path::new(&dir),
                 &["cpu".to_string()],
+                None,
                 None,
                 None,
                 None,
@@ -1548,7 +1579,7 @@ mod ort_engine {
                 cache_dir: PathBuf::from(cache),
             };
             let key = |v: Option<&crate::VitisAiOpts>| {
-                nli_cache_key(
+                session_cache_key(
                     Path::new("/m"),
                     &["vitisai".to_string()],
                     None,

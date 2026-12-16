@@ -181,7 +181,12 @@ fn npu_firmware(sysfs_device_dir: &Path) -> Option<String> {
 // an allow rather than a fourth copy of the per-engine feature list: those lists are exactly how
 // `nli-vitisai` came to be missing from the report in the first place.
 #[allow(dead_code)]
-fn ep_active_label(device: &str, compiled: bool, registered: bool, reason: Option<&str>) -> String {
+pub(crate) fn ep_active_label(
+    device: &str,
+    compiled: bool,
+    registered: bool,
+    reason: Option<&str>,
+) -> String {
     if device != "vitisai" {
         return format!("{device} (initialized)");
     }

@@ -232,7 +232,8 @@ hint of which manual it belongs to; it is measurably worth a few points of retri
 the model reads the prefix's topic rather than its mere presence, which is why it is always the
 hit's own path and never a default.
 
-| `device` / `gpu_id` / `gpu_mem_mb` | as in `[verify.nli]` | Compute device + GPU knobs (`in_process`). Same single-value/auto-CPU-fallback semantics + the same migration from the old `execution_providers`/`ep_*` keys. |
+| `device` / `gpu_id` / `gpu_mem_mb` | as in `[verify.nli]` | Compute device + GPU knobs (`in_process`). Same single-value/auto-CPU-fallback semantics + the same migration from the old `execution_providers`/`ep_*` keys. `"vitisai"` works here too, with the same four requirements as the verifier's. |
+| `vitisai_cache` | path · default `<corpus>/.glossa/vitisai-cache` | Where the VitisAI provider keeps this model's compiled subgraphs. Shares the verifier's directory on purpose — the provider keys its contents by graph signature, so two models coexist and an operator has one path to mount. Env `GLOSSA_VERIFY_NLI_VITISAI_CACHE` (one variable for both). |
 | `batch_tokens` | integer > 0 · default unset | Per-batch token budget (`in_process` only). A batch fills while `rows × longest_row ≤ batch_tokens`, so short passages batch more densely than full-length ones. Unset ⇒ the engine default. A configured budget is validated at load: a size the device cannot take fails there, naming the number, rather than on the first query. Env `GLOSSA_RERANK_BATCH_TOKENS`. |
 | `intra_threads` | integer > 0 · default unset | ONNX Runtime intra-op threads for this engine's session (`in_process` only). Unset ⇒ the engine default of 1. Env `GLOSSA_RERANK_INTRA_THREADS`. |
 | `endpoint` / `timeout_ms` / `api_key` | as in `[verify.nli]` | `scorer = "http"` remote endpoint, timeout, and optional Bearer key. Env `GLOSSA_RERANK_HTTP_ENDPOINT` / `_TIMEOUT_MS` / `_API_KEY`. |
