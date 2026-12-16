@@ -214,7 +214,14 @@ fn serve_blocking(
     let scheme = if tls.is_some() { "https" } else { "http" };
     let max_body_bytes = args.max_body_bytes;
     let no_cap = args.max_concurrency.is_none();
-    let rt = tokio::runtime::Runtime::new()?;
+    // Not `Runtime::new()`: every thread this runtime spawns needs a bigger stack than tokio's
+    // 2 MiB default, because AMD's VitisAI provider selects AIE kernels by recursing over the
+    // graph on the FIRST forward pass — which runs on a blocking-pool thread. See
+    // `infer::worker_stack_bytes` for the incident this is measured against.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(kb_eval::infer::worker_stack_bytes())
+        .build()?;
     rt.block_on(async move {
         // Resolve dirs (download if needed) and BIND before loading, so `/health` serves 503 while
         // the models load rather than refusing connections (k8s-style readiness).
