@@ -297,18 +297,28 @@ pub fn rerank(
         return Ok(Vec::new());
     }
 
-    let mut rows: Vec<Vec<i64>> = Vec::with_capacity(passages.len());
-    for &passage in passages {
-        let encoding = tokenizer
-            .encode((query, passage), true)
-            .map_err(|e| anyhow::anyhow!("rerank tokenize: {e}"))?;
-        let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
-        ids.truncate(max_seq_len);
-        rows.push(ids);
+    // One row per (query, window) pair, tagged with the passage it belongs to — the same shape
+    // `entail` uses for hypotheses. A passage that already fits yields exactly one window, so a
+    // corpus of short passages costs precisely what it did before windowing.
+    let mut owner: Vec<usize> = Vec::new();
+    let mut rows: Vec<Vec<i64>> = Vec::new();
+    for (passage_idx, &passage) in passages.iter().enumerate() {
+        for window in premise_windows(tokenizer, max_seq_len, passage, query)? {
+            let encoding = tokenizer
+                .encode((query, window), true)
+                .map_err(|e| anyhow::anyhow!("rerank tokenize: {e}"))?;
+            let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+            ids.truncate(max_seq_len);
+            owner.push(passage_idx);
+            rows.push(ids);
+        }
     }
 
     let lens: Vec<usize> = rows.iter().map(|r| r.len()).collect();
-    let mut scores = vec![0f32; passages.len()];
+    // NEG_INFINITY, not 0.0: these are logits and an irrelevant passage scores around -11, so a
+    // zero-initialised pool would report 0.0 for everything merely irrelevant and invent a tie at
+    // the top of the list. Every passage contributes at least one window, so no sentinel survives.
+    let mut scores = vec![f32::NEG_INFINITY; passages.len()];
     for batch in plan_batches(&lens, batch_budget_tokens, NLI_BATCH_MAX_ROWS) {
         let seq = batch.iter().map(|&i| rows[i].len()).max().unwrap_or(0);
         let n = batch.len();
@@ -327,7 +337,10 @@ pub fn rerank(
             anyhow::bail!("rerank forward returned {} scores, expected {n}", out.len());
         }
         for (row_pos, &row_idx) in batch.iter().enumerate() {
-            scores[row_idx] = out[row_pos];
+            let passage_idx = owner[row_idx];
+            if out[row_pos] > scores[passage_idx] {
+                scores[passage_idx] = out[row_pos];
+            }
         }
     }
     Ok(scores)
@@ -669,6 +682,121 @@ mod rerank_tests {
             let _ = ids;
             Ok(out)
         }
+    }
+
+    /// A deterministic tokenizer built in-process, so the windowing math is tested in CI rather
+    /// than only on a machine that happens to have a model staged. One word = one token, pairs are
+    /// `[CLS] A [SEP] B [SEP]`, so a budget is countable by hand.
+    fn tiny_tokenizer() -> Tokenizer {
+        // Built from the same JSON shape a real `tokenizer.json` uses, because the crate's builder
+        // wants its own hash-map type; this way the test depends only on the public file format.
+        let mut vocab =
+            String::from("\"[UNK]\":0,\"[CLS]\":1,\"[SEP]\":2,\"q\":3,\"hit\":4,\"pad\":5");
+        for i in 0..32u32 {
+            vocab.push_str(&format!(",\"w{i}\":{}", 6 + i));
+        }
+        let spec = format!(
+            r#"{{
+              "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+              "normalizer": null,
+              "pre_tokenizer": {{"type": "Whitespace"}},
+              "post_processor": {{
+                "type": "TemplateProcessing",
+                "single": [
+                  {{"SpecialToken": {{"id": "[CLS]", "type_id": 0}}}},
+                  {{"Sequence": {{"id": "A", "type_id": 0}}}},
+                  {{"SpecialToken": {{"id": "[SEP]", "type_id": 0}}}}
+                ],
+                "pair": [
+                  {{"SpecialToken": {{"id": "[CLS]", "type_id": 0}}}},
+                  {{"Sequence": {{"id": "A", "type_id": 0}}}},
+                  {{"SpecialToken": {{"id": "[SEP]", "type_id": 0}}}},
+                  {{"Sequence": {{"id": "B", "type_id": 1}}}},
+                  {{"SpecialToken": {{"id": "[SEP]", "type_id": 1}}}}
+                ],
+                "special_tokens": {{
+                  "[CLS]": {{"id": "[CLS]", "ids": [1], "tokens": ["[CLS]"]}},
+                  "[SEP]": {{"id": "[SEP]", "ids": [2], "tokens": ["[SEP]"]}}
+                }}
+              }},
+              "decoder": null,
+              "model": {{"type": "WordLevel", "vocab": {{{vocab}}}, "unk_token": "[UNK]"}}
+            }}"#
+        );
+        spec.parse::<Tokenizer>().expect("tiny tokenizer")
+    }
+
+    /// Mock forward that pays attention to CONTENT: a row scores 5.0 when it carries the `hit`
+    /// token (id 4) and -7.0 otherwise. Both are negative-or-positive on purpose, so a MAX-pool
+    /// that initialises at zero cannot pass.
+    struct HitFwd;
+    impl RerankForward for HitFwd {
+        fn forward_logits(
+            &self,
+            ids: &[i64],
+            _mask: &[i64],
+            n: usize,
+            seq: usize,
+        ) -> anyhow::Result<Vec<f32>> {
+            Ok((0..n)
+                .map(|r| {
+                    if ids[r * seq..(r + 1) * seq].contains(&4) {
+                        5.0
+                    } else {
+                        -7.0
+                    }
+                })
+                .collect())
+        }
+    }
+
+    /// A passage longer than the window must be scored by its BEST window, not by whatever fits
+    /// in the first one. Measured on the pilot corpus: with `max_seq_len = 512` the chunker's own
+    /// 512-token cap means 18% of chunks lose their tail, and a page-sized chunk would lose a
+    /// third of itself — always the end, because the tokenizer truncates right. NLI has windowed
+    /// its premise from the start; the reranker truncated, which is the same bug in the other
+    /// half of the engine.
+    #[test]
+    fn a_passage_longer_than_the_window_is_scored_by_its_best_window() {
+        let t = tiny_tokenizer();
+        // Budget per window: max_seq_len 12 - query 1 token - 3 specials = 8 tokens.
+        let mut words: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
+        words.push("hit".to_string()); // the answer sits at the very END
+        let long = words.join(" ");
+        let short = "w0 w1 w2".to_string();
+
+        let scores =
+            rerank(&HitFwd, &t, 12, NLI_BATCH_TOKENS, "q", &[&long, &short]).expect("rerank");
+
+        assert_eq!(
+            scores[0], 5.0,
+            "the window holding `hit` must set the passage score, got {:?}",
+            scores
+        );
+        assert_eq!(
+            scores[1], -7.0,
+            "a passage without `hit` keeps the low score"
+        );
+    }
+
+    /// The MAX-pool must start from negative infinity, not 0.0: reranker outputs are LOGITS, and
+    /// on the pilot corpus the irrelevant ones sit near -11. A zero-initialised pool would report
+    /// 0.0 for every passage that is merely irrelevant, inventing a tie at the top of the list.
+    #[test]
+    fn max_pool_keeps_a_negative_best_score_instead_of_clamping_to_zero() {
+        let t = tiny_tokenizer();
+        let long = (0..20)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let scores = rerank(&HitFwd, &t, 12, NLI_BATCH_TOKENS, "q", &[&long]).expect("rerank");
+
+        assert_eq!(
+            scores[0], -7.0,
+            "negative logits survive the pool: {:?}",
+            scores
+        );
     }
 
     /// Load the tokenizer from `RERANK_MODEL_DIR`, or `None` when the env var is unset (the
