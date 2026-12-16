@@ -433,6 +433,10 @@ mod ort_engine {
         session: Mutex<Session>,
         max_seq_len: usize,
         batch_budget_tokens: usize,
+        /// `Some((batch, seq))` when the session declares static input dimensions — the shape an
+        /// NPU-compiled model is fixed to. `None` is the ordinary dynamic case. Read from the
+        /// session at load; see [`fixed_shape_chunks`].
+        fixed_shape: Option<(usize, usize)>,
     }
 
     /// `MODEL_CACHE`'s key: `(canonicalized model_dir, providers, device_id, mem_limit_mb,
@@ -668,12 +672,22 @@ mod ort_engine {
                 vitisai,
             )?;
 
+            let fixed_shape = declared_fixed_shape(&session);
+            if let Some((b, s)) = fixed_shape {
+                // Said out loud once per load: from here every row is padded to `s` tokens, which
+                // is a throughput decision the operator should not have to infer from a slowdown.
+                eprintln!(
+                    "[nli] session declares a static input shape [{b}x{s}]; every row is padded to \
+                     {s} tokens and batches are re-cut to {b} row(s)"
+                );
+            }
             Ok(Inner {
                 tokenizer,
                 session: Mutex::new(session),
                 max_seq_len: DEFAULT_MAX_SEQ_LEN,
                 batch_budget_tokens: batch_tokens
                     .unwrap_or_else(harness::parse_batch_budget_tokens),
+                fixed_shape,
             })
         }
 
@@ -771,6 +785,71 @@ mod ort_engine {
             anyhow::bail!("onnx session VitisAI provider: {msg}");
         }
         Ok(())
+    }
+
+    /// Re-cut a harness batch of `n` rows × `seq` tokens into chunks of exactly `fixed_batch` ×
+    /// `fixed_seq`, the shape a session declares when its inputs are static. Each row is truncated
+    /// to `fixed_seq` or zero-padded to it with `attention_mask == 0`, and the last chunk's spare
+    /// rows are padding whose logits the caller drops.
+    ///
+    /// This exists because a model compiled for the NPU cannot have dynamic dimensions: VitisAI's
+    /// shape-inference pass fails on `[-1, -1]`, the subgraph is skipped, and inference falls back
+    /// to the CPU while every report still says the provider registered (measured on the real NPU:
+    /// `vaip_vaiml::inferShapesPass2` → `Check failed: status == 0 resolve error: 1`). The harness
+    /// stays engine-agnostic and plans token-budgeted batches as before; adapting them to the
+    /// session's declared shape is the engine's business, which is why it happens here.
+    ///
+    /// Cost, deliberately not hidden: every row is padded to `fixed_seq`, so short rows pay a full
+    /// forward. On a corpus of short rows the accelerator can lose to the CPU for exactly this
+    /// reason, and `kbx nli fit` is the instrument that says which it is.
+    /// The session's declared input shape when BOTH dimensions are static, which is what an
+    /// NPU-compiled model looks like; `None` for the ordinary dynamic model. Read from `input_ids`
+    /// because that input exists in both heads and carries the batch and sequence dimensions.
+    fn declared_fixed_shape(session: &Session) -> Option<(usize, usize)> {
+        let outlet = session
+            .inputs()
+            .iter()
+            .find(|o| o.name() == "input_ids")
+            .or_else(|| session.inputs().first())?;
+        let ort::value::ValueType::Tensor { shape, .. } = outlet.dtype() else {
+            return None;
+        };
+        match shape.iter().copied().collect::<Vec<i64>>().as_slice() {
+            [batch, seq] if *batch > 0 && *seq > 0 => Some((*batch as usize, *seq as usize)),
+            _ => None,
+        }
+    }
+
+    fn fixed_shape_chunks(
+        input_ids: &[i64],
+        attention_mask: &[i64],
+        token_type_ids: &[i64],
+        n: usize,
+        seq: usize,
+        fixed_batch: usize,
+        fixed_seq: usize,
+    ) -> Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> {
+        let copy = seq.min(fixed_seq);
+        let mut chunks = Vec::new();
+        let mut row = 0;
+        while row < n {
+            let span = fixed_batch * fixed_seq;
+            let (mut ids, mut mask, mut tt) =
+                (vec![0i64; span], vec![0i64; span], vec![0i64; span]);
+            for slot in 0..fixed_batch {
+                let src = row + slot;
+                if src >= n {
+                    break; // spare rows stay zero: padding, dropped by the caller
+                }
+                let (s, d) = (src * seq, slot * fixed_seq);
+                ids[d..d + copy].copy_from_slice(&input_ids[s..s + copy]);
+                mask[d..d + copy].copy_from_slice(&attention_mask[s..s + copy]);
+                tt[d..d + copy].copy_from_slice(&token_type_ids[s..s + copy]);
+            }
+            chunks.push((ids, mask, tt));
+            row += fixed_batch;
+        }
+        chunks
     }
 
     fn build_session(
@@ -898,6 +977,42 @@ mod ort_engine {
             n: usize,
             seq: usize,
         ) -> anyhow::Result<Vec<f32>> {
+            // A session whose inputs are static (an NPU-compiled model — see `fixed_shape_chunks`)
+            // takes exactly one shape, so the harness's token-budgeted batch is re-cut into chunks
+            // of that shape and run one chunk at a time. Logits come back row-major, so
+            // concatenating them and trimming the padded tail reconstructs `n * 3` exactly.
+            if let Some((fixed_batch, fixed_seq)) = self.inner.fixed_shape {
+                let chunks = fixed_shape_chunks(
+                    input_ids,
+                    attention_mask,
+                    token_type_ids,
+                    n,
+                    seq,
+                    fixed_batch,
+                    fixed_seq,
+                );
+                let mut all = Vec::with_capacity(n * 3);
+                for (ids, mask, tt) in chunks {
+                    all.extend(self.run_batch(&ids, &mask, &tt, fixed_batch, fixed_seq)?);
+                }
+                all.truncate(n * 3);
+                return Ok(all);
+            }
+            self.run_batch(input_ids, attention_mask, token_type_ids, n, seq)
+        }
+    }
+
+    impl InProcessNli {
+        /// One session call for one already-shaped batch. Split out of `forward_logits` so the
+        /// fixed-shape path can call it per chunk without duplicating the tensor plumbing.
+        fn run_batch(
+            &self,
+            input_ids: &[i64],
+            attention_mask: &[i64],
+            token_type_ids: &[i64],
+            n: usize,
+            seq: usize,
+        ) -> anyhow::Result<Vec<f32>> {
             let input_ids_tensor = Tensor::from_array(([n, seq], input_ids.to_vec()))?;
             let attention_mask_tensor = Tensor::from_array(([n, seq], attention_mask.to_vec()))?;
             let token_type_ids_tensor = Tensor::from_array(([n, seq], token_type_ids.to_vec()))?;
@@ -939,6 +1054,9 @@ mod ort_engine {
         /// Resolved once at load, not re-read per call: a process must not change its own batching
         /// mid-flight, and this is the one place that knows the session's configuration.
         batch_budget_tokens: usize,
+        /// `Some((batch, seq))` when the session declares static input dimensions — see
+        /// [`fixed_shape_chunks`] and the NLI counterpart on `Inner`.
+        fixed_shape: Option<(usize, usize)>,
     }
 
     type RerankCache = harness::LoadOnce<ModelCacheKey, RerankInner>;
@@ -1091,6 +1209,13 @@ mod ort_engine {
                 .map(|i| i.name().to_string())
                 .collect();
 
+            let fixed_shape = declared_fixed_shape(&session);
+            if let Some((b, s)) = fixed_shape {
+                eprintln!(
+                    "[rerank] session declares a static input shape [{b}x{s}]; every row is padded \
+                     to {s} tokens and batches are re-cut to {b} row(s)"
+                );
+            }
             Ok(RerankInner {
                 tokenizer,
                 session: Mutex::new(session),
@@ -1098,6 +1223,7 @@ mod ort_engine {
                 max_seq_len: DEFAULT_MAX_SEQ_LEN,
                 batch_budget_tokens: batch_tokens
                     .unwrap_or_else(harness::parse_batch_budget_tokens),
+                fixed_shape,
             })
         }
 
@@ -1138,6 +1264,41 @@ mod ort_engine {
         /// passage) segment pair still scores correctly for a relevance head trained with segment 0
         /// throughout under masking).
         fn forward_logits(
+            &self,
+            input_ids: &[i64],
+            attention_mask: &[i64],
+            n: usize,
+            seq: usize,
+        ) -> anyhow::Result<Vec<f32>> {
+            // Same re-cut as the NLI head: a static-shaped session (an NPU-compiled model) takes
+            // one shape only, so the batch is split into chunks of it and run one at a time. One
+            // logit per row, so the padded tail is trimmed to `n`.
+            if let Some((fixed_batch, fixed_seq)) = self.inner.fixed_shape {
+                let zeros = vec![0i64; n * seq];
+                let chunks = fixed_shape_chunks(
+                    input_ids,
+                    attention_mask,
+                    &zeros,
+                    n,
+                    seq,
+                    fixed_batch,
+                    fixed_seq,
+                );
+                let mut all = Vec::with_capacity(n);
+                for (ids, mask, _) in chunks {
+                    all.extend(self.run_batch(&ids, &mask, fixed_batch, fixed_seq)?);
+                }
+                all.truncate(n);
+                return Ok(all);
+            }
+            self.run_batch(input_ids, attention_mask, n, seq)
+        }
+    }
+
+    impl InProcessReranker {
+        /// One session call for one already-shaped batch; split out so the fixed-shape path can
+        /// call it per chunk without duplicating the input plumbing.
+        fn run_batch(
             &self,
             input_ids: &[i64],
             attention_mask: &[i64],
@@ -1578,6 +1739,46 @@ mod ort_engine {
                 msg.contains("model.fp16.onnx") && msg.contains("model.int8.onnx"),
                 "error should name both: {msg}"
             );
+        }
+
+        #[test]
+        fn fixed_shape_rebatch_pads_each_chunk_to_the_declared_shape() {
+            // Two rows of 3 tokens against a session that declares [1, 4]: two chunks, each exactly
+            // 1*4, the tail zero-padded with `attention_mask == 0` so the forward stays
+            // padding-invariant — the same guarantee the dynamic path relies on.
+            let ids = vec![11, 12, 13, 21, 22, 23];
+            let mask = vec![1, 1, 1, 1, 1, 1];
+            let tt = vec![0, 0, 0, 0, 0, 0];
+            let chunks = fixed_shape_chunks(&ids, &mask, &tt, 2, 3, 1, 4);
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].0, vec![11, 12, 13, 0]);
+            assert_eq!(chunks[0].1, vec![1, 1, 1, 0]);
+            assert_eq!(chunks[1].0, vec![21, 22, 23, 0]);
+        }
+
+        #[test]
+        fn fixed_shape_rebatch_truncates_rows_longer_than_the_declared_length() {
+            let ids = vec![1, 2, 3, 4, 5];
+            let mask = vec![1, 1, 1, 1, 1];
+            let tt = vec![0; 5];
+            let chunks = fixed_shape_chunks(&ids, &mask, &tt, 1, 5, 1, 3);
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].0, vec![1, 2, 3]);
+            assert_eq!(chunks[0].1, vec![1, 1, 1]);
+        }
+
+        #[test]
+        fn fixed_shape_rebatch_packs_several_rows_when_the_batch_dim_allows() {
+            // A session declaring [2, 2] takes three rows as two chunks; the spare row in the last
+            // chunk is padding, and its logits are dropped by the caller.
+            let ids = vec![1, 2, 3, 4, 5, 6];
+            let mask = vec![1; 6];
+            let tt = vec![0; 6];
+            let chunks = fixed_shape_chunks(&ids, &mask, &tt, 3, 2, 2, 2);
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].0, vec![1, 2, 3, 4]);
+            assert_eq!(chunks[1].0, vec![5, 6, 0, 0]);
+            assert_eq!(chunks[1].1, vec![1, 1, 0, 0]);
         }
 
         #[test]
