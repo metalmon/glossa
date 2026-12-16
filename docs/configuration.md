@@ -208,7 +208,8 @@ enabled here and has a calibrated threshold.
 > `kbx nli check --device vitisai --json` reports `ep_active` and `npu_firmware`. `ep_active`
 > distinguishes "not compiled in", "failed to register" and "registered" — but `registered` is not
 > proof that a subgraph landed on the NPU; only ORT's own `Actually running on NPU <n>` INFO line
-> knows how many did.
+> knows how many did. Set `GLOSSA_ORT_LOG_INFO=1` to see it (hundreds of lines per session, so it
+> is off by default): that number, not the label, is what says the accelerator is doing work.
 
 ### `[rerank]` — cross-encoder reranker
 

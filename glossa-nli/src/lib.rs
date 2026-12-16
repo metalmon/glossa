@@ -799,6 +799,16 @@ mod ort_engine {
                 .with_memory_pattern(false)
                 .map_err(|e| anyhow::anyhow!("onnx session memory pattern: {e}"))?;
         }
+        // `GLOSSA_ORT_LOG_INFO=1` raises this session's log severity to INFO. It is the only way to
+        // see ORT's own `Actually running on NPU <n>` line, and that number is the one fact that
+        // separates "the provider registered" from "the accelerator is doing work": the report can
+        // observe the first and never the second. Off by default — INFO is hundreds of lines per
+        // session.
+        if std::env::var_os("GLOSSA_ORT_LOG_INFO").is_some_and(|v| v == "1") {
+            builder = builder
+                .with_log_level(ort::logging::LogLevel::Info)
+                .map_err(|e| anyhow::anyhow!("onnx session log level: {e}"))?;
+        }
         // One provider is registered here rather than in the dispatch list above — see
         // `register_vitisai` for why it cannot be a dispatch. Order matters only in that it must
         // precede `commit_from_file`, which is where ORT partitions the graph across providers.
