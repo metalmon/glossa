@@ -927,7 +927,10 @@ endpoint=\"http://gpu:8080\"
         .unwrap();
         let mut cfg = crate::retrieve::config::RerankConfig::resolve(&g);
         let msg = http_scorer_missing_message(&cfg).expect("must report it");
-        assert!(msg.contains("http-scorer"), "names the missing feature: {msg}");
+        assert!(
+            msg.contains("http-scorer"),
+            "names the missing feature: {msg}"
+        );
         assert!(msg.contains("http://gpu:8080"), "names the endpoint: {msg}");
 
         cfg.scorer = Some("in_process".into());
