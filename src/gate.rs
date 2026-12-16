@@ -24,9 +24,17 @@ pub use score::{decide, score, Bucket, Decision, GateOutcome, GateScore};
 pub fn read_chunk_text(glossa_dir: &std::path::Path, path_loc: &str) -> anyhow::Result<String> {
     let root = glossa_dir.parent().unwrap_or(glossa_dir);
     let idx = crate::index::store::DocIndex::open_or_create(root)?;
+    read_chunk_text_from_index(root, &idx, path_loc)
+}
+
+fn read_chunk_text_from_index(
+    root: &std::path::Path,
+    idx: &crate::index::store::DocIndex,
+    path_loc: &str,
+) -> anyhow::Result<String> {
     let out = crate::tools::read(
         root,
-        &idx,
+        idx,
         None,
         path_loc,
         1,
@@ -303,9 +311,11 @@ pub fn verify_outcome_with_scorer(
 ) -> anyhow::Result<(GateOutcome, usize)> {
     let cfg = VerifyConfig::resolve(glossa_dir);
     let df = df_cache::cached_df(glossa_dir)?;
+    let root = glossa_dir.parent().unwrap_or(glossa_dir);
+    let idx = crate::index::store::DocIndex::open_or_create(root)?;
     let chunks: Vec<String> = chunk_paths
         .iter()
-        .map(|p| read_chunk_text(glossa_dir, p))
+        .map(|p| read_chunk_text_from_index(root, &idx, p))
         .collect::<anyhow::Result<_>>()?;
     let ac = score(answer, &chunks, &df, cfg.rare_df_frac);
     let answer_tokens = token::tokenize(answer).len();
@@ -739,6 +749,8 @@ mod reader_projection_tests {
 #[cfg(test)]
 mod verify_json_tests {
     use super::*;
+    use crate::model::Chunk;
+    use std::path::PathBuf;
 
     fn write_calibrated_ontology(root: &std::path::Path) {
         let g = root.join(".glossa");
@@ -748,6 +760,34 @@ mod verify_json_tests {
             "[verify]\nenabled = true\n[verify.threshold]\nsingle = 0.8\nmulti = 0.9\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn verify_chunk_reader_reuses_index_for_multiple_citations() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = crate::index::store::DocIndex::open_or_create(dir.path()).unwrap();
+        idx.write_chunks(&[
+            Chunk::labelled(
+                PathBuf::from("a.md"),
+                "md".into(),
+                String::new(),
+                "first source".into(),
+            ),
+            Chunk::labelled(
+                PathBuf::from("b.md"),
+                "md".into(),
+                String::new(),
+                "second source".into(),
+            ),
+        ])
+        .unwrap();
+
+        assert!(read_chunk_text_from_index(dir.path(), &idx, "a.md#1")
+            .unwrap()
+            .contains("first source"));
+        assert!(read_chunk_text_from_index(dir.path(), &idx, "b.md#1")
+            .unwrap()
+            .contains("second source"));
     }
 
     /// Behaviour change from the sidecar era: `verify_json` used to need a `.glossa/df` sidecar to
