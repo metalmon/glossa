@@ -570,7 +570,9 @@ pub fn nli_check(path: Option<PathBuf>, overrides: NliOverrides, json: bool) -> 
                     .or_else(|| probed.as_ref().err().map(|e| e.to_string()));
                 ep_active_label(
                     "vitisai",
-                    cfg!(feature = "nli-vitisai"),
+                    // Asked of the crate that owns the feature, never of this one: a dependent can
+                    // enable the provider without enabling its own same-named feature.
+                    glossa_nli::has_vitisai(),
                     matches!(probed, Ok(Some(_))),
                     reason.as_deref(),
                 )
@@ -1058,6 +1060,19 @@ mod tests {
         assert_eq!(npu_firmware(dir.path()), None);
         std::fs::write(dir.path().join("fw_version"), b"1.1.2.65\n").unwrap();
         assert_eq!(npu_firmware(dir.path()).as_deref(), Some("1.1.2.65"));
+    }
+
+    /// The feature plumbing is three crates deep and a row can enable the provider without
+    /// enabling its own same-named feature. A build that advertises the NPU and does not carry it
+    /// reports a registered provider from its probe while its serving path refuses to load — which
+    /// is what shipped once. This pins the two together.
+    #[cfg(feature = "nli-vitisai")]
+    #[test]
+    fn the_row_that_enables_vitisai_really_carries_the_provider() {
+        assert!(
+            glossa_nli::has_vitisai(),
+            "kb-eval's `nli-vitisai` must reach glossa-nli's own `nli-vitisai`"
+        );
     }
 
     #[test]

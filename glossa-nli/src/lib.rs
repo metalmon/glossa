@@ -354,6 +354,18 @@ pub fn vitisai_opts(
     })
 }
 
+/// Whether THIS build compiled the VitisAI provider in.
+///
+/// It lives here because this is the only crate that knows: the feature is `glossa-nli`'s, and a
+/// dependent can enable it without enabling its own same-named feature — `kb-eval`'s `nli-vitisai`
+/// reaches `glossa-nli/nli-vitisai` through `glossa/nli-dynamic`, so `cfg!(feature =
+/// "nli-vitisai")` in `glossa` is FALSE on a build that fully supports the NPU. Asking that
+/// question of the wrong crate shipped a binary whose serving path refused to load while its own
+/// probe registered the provider happily; the question is asked here now, once.
+pub const fn has_vitisai() -> bool {
+    cfg!(feature = "nli-vitisai")
+}
+
 /// [`vitisai_opts`] with the environment read: `RYZEN_AI_PATH` for the installation root, and
 /// `GLOSSA_VERIFY_NLI_VITISAI_CONFIG` for an explicit `vaip_config.json` when a caller passes none.
 ///
