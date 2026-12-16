@@ -417,9 +417,7 @@ mod ort_engine {
         Session,
     };
     use ort::value::Tensor;
-    use tokenizers::{
-        PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, TruncationStrategy,
-    };
+    use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer};
 
     use crate::harness::{self, RawForward, RerankForward, DEFAULT_MAX_SEQ_LEN};
 
@@ -1190,16 +1188,13 @@ mod ort_engine {
             let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
                 anyhow::anyhow!("tokenizer load ({}): {e}", tokenizer_path.display())
             })?;
-            // A cross-encoder scores a (query, passage) pair as one sequence; truncate the pair to the
-            // model's max length (longest-first, so the query is preserved) and pad each batch to its
-            // own longest member. Padded positions are masked by the attention mask, so the pad token
-            // id does not affect the score.
+            // Passage windowing does its own truncation, exactly as on the NLI side; a baked-in
+            // `max_length` here would cut a window again — and silently from the RIGHT, dropping
+            // the end of the passage the window was built to cover. It would also be the wrong
+            // number for any session whose declared length is not `DEFAULT_MAX_SEQ_LEN`.
+            // Padding stays per batch; masked positions never reach the score.
             tokenizer
-                .with_truncation(Some(TruncationParams {
-                    max_length: DEFAULT_MAX_SEQ_LEN,
-                    strategy: TruncationStrategy::LongestFirst,
-                    ..Default::default()
-                }))
+                .with_truncation(None)
                 .map_err(|e| anyhow::anyhow!("tokenizer truncation config: {e}"))?;
             tokenizer.with_padding(Some(PaddingParams {
                 strategy: PaddingStrategy::BatchLongest,
