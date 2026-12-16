@@ -684,7 +684,7 @@ mod ort_engine {
             Ok(Inner {
                 tokenizer,
                 session: Mutex::new(session),
-                max_seq_len: DEFAULT_MAX_SEQ_LEN,
+                max_seq_len: effective_max_seq_len(fixed_shape, DEFAULT_MAX_SEQ_LEN),
                 batch_budget_tokens: batch_tokens
                     .unwrap_or_else(harness::parse_batch_budget_tokens),
                 fixed_shape,
@@ -787,21 +787,6 @@ mod ort_engine {
         Ok(())
     }
 
-    /// Re-cut a harness batch of `n` rows × `seq` tokens into chunks of exactly `fixed_batch` ×
-    /// `fixed_seq`, the shape a session declares when its inputs are static. Each row is truncated
-    /// to `fixed_seq` or zero-padded to it with `attention_mask == 0`, and the last chunk's spare
-    /// rows are padding whose logits the caller drops.
-    ///
-    /// This exists because a model compiled for the NPU cannot have dynamic dimensions: VitisAI's
-    /// shape-inference pass fails on `[-1, -1]`, the subgraph is skipped, and inference falls back
-    /// to the CPU while every report still says the provider registered (measured on the real NPU:
-    /// `vaip_vaiml::inferShapesPass2` → `Check failed: status == 0 resolve error: 1`). The harness
-    /// stays engine-agnostic and plans token-budgeted batches as before; adapting them to the
-    /// session's declared shape is the engine's business, which is why it happens here.
-    ///
-    /// Cost, deliberately not hidden: every row is padded to `fixed_seq`, so short rows pay a full
-    /// forward. On a corpus of short rows the accelerator can lose to the CPU for exactly this
-    /// reason, and `kbx nli fit` is the instrument that says which it is.
     /// The session's declared input shape when BOTH dimensions are static, which is what an
     /// NPU-compiled model looks like; `None` for the ordinary dynamic model. Read from `input_ids`
     /// because that input exists in both heads and carries the batch and sequence dimensions.
@@ -820,6 +805,37 @@ mod ort_engine {
         }
     }
 
+    /// The row length the harness must build to. A session with a static sequence dimension
+    /// accepts nothing else, so that length — not [`DEFAULT_MAX_SEQ_LEN`] — is the cap the
+    /// tokenizer has to respect.
+    ///
+    /// This is a CORRECTNESS rule, not a tuning one. The harness encodes an NLI row as the pair
+    /// (premise window, hypothesis) and truncates it longest-first, so the hypothesis sits at the
+    /// END of the row. Had the harness kept building 512-token rows while the engine cut them to
+    /// the session's 128, the cut would have removed the hypothesis and left scores that are
+    /// nonsense while every report still said READY.
+    fn effective_max_seq_len(fixed_shape: Option<(usize, usize)>, default: usize) -> usize {
+        match fixed_shape {
+            Some((_, seq)) => seq,
+            None => default,
+        }
+    }
+
+    /// Re-cut a harness batch of `n` rows × `seq` tokens into chunks of exactly `fixed_batch` ×
+    /// `fixed_seq`, the shape a session declares when its inputs are static. Each row is truncated
+    /// to `fixed_seq` or zero-padded to it with `attention_mask == 0`, and the last chunk's spare
+    /// rows are padding whose logits the caller drops.
+    ///
+    /// This exists because a model compiled for the NPU cannot have dynamic dimensions: VitisAI's
+    /// shape-inference pass fails on `[-1, -1]`, the subgraph is skipped, and inference falls back
+    /// to the CPU while every report still says the provider registered (measured on the real NPU:
+    /// `vaip_vaiml::inferShapesPass2` → `Check failed: status == 0 resolve error: 1`). The harness
+    /// stays engine-agnostic and plans token-budgeted batches as before; adapting them to the
+    /// session's declared shape is the engine's business, which is why it happens here.
+    ///
+    /// Cost, deliberately not hidden: every row is padded to `fixed_seq`, so short rows pay a full
+    /// forward. On a corpus of short rows the accelerator can lose to the CPU for exactly this
+    /// reason, and `kbx nli fit` is the instrument that says which it is.
     fn fixed_shape_chunks(
         input_ids: &[i64],
         attention_mask: &[i64],
@@ -1220,7 +1236,7 @@ mod ort_engine {
                 tokenizer,
                 session: Mutex::new(session),
                 input_names,
-                max_seq_len: DEFAULT_MAX_SEQ_LEN,
+                max_seq_len: effective_max_seq_len(fixed_shape, DEFAULT_MAX_SEQ_LEN),
                 batch_budget_tokens: batch_tokens
                     .unwrap_or_else(harness::parse_batch_budget_tokens),
                 fixed_shape,
@@ -1739,6 +1755,17 @@ mod ort_engine {
                 msg.contains("model.fp16.onnx") && msg.contains("model.int8.onnx"),
                 "error should name both: {msg}"
             );
+        }
+
+        #[test]
+        fn a_static_sequence_dimension_becomes_the_harness_row_length() {
+            // Correctness, not tuning: an NLI row is (premise window, hypothesis) truncated
+            // longest-first, so the hypothesis is at the END. If the harness kept building rows of
+            // 512 while the session took 128, the engine's cut would drop the hypothesis and the
+            // scores would be nonsense under a READY verdict.
+            assert_eq!(effective_max_seq_len(Some((1, 128)), 512), 128);
+            assert_eq!(effective_max_seq_len(Some((2, 384)), 512), 384);
+            assert_eq!(effective_max_seq_len(None, 512), 512);
         }
 
         #[test]
