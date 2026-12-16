@@ -167,7 +167,7 @@ enabled here and has a calibrated threshold.
 
 | Key | Values / default | Meaning |
 |-----|------------------|---------|
-| `scorer` | `"in_process"` \| `"http"` | NLI scorer: `in_process` loads the model in this process; `http` offloads scoring to a remote `kbi` inference server (see `endpoint` below). Unset ⇒ no scorer ⇒ AC-only. |
+| `scorer` | `"in_process"` \| `"http"` | NLI scorer: `in_process` loads the model in this process; `http` offloads scoring to a remote `kbi` inference server (see `endpoint` below). Unset ⇒ no scorer ⇒ AC-only. **`http` needs a binary built with the `http-scorer` feature** — every engine row carries it, the engine-less `none` row deliberately does not, and there the setting does nothing (the binary says so on the first search). |
 | `model_dir` | path | Exported NLI model directory (`in_process` scorer only). |
 | `entail_index` | integer | Softmax index of the entailment class in the model's output (model-export-specific). |
 | `device` | `"cpu"` \| `"cuda"` \| `"directml"` \| `"coreml"` \| `"rocm"` \| `"vitisai"` · default `"cpu"` | Compute device for the `nli-ort` engine (`in_process` only). A single value with automatic CPU fallback (e.g. `"cuda"` runs on GPU, falling back to CPU if it can't initialize). Unknown names fall through to ORT's implicit CPU EP. A GPU device works only in a build that compiled that provider in. `"vitisai"` is the AMD XDNA2 NPU — see the note below it. |
@@ -219,7 +219,7 @@ Reorders the fetched candidate pool with a cross-encoder; off unless explicitly 
 | Key | Values / default | Meaning |
 |-----|------------------|---------|
 | `enabled` | bool · default `false` | Turn reranking on. Env `GLOSSA_RERANK_ENABLED`. |
-| `scorer` | `"in_process"` \| `"http"` | `in_process` loads the cross-encoder locally; `http` offloads to a remote `kbi` server (`endpoint` below). |
+| `scorer` | `"in_process"` \| `"http"` | `in_process` loads the cross-encoder locally; `http` offloads to a remote `kbi` server (`endpoint` below). **`http` needs a binary built with the `http-scorer` feature** — every engine row carries it, the engine-less `none` row deliberately does not, and there the setting does nothing (the binary says so on the first search). |
 | `model_dir` | path | Cross-encoder ONNX model dir (`in_process` only). |
 | `pool_size` | integer · default `50` | How many fetched candidates to rerank; set larger than the search limit to pool deeper. Env `GLOSSA_RERANK_POOL_SIZE`. |
 
