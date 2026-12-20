@@ -35,7 +35,10 @@ fn all_glossa_surfaces_expose_at_least_the_registry_tools() {
             verify_available: true,
             no_source_file: false,
             no_image: false,
-            features: FeatureSet::default(),
+            features: FeatureSet {
+                graph: true,
+                ..FeatureSet::default()
+            },
         };
         resolve_tools(&ctx)
             .iter()
