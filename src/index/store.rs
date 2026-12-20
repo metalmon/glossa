@@ -1376,7 +1376,9 @@ pub(crate) fn strip_section_anchor(input: &str) -> String {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+// `Clone` so an orchestrator can report the same statistics to more than one consumer (a gauge and
+// a caller) without moving them; it is a handful of counters, not a resource.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct IndexStats {
     pub added: usize,
     pub removed: usize,
@@ -1693,6 +1695,74 @@ pub fn dir_mtime_map(dir: &Path) -> anyhow::Result<BTreeMap<String, u128>> {
 /// (`c:{label}:` for a labeled root, plain `c:` for the back-compat empty label) so identical
 /// relpaths in two different roots never collide in the combined map. Notes live once, under
 /// `state_base/.glossa/notes` — they are not per-root.
+/// What the directory-mtime map actually costs on a REAL tree — the cheap half of "sublinear
+/// freshness", and the thing a report of a slow freshen has to be checked against first.
+///
+/// Opt-in via `GLOSSA_DIRSIG_ROOT`, because no fixture can stand in for a developer's disk and a
+/// test that quietly does nothing is worse than no test. Measured on this machine (2026-12-20)
+/// against `C:\dev`, 62 313 directories on disk: the map came back with **5 462 entries in 3.7 s**
+/// — `standard_filters` + `.gitignore` prune 91% of the tree before we stat anything, and a bare
+/// `find -type d` over the same tree takes 45 s unpruned, 1.9 s pruned. Keep this number: an
+/// embedder reported ~69 s per freshen on a tree of similar size, and without a local figure there
+/// was no way to tell a slow algorithm from a slow disk.
+#[test]
+#[ignore = "diagnostic: point GLOSSA_DIRSIG_ROOT at a real tree"]
+fn probe_dirsig_cost() {
+    let Ok(root) = std::env::var("GLOSSA_DIRSIG_ROOT") else {
+        return;
+    };
+    let state = tempfile::tempdir().unwrap();
+    let roots = vec![crate::root::Root {
+        label: String::new(),
+        path: std::path::PathBuf::from(&root),
+    }];
+    let t0 = std::time::Instant::now();
+    let map = dir_mtime_map_at(&roots, state.path()).unwrap();
+    eprintln!(
+        "dirsig map: {} entries in {:.1}s ({})",
+        map.len(),
+        t0.elapsed().as_secs_f64(),
+        root
+    );
+}
+
+/// What ONE `freshen_blocking_at` pass costs on a real tree, split into map and the rest — the
+/// number an embedder's "~69 s per pass" report has to be read against.
+///
+/// Opt-in through `GLOSSA_DIRSIG_ROOT`, same reason as [`probe_dirsig_cost`]. Set
+/// `GLOSSA_FRESHEN_DEADLINE_MS` to bound DISCOVERY the way production does — and do not read the
+/// pass time as a budget overrun: the budget stops the scan from taking further directories, while
+/// the files it already collected are indexed to completion. A pass time therefore measures how
+/// much work this pass grabbed, not how slow the engine is.
+#[test]
+#[ignore = "diagnostic: point GLOSSA_DIRSIG_ROOT at a real tree"]
+fn probe_freshen_pass_cost() {
+    let Ok(root) = std::env::var("GLOSSA_DIRSIG_ROOT") else {
+        return;
+    };
+    let state = tempfile::tempdir().unwrap();
+    let roots = vec![crate::root::Root {
+        label: String::new(),
+        path: std::path::PathBuf::from(&root),
+    }];
+    let t0 = std::time::Instant::now();
+    let map = dir_mtime_map_at(&roots, state.path()).unwrap();
+    let map_s = t0.elapsed().as_secs_f64();
+
+    let t1 = std::time::Instant::now();
+    let stats = freshen_blocking_at(&roots, state.path(), std::time::Duration::from_secs(3))
+        .expect("pass must not fail");
+    eprintln!(
+        "map {} entries in {:.1}s | whole pass {:.1}s | added={} unchanged={} ({})",
+        map.len(),
+        map_s,
+        t1.elapsed().as_secs_f64(),
+        stats.added,
+        stats.unchanged,
+        root
+    );
+}
+
 pub fn dir_mtime_map_at(
     roots: &[crate::root::Root],
     state_base: &Path,
@@ -2095,7 +2165,15 @@ fn read_retry_backoff_ms() -> u64 {
         .unwrap_or(200)
 }
 
-/// `GLOSSA_FRESHEN_DEADLINE_MS` (default 3000) — wall budget for the awaited freshen walk+reindex
+/// `GLOSSA_FRESHEN_DEADLINE_MS` (default 3000) — wall budget for DISCOVERY, not for the call.
+///
+/// Read that literally, because it is easy to read as "a pass takes at most 3 s" and an embedder
+/// did: the check sits BETWEEN directory keys in `scan_scoped_delta_at`'s loop, so once the budget
+/// is spent no further directory is scanned — but every file the scan already collected is then
+/// indexed to completion, outside any budget. Measured on a developer tree (2026-12-20): a 3 s
+/// budget discovered 3 347 files and the pass ran 123 s at ~27 documents/s, in debug and release
+/// alike. A pass always finishes and never hangs; it can honestly take minutes.
+///
 /// (Task 10, D1). Bounds `reindex_dirs_at_locked`'s scoped per-dir walk on the latency-bounded
 /// `freshen_blocking_at` path only; `kb index` (`index_dir_at_locked`) is unbounded (`deadline:
 /// None`) and always uses the full `read_retries()` budget, never this one.
@@ -3598,7 +3676,8 @@ pub fn freshen_blocking(dir: &Path, timeout: std::time::Duration) -> anyhow::Res
     )
 }
 
-/// Bring the on-disk index up to date with EVERY root, synchronously, without ever hanging — the
+/// Bring the on-disk index up to date with EVERY root, synchronously, without ever hanging (which
+/// is not the same as quickly — the wall budget bounds DISCOVERY, see `freshen_deadline_ms`) — the
 /// multi-root primitive behind the live MCP freshen path (`GlossaServer::freshen_now`). Fast path:
 /// if `.glossa/dirsig` already equals the current combined dir-map, return immediately. Else take
 /// `index.lock` (held under `state_base`) and reindex across all roots via
@@ -3609,15 +3688,36 @@ pub fn freshen_blocking_at(
     state_base: &Path,
     timeout: std::time::Duration,
 ) -> anyhow::Result<IndexStats> {
+    freshen_blocking_at_with_budget(roots, state_base, timeout, None)
+}
+
+/// [`freshen_blocking_at`] with the DISCOVERY budget supplied by the caller instead of read from
+/// `GLOSSA_FRESHEN_DEADLINE_MS`.
+///
+/// Exists because one index serves two jobs with opposite latency contracts, and a process-wide
+/// environment variable cannot express both. Freshness before serving has somebody waiting on the
+/// answer, so it takes the short budget and leaves the rest for the next pass. The first collection
+/// of a newly added folder has nobody waiting and a progress indicator instead, and there a short
+/// budget is actively harmful: each call grabs three seconds of directories, so a large folder
+/// appears to index forever (the embedder's user watched exactly that for four days).
+///
+/// `None` keeps the environment default, so every existing caller is unchanged.
+pub fn freshen_blocking_at_with_budget(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    timeout: std::time::Duration,
+    discovery_budget: Option<std::time::Duration>,
+) -> anyhow::Result<IndexStats> {
     let cur = dir_mtime_map_at(roots, state_base)?;
     if read_dirsig(state_base).as_ref() == Some(&cur) {
         return Ok(IndexStats::default());
     }
-    // Task 10 (D1): the wall budget for the awaited walk+reindex itself (checked mid-walk inside
-    // `scan_scoped_delta_at`'s per-dir loop) — separate from `lock_deadline` below, which only
-    // bounds how long we spin waiting for a PEER to release `index.lock`.
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(freshen_deadline_ms());
+    // Task 10 (D1): the wall budget for DISCOVERY (checked between directory keys inside
+    // `scan_scoped_delta_at`'s loop) — separate from `lock_deadline` below, which only bounds how
+    // long we spin waiting for a PEER to release `index.lock`.
+    let deadline = std::time::Instant::now()
+        + discovery_budget
+            .unwrap_or_else(|| std::time::Duration::from_millis(freshen_deadline_ms()));
     let lock_deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(_guard) = crate::index::lock::try_index_lock(state_base) {

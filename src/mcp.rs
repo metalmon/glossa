@@ -82,7 +82,10 @@ pub struct GlossaServer {
     /// `min_rescan_ms()` of the last attempt, `freshen_now` serves the current index unchanged
     /// rather than re-walking. Must never gate `kb index`'s own path (unaffected — CLI-only) or
     /// mask the T6/T8 dirsig holds (those live in the walk itself, not this outer clock).
-    last_freshen_ms: Arc<AtomicU64>,
+    /// The orchestrator itself (`index::freshen`): it owns the clock above, runs the pass and —
+    /// for a caller that has no richer hook — swaps the served reader. This face passes `None` for
+    /// that reader because `mark_dirty` below does the swap AND stamps the debounce clock.
+    freshener: Arc<crate::index::freshen::Freshener>,
     /// When true, `read` tool strips all image content from responses.
     no_image: bool,
     /// Mirrors `ToolContext::graph_on` (`!flags.no_graph`): whether the graph-backed surface is
@@ -273,6 +276,11 @@ impl GlossaServer {
         } else {
             crate::trace::TraceLog::disabled()
         };
+        // Built before the literal moves `roots`/`state_base` into their fields.
+        let freshener = Arc::new(crate::index::freshen::Freshener::new(
+            roots.clone(),
+            &state_base,
+        ));
         Self {
             roots,
             state_base,
@@ -286,7 +294,7 @@ impl GlossaServer {
             permanent_skips_total: Arc::new(AtomicU64::new(0)),
             empty_mount_holds: Arc::new(AtomicU64::new(0)),
             index_warm: Arc::new(AtomicBool::new(false)),
-            last_freshen_ms: Arc::new(AtomicU64::new(0)),
+            freshener,
             no_image: flags.no_image,
             graph_on: !flags.no_graph,
             manifest_cache: Arc::new(Mutex::new(ManifestCache::default())),
@@ -513,34 +521,31 @@ impl GlossaServer {
         // per-query stat-walk cost on this hot read path. A gated call is a pure no-op: it does
         // not touch `indexing`/the failure gauges, so it never masks the T6 (mid-copy) or T8
         // (empty-mount) dirsig holds, which live inside the walk this skips entirely.
-        let now = crate::trace::now_ms();
-        let last = self.last_freshen_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < crate::index::store::min_rescan_ms() {
+        // The window is checked HERE, before the gauges, and again inside `freshen`: a gated call
+        // must not move `indexing`, or it would mask the T6 (mid-copy) and T8 (empty-mount) dirsig
+        // holds that live inside the walk it skips.
+        if !self.freshener.due_now() {
             return;
         }
-        self.last_freshen_ms.store(now, Ordering::Relaxed);
         self.indexing.fetch_add(1, Ordering::AcqRel);
-        let roots = self.roots.clone();
-        let state_base = self.state_base.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            crate::index::store::freshen_blocking_at(
-                &roots,
-                &state_base,
-                std::time::Duration::from_secs(3),
-            )
-        })
-        .await;
+        let f = self.freshener.clone();
+        // `None`: the reader swap for this face is `mark_dirty`, which also stamps the debounce
+        // clock the maintenance loop waits on. Handing the reader to `freshen` as well would open
+        // a second `DocIndex` per changed pass for nothing.
+        let res = tokio::task::spawn_blocking(move || f.freshen(None)).await;
         self.indexing.fetch_sub(1, Ordering::AcqRel);
-        if let Ok(Ok(stats)) = res {
-            self.transient_failures_last_pass
-                .store(stats.transient_failures as u64, Ordering::Relaxed);
-            if stats.permanent_skips > 0 {
-                self.permanent_skips_total
-                    .fetch_add(stats.permanent_skips as u64, Ordering::Relaxed);
+        if let Ok(outcome) = res {
+            if let crate::index::freshen::Outcome::Ran(stats) = &outcome {
+                self.transient_failures_last_pass
+                    .store(stats.transient_failures as u64, Ordering::Relaxed);
+                if stats.permanent_skips > 0 {
+                    self.permanent_skips_total
+                        .fetch_add(stats.permanent_skips as u64, Ordering::Relaxed);
+                }
+                self.empty_mount_holds
+                    .store(stats.empty_mount_holds as u64, Ordering::Relaxed);
             }
-            self.empty_mount_holds
-                .store(stats.empty_mount_holds as u64, Ordering::Relaxed);
-            if stats.added + stats.removed > 0 {
+            if outcome.corpus_changed() {
                 self.mark_dirty();
             }
         }
@@ -2843,7 +2848,7 @@ mod tests {
 
     /// Task 10 (D2) spec test: a second `freshen_now` call within `GLOSSA_MIN_RESCAN_MS` of the
     /// first must skip the stat-walk entirely (serve the current index, no-op) — proven by
-    /// `last_freshen_ms` staying unchanged across the gated call. Once the window elapses, the
+    /// the freshener's clock staying unchanged across the gated call. Once the window elapses, the
     /// gate opens again and the next call DOES update the clock.
     // Holds `TEST_ENV_LOCK` across `.await` points on purpose: the guard must serialize this
     // test's `GLOSSA_MIN_RESCAN_MS` env mutation against sibling tests for the WHOLE body, and
@@ -2868,15 +2873,15 @@ mod tests {
         );
 
         srv.freshen_now().await;
-        let after_first = srv.last_freshen_ms.load(Ordering::Relaxed);
+        let after_first = srv.freshener.last_ms();
         assert_ne!(
             after_first, 0,
-            "the first (ungated) call stamps last_freshen_ms"
+            "the first (ungated) call stamps the freshener clock"
         );
 
         srv.freshen_now().await; // immediately again — well inside the 3s window
         assert_eq!(
-            srv.last_freshen_ms.load(Ordering::Relaxed),
+            srv.freshener.last_ms(),
             after_first,
             "a call within the min-rescan window is gated — the stat-walk clock is untouched"
         );
@@ -2884,7 +2889,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(3300));
         srv.freshen_now().await; // now past the window
         assert_ne!(
-            srv.last_freshen_ms.load(Ordering::Relaxed),
+            srv.freshener.last_ms(),
             after_first,
             "once the window elapses the gate opens and the next call re-walks"
         );
