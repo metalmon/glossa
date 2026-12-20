@@ -52,6 +52,24 @@ impl Outcome {
     }
 }
 
+/// The reader a pass must refresh when the corpus changed.
+///
+/// A trait rather than a concrete handle because the two faces hold different things: the MCP
+/// server has a `GraphHandle`, and an embedder that never touches the graph (`Tier::Reader`) holds
+/// a bare `DocIndex`. Passing `None` to dodge the type mismatch would drop the swap — the exact
+/// mistake this module exists to make impossible — so the obligation stays in the signature and
+/// each face says, in three lines, how its reader is reopened.
+pub trait ReaderSwap {
+    /// Reopen the served index. Called ONLY after a pass that added or removed documents.
+    fn refresh_reader(&self) -> anyhow::Result<()>;
+}
+
+impl ReaderSwap for crate::graph::handle::GraphHandle {
+    fn refresh_reader(&self) -> anyhow::Result<()> {
+        self.refresh_idx()
+    }
+}
+
 /// Whether a freshen is owed, given the clock. Pure so the window is testable without sleeping:
 /// `last_ms == 0` (never freshened) is always due.
 pub fn due(now_ms: u64, last_ms: u64, window_ms: u64) -> bool {
@@ -133,8 +151,9 @@ impl Freshener {
     /// dead on the network folders this engine targets. Leaving the swap to the caller is the one
     /// mistake that produces a silent, permanent "the index never updates", so the only way to get
     /// a pass is to hand over the reader that must follow it. `None` is for a caller that has not
-    /// opened one yet (the server builds its handle lazily).
-    pub fn freshen(&self, reader: Option<&crate::graph::handle::GraphHandle>) -> Outcome {
+    /// opened one yet (the server builds its handle lazily) — NOT a way around the type: implement
+    /// [`ReaderSwap`] over whatever holds your `DocIndex` instead.
+    pub fn freshen(&self, reader: Option<&dyn ReaderSwap>) -> Outcome {
         if !self.due_now() {
             return Outcome::Skipped;
         }
@@ -153,7 +172,7 @@ impl Freshener {
 
         if outcome.corpus_changed() {
             if let Some(h) = reader {
-                if let Err(e) = h.refresh_idx() {
+                if let Err(e) = h.refresh_reader() {
                     tracing::warn!(
                         "search index refresh after freshen failed \
                          (serving may be stale until the next change): {e:#}"
@@ -208,6 +227,70 @@ mod tests {
         assert!(Outcome::Ran(r).corpus_changed(), "so is a removed one");
         assert!(!Outcome::Skipped.corpus_changed());
         assert!(!Outcome::Failed("x".into()).corpus_changed());
+    }
+
+    /// The reader is refreshed exactly when documents moved, and not otherwise.
+    ///
+    /// This is the contract the whole module exists for: an embedder that holds a bare `DocIndex`
+    /// implements [`ReaderSwap`] over it and can no longer forget the step, the way a naive
+    /// `index.reload()` on an already-open handle forgets it — that handle never sees a commit made
+    /// through freshen's own `Index`. The "not otherwise" half matters too: reopening the index on
+    /// every gated call would put a cold open on the hot read path.
+    #[test]
+    fn the_reader_is_refreshed_exactly_when_the_corpus_moved() {
+        struct Counting(std::cell::Cell<usize>);
+        impl ReaderSwap for Counting {
+            fn refresh_reader(&self) -> anyhow::Result<()> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(
+            corpus.path().join("note.md"),
+            "# Note
+
+барбарис
+",
+        )
+        .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = || {
+            vec![Root {
+                label: String::new(),
+                path: corpus.path().to_path_buf(),
+            }]
+        };
+        let seen = Counting(std::cell::Cell::new(0));
+
+        let first = Freshener::new(roots(), state.path());
+        assert!(
+            first.freshen(Some(&seen)).corpus_changed(),
+            "the first pass indexes the note"
+        );
+        assert_eq!(
+            seen.0.get(),
+            1,
+            "a changed corpus refreshes the reader once"
+        );
+
+        // Second call on the SAME freshener: inside the window, so nothing runs.
+        assert_eq!(first.freshen(Some(&seen)), Outcome::Skipped);
+        assert_eq!(seen.0.get(), 1, "a gated call must not reopen the index");
+
+        // A fresh clock, but the corpus has not moved: the pass runs and still must not refresh.
+        let again = Freshener::new(roots(), state.path());
+        let out = again.freshen(Some(&seen));
+        assert!(
+            !out.corpus_changed(),
+            "nothing moved on the second pass: {out:?}"
+        );
+        assert_eq!(
+            seen.0.get(),
+            1,
+            "an unchanged corpus must not reopen the index"
+        );
     }
 
     /// The discovery budget must actually REACH the scan, and spending it must not cost the work.
