@@ -6,6 +6,38 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`kbi --cache-dir` no longer defaults into the shared temp directory.** It was
+  `<temp>/glossa-inference-cache`, a predictable path under a world-writable directory that any
+  other user on the host can pre-create as a symlink or pre-seed — and what lands there is model
+  weights, which this process loads and executes. The default is now a per-user location
+  (`$XDG_CACHE_HOME/glossa`, `%LOCALAPPDATA%\glossa`, or `$HOME/.cache/glossa`), and when none of
+  those can be determined `kbi` refuses to start rather than pick a shared path. Deployments that
+  relied on the old default will download once into the new one; pass `--cache-dir` to put the
+  models where they belong on that machine. A server pointed at explicit `--nli-model-dir` /
+  `--rerank-model-dir` resolves no cache dir at all and is unaffected.
+
+### Added
+
+- **`device = "vitisai"` — NLI on the AMD XDNA2 NPU (Ryzen AI), Linux.** Ships in the `rocm`
+  archive, which already had the right shape: nothing bundled, `ORT_DYLIB_PATH` pointed at a vendor
+  runtime — here AMD's own ONNX Runtime from the Ryzen AI package. One archive, two providers,
+  chosen at runtime. New `[verify.nli].vitisai_cache` (env `GLOSSA_VERIFY_NLI_VITISAI_CACHE`) says
+  where compiled subgraphs live; `gpu_id` and `gpu_mem_mb` are now **rejected** with this device
+  rather than ignored, because it binds the one NPU and exposes no memory cap.
+- **The reranker takes `device = "vitisai"` too.** Same provider, same registration path, same cache
+  directory (the provider keys its contents by graph signature, so both models coexist there and an
+  operator mounts one path): `[rerank] vitisai_cache`, `kbx rerank check --device vitisai`, and the
+  `kbi` reranker session. Verified on the NPU through `kbx nli check` first, which is why the
+  plumbing is shared rather than copied.
+- **`kbx nli check` reports `npu_firmware`** (read from the driver's own sysfs, no vendor tool) and
+  prints `ep_active` in the human report, not only in `--json`. For `vitisai`, `ep_active`
+  distinguishes "not compiled in" from "failed to register" from "registered" — the generic wording
+  rendered the first two as plain CPU, which is indistinguishable from a CPU-only machine. A stale
+  NPU firmware is what this buys: on 1.0.0.166 the provider registers, the session builds, the
+  command goes to the NPU and never returns, and `dmesg` is silent.
+
 ## [0.5.12] — 2026-12-14
 
 Driven by a pilot on Astra Linux SE 1.8.7.65 — an air-gapped machine with an AMD iGPU — where every

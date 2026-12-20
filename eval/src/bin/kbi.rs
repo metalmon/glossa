@@ -214,7 +214,14 @@ fn serve_blocking(
     let scheme = if tls.is_some() { "https" } else { "http" };
     let max_body_bytes = args.max_body_bytes;
     let no_cap = args.max_concurrency.is_none();
-    let rt = tokio::runtime::Runtime::new()?;
+    // Not `Runtime::new()`: every thread this runtime spawns needs a bigger stack than tokio's
+    // 2 MiB default, because AMD's VitisAI provider selects AIE kernels by recursing over the
+    // graph on the FIRST forward pass — which runs on a blocking-pool thread. See
+    // `infer::worker_stack_bytes` for the incident this is measured against.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(kb_eval::infer::worker_stack_bytes())
+        .build()?;
     rt.block_on(async move {
         // Resolve dirs (download if needed) and BIND before loading, so `/health` serves 503 while
         // the models load rather than refusing connections (k8s-style readiness).
@@ -356,12 +363,38 @@ fn main() {
         feature = "nli-coreml",
         feature = "nli-cpu",
         feature = "nli-cuda",
-        feature = "nli-rocm"
+        feature = "nli-rocm",
+        feature = "nli-vitisai"
     )
 ))]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// `kbx nli check` refuses these knobs with `device = vitisai`; so must the server, and before
+    /// it resolves a model dir — the refusal is a configuration error, not something to discover
+    /// after a download.
+    #[test]
+    fn serve_refuses_the_gpu_knobs_vitisai_cannot_honor() {
+        let cli = Cli::try_parse_from([
+            "kbi",
+            "--device",
+            "vitisai",
+            "--gpu-id",
+            "0",
+            "--nli-model-dir",
+            "/nonexistent",
+        ])
+        .unwrap();
+        let err = match kb_eval::infer::state::build_state(&cli.serve) {
+            Err(e) => e.to_string(),
+            Ok(_) => {
+                panic!("gpu_id means nothing to the VitisAI provider; build_state must refuse")
+            }
+        };
+        assert!(err.contains("gpu_id"), "{err}");
+        assert!(err.contains("vitisai"), "{err}");
+    }
 
     #[test]
     fn bare_flags_serve_and_the_subcommands_are_service_and_fit() {

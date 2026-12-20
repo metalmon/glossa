@@ -56,7 +56,14 @@ mod engine {
     // Engine-neutral: `Nli`/`Reranker` resolve to whichever engine this build compiled, and
     // the two loaders take the full ORT argument list with the burn bodies ignoring what has
     // no analogue. The server has no business knowing which engine it is serving.
-    use glossa_nli::{load_nli, load_reranker, probe_gpu_ep, probe_rerank_ep, Nli, Reranker};
+    use glossa_nli::{
+        load_nli, load_reranker, probe_gpu_ep, probe_rerank_ep, vitisai_opts_from_env, Nli,
+        Reranker,
+    };
+
+    // Engine-neutral and therefore outside this module, so it stays testable on builds with no
+    // engine compiled in.
+    use super::vitisai_cache_from;
 
     use super::{parse_variant, resolve_model_dir};
     use crate::infer::cli::ServeArgs;
@@ -96,13 +103,38 @@ mod engine {
         rerank_batch_tokens: Option<usize>,
         fit: bool,
         fit_max_rows: usize,
+        /// Resolved once at build time so `warm` never re-reads the environment, and `None`
+        /// whenever the NPU was not asked for — see [`vitisai_cache_from`].
+        vitisai_cache: Option<PathBuf>,
     }
 
     /// Resolve model dirs (downloading a variant if only a repo is given) and return a
     /// NOT-YET-READY state (empty pools, `ready = false`). The caller binds the socket, then calls
     /// [`ServerState::warm`].
     pub fn build_state(args: &ServeArgs) -> Result<ServerState> {
-        let cache = args.cache_dir();
+        // First, before a model dir is resolved or downloaded: a knob the chosen device cannot
+        // honor is a configuration error, and finding that out after a 400 MB download helps
+        // nobody. `kbx nli check` refuses the same pair at its own CLI boundary.
+        glossa::config_util::reject_device_options(
+            args.device.as_deref().unwrap_or("cpu"),
+            args.gpu_id,
+            args.gpu_mem_mb,
+        )?;
+        let providers = glossa::config_util::expand_device(args.device.as_deref());
+        let wants_npu = providers.iter().any(|p| p == "vitisai");
+        // The cache dir is needed only when something is actually downloaded, or when the NPU needs
+        // somewhere to keep compiled subgraphs. A server pointed at explicit model dirs must not
+        // fail because this machine has no HOME to derive a default from.
+        let needs_cache = wants_npu
+            || (args.nli_model_dir.is_none() && args.nli_repo.is_some())
+            || (args.rerank_model_dir.is_none() && args.rerank_repo.is_some());
+        let cache = if needs_cache {
+            args.cache_dir()?
+        } else {
+            // Never read: `resolve_model_dir` returns before touching it when a dir is explicit or
+            // no repo is given, which is exactly the case this branch covers.
+            PathBuf::new()
+        };
         let nli_dir = resolve_model_dir(
             args.nli_model_dir.as_deref(),
             args.nli_repo.as_deref(),
@@ -117,6 +149,14 @@ mod engine {
             &cache,
             "rerank",
         )?;
+        // Resolved here, not in `warm`, so a server asked for the NPU without a usable cache
+        // location fails before it binds a socket rather than at first load.
+        let vitisai_cache = wants_npu.then(|| {
+            vitisai_cache_from(
+                std::env::var("GLOSSA_VERIFY_NLI_VITISAI_CACHE").ok(),
+                &cache,
+            )
+        });
         if nli_dir.is_none() && rerank_dir.is_none() {
             bail!("no model given: pass --nli-model-dir/--nli-repo and/or --rerank-model-dir/--rerank-repo");
         }
@@ -137,13 +177,14 @@ mod engine {
             nli_dir,
             rerank_dir,
             entail_index: args.entail_index,
-            providers: glossa::config_util::expand_device(args.device.as_deref()),
+            providers,
             gpu_id: args.gpu_id,
             gpu_mem_mb: args.gpu_mem_mb,
             nli_batch_tokens: args.nli_batch_tokens,
             rerank_batch_tokens: args.rerank_batch_tokens,
             fit: args.fit,
             fit_max_rows: args.fit_max_rows,
+            vitisai_cache,
         })
     }
 
@@ -167,12 +208,20 @@ mod engine {
                 );
             }
             if let Some(d) = &self.nli_dir {
+                // The VitisAI provider needs AMD's config and a cache directory before any session
+                // exists. Unlike the serving path in `glossa::gate`, kbi has no corpus state dir to
+                // put the cache in — see `vitisai_cache_from`.
+                let vitisai = match &self.vitisai_cache {
+                    Some(cache) => Some(vitisai_opts_from_env(None, cache)?),
+                    None => None,
+                };
                 let ep = probe_gpu_ep(
                     d,
                     self.entail_index,
                     &self.providers,
                     self.gpu_id,
                     self.gpu_mem_mb,
+                    vitisai.as_ref(),
                 )
                 .ok()
                 .flatten();
@@ -184,14 +233,27 @@ mod engine {
                     self.gpu_mem_mb,
                     self.nli_batch_tokens,
                     None,
+                    vitisai.as_ref(),
                 )?;
                 *self.nli.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
                 *self.nli_ep.lock().unwrap_or_else(|e| e.into_inner()) = ep;
             }
             if let Some(d) = &self.rerank_dir {
-                let ep = probe_rerank_ep(d, &self.providers, self.gpu_id, self.gpu_mem_mb)
-                    .ok()
-                    .flatten();
+                // One resolution serves both models: the provider keys its cache by graph
+                // signature, so the NLI session and this one share the directory safely.
+                let vitisai = match &self.vitisai_cache {
+                    Some(cache) => Some(vitisai_opts_from_env(None, cache)?),
+                    None => None,
+                };
+                let ep = probe_rerank_ep(
+                    d,
+                    &self.providers,
+                    self.gpu_id,
+                    self.gpu_mem_mb,
+                    vitisai.as_ref(),
+                )
+                .ok()
+                .flatten();
                 let session = load_reranker(
                     d,
                     &self.providers,
@@ -199,6 +261,7 @@ mod engine {
                     self.gpu_mem_mb,
                     self.rerank_batch_tokens,
                     None,
+                    vitisai.as_ref(),
                 )?;
                 *self.rerank.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
                 *self.rerank_ep.lock().unwrap_or_else(|e| e.into_inner()) = ep;
@@ -366,9 +429,40 @@ mod engine {
     }
 }
 
+/// Where `kbi` keeps VitisAI's compiled subgraphs: `GLOSSA_VERIFY_NLI_VITISAI_CACHE` when set — in
+/// a container that is how an operator keeps the cache outside the image — else a subdirectory of
+/// the server's cache dir.
+///
+/// Inheriting that directory is safe only because it is itself safe: [`ServeArgs::cache_dir`]
+/// resolves to an explicit `--cache-dir` or a per-user location and refuses to fall back to a
+/// shared temp path. What lands here is compiled artifacts handed to the NPU, so that rule lives in
+/// one place instead of being re-decided here.
+// Unused on the `none` row: `mod engine`, its only caller, needs an engine compiled in.
+#[allow(dead_code)]
+fn vitisai_cache_from(env: Option<String>, server_cache_dir: &Path) -> PathBuf {
+    env.filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| server_cache_dir.join("vitisai-cache"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vitisai_cache_takes_the_env_var_or_sits_under_the_server_cache_dir() {
+        // The server's cache dir is safe by construction (see `ServeArgs::cache_dir`), so the NPU
+        // cache simply lives under it; the refusal to use a shared temp path lives there, once.
+        let server_cache = Path::new("/srv/glossa-models");
+        assert_eq!(
+            vitisai_cache_from(Some("/mnt/cache".to_string()), server_cache),
+            PathBuf::from("/mnt/cache")
+        );
+        assert_eq!(
+            vitisai_cache_from(None, server_cache),
+            server_cache.join("vitisai-cache")
+        );
+    }
 
     #[test]
     fn resolve_model_dir_prefers_explicit_dir() {

@@ -92,6 +92,11 @@ pub struct VerifyConfig {
     /// expose no memory option in this ort version and ignore it. Sourced from env
     /// `GLOSSA_VERIFY_NLI_GPU_MEM_MB` else ontology `[verify.nli].ep_mem_limit_mb`.
     pub execution_provider_mem_limit_mb: Option<usize>,
+    /// Where the VitisAI execution provider keeps compiled subgraphs. Always concrete: compiled
+    /// subgraphs are corpus state, so they default beside the rest of it (`<glossa_dir>/
+    /// vitisai-cache`) rather than in the model directory, which is shared and may be read-only.
+    /// Only read when `device = "vitisai"`; see `glossa_nli::vitisai_opts`.
+    pub vitisai_cache: PathBuf,
     /// Per-batch token budget for the in-process NLI session. `None` ⇒ the engine default.
     /// Env `GLOSSA_VERIFY_NLI_BATCH_TOKENS`, then `[verify.nli].batch_tokens`. `in_process` only,
     /// and it ADDS UP with `[rerank].batch_tokens` on a shared device — an ORT arena never returns
@@ -226,6 +231,9 @@ impl VerifyConfig {
             // (no memory options — today's behavior). Non-integer env value is dropped by env_usize.
             execution_provider_mem_limit_mb: env_usize("GLOSSA_VERIFY_NLI_GPU_MEM_MB")
                 .or_else(|| ont.as_ref().and_then(|o| o.verify_nli_gpu_mem_mb())),
+            vitisai_cache: env_string("GLOSSA_VERIFY_NLI_VITISAI_CACHE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| glossa_dir.join("vitisai-cache")),
             // Per-engine env beats the ontology; `GLOSSA_NLI_BATCH_TOKENS` remains the blunt
             // fallback that moves both engines at once. `in_process` only — see
             // `retrieve::config::compute_knobs_inert`.
@@ -250,6 +258,26 @@ impl VerifyConfig {
             }),
             nli_thresholds_defaulted: false,
         };
+        // `vitisai` takes neither a device id nor a memory cap: the VitisAI EP binds the one NPU
+        // and is configured by a config file plus a cache directory. Carrying these through would
+        // look, from the engine's side, exactly like honoring them, so they are dropped here and
+        // said out loud. This resolver stays fail-open by construction (see its doc comment) —
+        // the hard refusal lives at the CLI, where a human typed the flag.
+        if cfg
+            .execution_providers
+            .first()
+            .is_some_and(|p| p == "vitisai")
+        {
+            if let Some(id) = cfg.execution_provider_device.take() {
+                tracing::warn!(gpu_id = id, "device = vitisai takes no gpu_id; ignoring it");
+            }
+            if let Some(mb) = cfg.execution_provider_mem_limit_mb.take() {
+                tracing::warn!(
+                    gpu_mem_mb = mb,
+                    "device = vitisai takes no gpu_mem_mb; ignoring it"
+                );
+            }
+        }
         // A corpus that asks for NLI but has never been calibrated gets the conservative defaults
         // rather than silence. Without this, `is_nli_ready` was false, the scorer was never
         // called, and `mode = "nli"` ran plain AC while reporting itself as configured. `mode = Ac`
@@ -635,6 +663,47 @@ mod tests {
     }
 
     #[test]
+    fn vitisai_cache_defaults_beside_the_corpus_state() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+        let c = VerifyConfig::resolve(&g);
+        // Compiled subgraphs are corpus state, so they live with the rest of it rather than in the
+        // model directory (which is shared and may be read-only).
+        assert_eq!(c.vitisai_cache, g.join("vitisai-cache"));
+    }
+
+    #[test]
+    fn vitisai_drops_the_gpu_knobs_it_cannot_honor() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("GLOSSA_VERIFY_NLI_DEVICE");
+        std::env::remove_var("GLOSSA_VERIFY_NLI_GPU_ID");
+        std::env::remove_var("GLOSSA_VERIFY_NLI_GPU_MEM_MB");
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(
+            g.join("ontology.toml"),
+            "[verify.nli]\nscorer=\"in_process\"\nmodel_dir=\"/x\"\ndevice=\"vitisai\"\ngpu_id=1\ngpu_mem_mb=512\n",
+        )
+        .unwrap();
+        let c = VerifyConfig::resolve(&g);
+        assert_eq!(
+            c.execution_providers,
+            vec!["vitisai".to_string(), "cpu".to_string()]
+        );
+        // The VitisAI EP binds the one NPU and exposes no memory cap: carrying these through
+        // would look, from the engine's side, exactly like honoring them.
+        assert_eq!(c.execution_provider_device, None);
+        assert_eq!(c.execution_provider_mem_limit_mb, None);
+    }
+
+    #[test]
     fn nli_scorer_config_defaults_when_absent() {
         let _env = crate::TEST_ENV_LOCK
             .lock()
@@ -855,6 +924,7 @@ mod tests {
             execution_providers: vec!["cpu".into()],
             execution_provider_device: None,
             execution_provider_mem_limit_mb: None,
+            vitisai_cache: std::path::PathBuf::from("/nonexistent/vitisai-cache"),
             batch_tokens: None,
             intra_threads: None,
             endpoint: None,

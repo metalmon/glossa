@@ -167,12 +167,13 @@ enabled here and has a calibrated threshold.
 
 | Key | Values / default | Meaning |
 |-----|------------------|---------|
-| `scorer` | `"in_process"` \| `"http"` | NLI scorer: `in_process` loads the model in this process; `http` offloads scoring to a remote `kbi` inference server (see `endpoint` below). Unset ⇒ no scorer ⇒ AC-only. |
+| `scorer` | `"in_process"` \| `"http"` | NLI scorer: `in_process` loads the model in this process; `http` offloads scoring to a remote `kbi` inference server (see `endpoint` below). Unset ⇒ no scorer ⇒ AC-only. **`http` needs a binary built with the `http-scorer` feature** — every engine row carries it, the engine-less `none` row deliberately does not, and there the setting does nothing (the binary says so on the first search). |
 | `model_dir` | path | Exported NLI model directory (`in_process` scorer only). |
 | `entail_index` | integer | Softmax index of the entailment class in the model's output (model-export-specific). |
-| `device` | `"cpu"` \| `"cuda"` \| `"directml"` \| `"coreml"` \| `"rocm"` · default `"cpu"` | Compute device for the `nli-ort` engine (`in_process` only). A single value with automatic CPU fallback (e.g. `"cuda"` runs on GPU, falling back to CPU if it can't initialize). Unknown names fall through to ORT's implicit CPU EP. A GPU device works only in a build that compiled that provider in. |
-| `gpu_id` | integer · default unset | GPU device id the CUDA/DirectML/ROCm provider binds to; unset ⇒ the provider's default device. |
-| `gpu_mem_mb` | integer · default unset | GPU arena memory cap (MB) for the provider, so NLI can share a GPU with an LLM. Effective on CUDA; ROCm honors only arena growth; DirectML/CoreML expose no memory option. |
+| `device` | `"cpu"` \| `"cuda"` \| `"directml"` \| `"coreml"` \| `"rocm"` \| `"vitisai"` · default `"cpu"` | Compute device for the `nli-ort` engine (`in_process` only). A single value with automatic CPU fallback (e.g. `"cuda"` runs on GPU, falling back to CPU if it can't initialize). Unknown names fall through to ORT's implicit CPU EP. A GPU device works only in a build that compiled that provider in. `"vitisai"` is the AMD XDNA2 NPU — see the note below it. |
+| `gpu_id` | integer · default unset | GPU device id the CUDA/DirectML/ROCm provider binds to; unset ⇒ the provider's default device. Rejected outright with `device = "vitisai"`, which binds the one NPU and has no device selector. |
+| `gpu_mem_mb` | integer · default unset | GPU arena memory cap (MB) for the provider, so NLI can share a GPU with an LLM. Effective on CUDA; ROCm honors only arena growth; DirectML/CoreML expose no memory option. Rejected outright with `device = "vitisai"`, which exposes none. |
+| `vitisai_cache` | path · default `<corpus>/.glossa/vitisai-cache` | Where the VitisAI provider keeps compiled subgraphs. Compiled once per graph signature at session creation, so a cache that does not survive a restart costs that compile every time. Env `GLOSSA_VERIFY_NLI_VITISAI_CACHE`. |
 | `batch_tokens` | integer > 0 · default unset | Per-batch token budget for this engine's session (`in_process` only); see the note under `[rerank]` — it ADDS UP with the reranker's. Validated at load. Env `GLOSSA_VERIFY_NLI_BATCH_TOKENS`. |
 | `intra_threads` | integer > 0 · default unset | ONNX Runtime intra-op threads for this engine's session (`in_process` only). Unset ⇒ the engine default of 1. Env `GLOSSA_VERIFY_NLI_INTRA_THREADS`. |
 | `endpoint` | URL · default unset | `scorer = "http"` only: base URL of the remote `kbi` server (e.g. `https://gpuhost:8071`). Env `GLOSSA_VERIFY_NLI_HTTP_ENDPOINT`. |
@@ -187,6 +188,29 @@ enabled here and has a calibrated threshold.
 > (the CPU fallback is automatic), `ep_device = N` → `gpu_id = N`, `ep_mem_limit_mb = N` →
 > `gpu_mem_mb = N`. The same rename applies to `[rerank]`.
 
+> **`device = "vitisai"` — the AMD XDNA2 NPU (Ryzen AI).** Ships in the `rocm` archive, which
+> bundles no runtime: point `ORT_DYLIB_PATH` at AMD's own `libonnxruntime.so` from the Ryzen AI
+> package and let `RYZEN_AI_PATH` be set (the package's `/etc/profile.d/ryzen-ai-runtime.sh` does
+> it), which is where `vaip_config.json` is found — or name that file directly with
+> `GLOSSA_VERIFY_NLI_VITISAI_CONFIG`, which is the way out if a future Ryzen AI release moves the
+> `voe-4.0-linux_x86_64` directory the derived path contains. Linux only.
+>
+> Four things are required and three of them fail quietly:
+>
+> - **firmware ≥ 1.1.x.** On the 1.0.0.166 that distributions still ship, the provider registers,
+>   the session builds, the command goes to the NPU and never comes back — and `dmesg` says nothing
+>   at all. `kbx nli check` prints `npu_firmware` for exactly this reason.
+> - **`--ulimit memlock=-1:-1`** in a container, or XRT fails to map its 64 MiB with `EAGAIN`.
+> - **`XILINX_XRT=/opt/xilinx/xrt`**, or the provider announces "XRT is not installed … generates
+>   model binaries only" and silently skips execution. `LD_LIBRARY_PATH` alone does not satisfy it.
+> - a `vitisai_cache` that survives restarts, or every start recompiles the graph.
+>
+> `kbx nli check --device vitisai --json` reports `ep_active` and `npu_firmware`. `ep_active`
+> distinguishes "not compiled in", "failed to register" and "registered" — but `registered` is not
+> proof that a subgraph landed on the NPU; only ORT's own `Actually running on NPU <n>` INFO line
+> knows how many did. Set `GLOSSA_ORT_LOG_INFO=1` to see it (hundreds of lines per session, so it
+> is off by default): that number, not the label, is what says the accelerator is doing work.
+
 ### `[rerank]` — cross-encoder reranker
 
 Reorders the fetched candidate pool with a cross-encoder; off unless explicitly enabled. Written by
@@ -195,7 +219,7 @@ Reorders the fetched candidate pool with a cross-encoder; off unless explicitly 
 | Key | Values / default | Meaning |
 |-----|------------------|---------|
 | `enabled` | bool · default `false` | Turn reranking on. Env `GLOSSA_RERANK_ENABLED`. |
-| `scorer` | `"in_process"` \| `"http"` | `in_process` loads the cross-encoder locally; `http` offloads to a remote `kbi` server (`endpoint` below). |
+| `scorer` | `"in_process"` \| `"http"` | `in_process` loads the cross-encoder locally; `http` offloads to a remote `kbi` server (`endpoint` below). **`http` needs a binary built with the `http-scorer` feature** — every engine row carries it, the engine-less `none` row deliberately does not, and there the setting does nothing (the binary says so on the first search). |
 | `model_dir` | path | Cross-encoder ONNX model dir (`in_process` only). |
 | `pool_size` | integer · default `50` | How many fetched candidates to rerank; set larger than the search limit to pool deeper. Env `GLOSSA_RERANK_POOL_SIZE`. |
 
@@ -209,7 +233,8 @@ hint of which manual it belongs to; it is measurably worth a few points of retri
 the model reads the prefix's topic rather than its mere presence, which is why it is always the
 hit's own path and never a default.
 
-| `device` / `gpu_id` / `gpu_mem_mb` | as in `[verify.nli]` | Compute device + GPU knobs (`in_process`). Same single-value/auto-CPU-fallback semantics + the same migration from the old `execution_providers`/`ep_*` keys. |
+| `device` / `gpu_id` / `gpu_mem_mb` | as in `[verify.nli]` | Compute device + GPU knobs (`in_process`). Same single-value/auto-CPU-fallback semantics + the same migration from the old `execution_providers`/`ep_*` keys. `"vitisai"` works here too, with the same four requirements as the verifier's. |
+| `vitisai_cache` | path · default `<corpus>/.glossa/vitisai-cache` | Where the VitisAI provider keeps this model's compiled subgraphs. Shares the verifier's directory on purpose — the provider keys its contents by graph signature, so two models coexist and an operator has one path to mount. Env `GLOSSA_VERIFY_NLI_VITISAI_CACHE` (one variable for both). |
 | `batch_tokens` | integer > 0 · default unset | Per-batch token budget (`in_process` only). A batch fills while `rows × longest_row ≤ batch_tokens`, so short passages batch more densely than full-length ones. Unset ⇒ the engine default. A configured budget is validated at load: a size the device cannot take fails there, naming the number, rather than on the first query. Env `GLOSSA_RERANK_BATCH_TOKENS`. |
 | `intra_threads` | integer > 0 · default unset | ONNX Runtime intra-op threads for this engine's session (`in_process` only). Unset ⇒ the engine default of 1. Env `GLOSSA_RERANK_INTRA_THREADS`. |
 | `endpoint` / `timeout_ms` / `api_key` | as in `[verify.nli]` | `scorer = "http"` remote endpoint, timeout, and optional Bearer key. Env `GLOSSA_RERANK_HTTP_ENDPOINT` / `_TIMEOUT_MS` / `_API_KEY`. |

@@ -140,6 +140,7 @@ mod tests {
             enabled: true,
             rare_df_frac: 0.03,
             min_answer_tokens: 10,
+            vitisai_cache: std::path::PathBuf::from("/nonexistent/vitisai-cache"),
             threshold_single: None,
             threshold_multi: None,
             mode: VerifyMode::Nli,

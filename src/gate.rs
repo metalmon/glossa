@@ -212,6 +212,35 @@ pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
         );
         return None;
     }
+    // The VitisAI provider needs AMD's vaip_config.json and a cache directory before the session
+    // exists. Resolution failing is loud and then falls back to AC-only, like every other load
+    // failure in this function — `kbx nli check` is what turns that into a verdict.
+    let vitisai = if cfg
+        .execution_providers
+        .first()
+        .is_some_and(|p| p == "vitisai")
+    {
+        // Say which of the two things is missing. Without this, a binary built without the
+        // provider reported whatever came next — typically an unset RYZEN_AI_PATH — and sent the
+        // operator hunting an environment variable for a problem that is the build.
+        if !glossa_nli::has_vitisai() {
+            eprintln!(
+                "[verify.nli] device = \"vitisai\" but this binary was built without the \
+                 `nli-vitisai` feature: the provider cannot be registered, so scoring would run on \
+                 the CPU — falling back to AC-only. Use a build that carries it (the `rocm` row)."
+            );
+            return None;
+        }
+        match glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache) {
+            Ok(opts) => Some(opts),
+            Err(e) => {
+                eprintln!("[verify.nli] device = \"vitisai\": {e} — falling back to AC-only");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     match glossa_nli::InProcessNli::load(
         dir,
         cfg.entail_index,
@@ -220,6 +249,7 @@ pub fn resolve_scorer(cfg: &VerifyConfig) -> Option<Box<dyn nli::NliScorer>> {
         cfg.execution_provider_mem_limit_mb,
         cfg.batch_tokens,
         cfg.intra_threads,
+        vitisai.as_ref(),
     ) {
         Ok(s) => Some(Box::new(s)),
         Err(e) => {
@@ -451,6 +481,7 @@ mod resolve_scorer_tests {
             execution_providers: vec!["cpu".into()],
             execution_provider_device: None,
             execution_provider_mem_limit_mb: None,
+            vitisai_cache: std::path::PathBuf::from("/nonexistent/vitisai-cache"),
             batch_tokens: None,
             intra_threads: None,
             endpoint: None,

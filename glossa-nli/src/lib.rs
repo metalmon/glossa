@@ -135,6 +135,7 @@ pub fn load_nli(
     mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     intra_threads: Option<usize>,
+    vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Nli> {
     InProcessNli::load(
         model_dir,
@@ -144,6 +145,7 @@ pub fn load_nli(
         mem_limit_mb,
         batch_tokens,
         intra_threads,
+        vitisai,
     )
 }
 
@@ -160,6 +162,7 @@ pub fn load_nli(
     _mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     _intra_threads: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Nli> {
     let nli = InProcessBurnNli::load(model_dir, entail_index)?;
     Ok(match batch_tokens {
@@ -177,6 +180,7 @@ pub fn load_reranker(
     mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     intra_threads: Option<usize>,
+    vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Reranker> {
     InProcessReranker::load(
         model_dir,
@@ -185,6 +189,7 @@ pub fn load_reranker(
         mem_limit_mb,
         batch_tokens,
         intra_threads,
+        vitisai,
     )
 }
 
@@ -197,6 +202,7 @@ pub fn load_reranker(
     _mem_limit_mb: Option<usize>,
     batch_tokens: Option<usize>,
     _intra_threads: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Reranker> {
     let rr = InProcessBurnReranker::load(model_dir)?;
     Ok(match batch_tokens {
@@ -214,6 +220,7 @@ pub fn probe_rerank_ep(
     _providers: &[String],
     _device_id: Option<i32>,
     _mem_limit_mb: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Option<String>> {
     Ok(None)
 }
@@ -228,8 +235,161 @@ pub fn probe_gpu_ep(
     _providers: &[String],
     _device_id: Option<i32>,
     _mem_limit_mb: Option<usize>,
+    _vitisai: Option<&VitisAiOpts>,
 ) -> anyhow::Result<Option<String>> {
     Ok(None)
+}
+
+/// What the VitisAI execution provider needs to be registered: AMD's `vaip_config.json` and a
+/// directory to keep compiled subgraphs in. Engine-agnostic on purpose — it is two paths, and the
+/// burn stubs mirror the ORT signatures exactly, so the type has to exist on every engine build.
+///
+/// There is deliberately no `cache_key` field; see [`vitisai_kv`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VitisAiOpts {
+    pub config_file: std::path::PathBuf,
+    pub cache_dir: std::path::PathBuf,
+}
+
+/// The provider options, in the order ORT's generic
+/// `SessionOptionsAppendExecutionProvider(so, "VitisAI", keys, values, n)` wants them.
+///
+/// `cache_key` is NOT set. The EP derives one from the graph signature, and a key we pinned
+/// ourselves would hand a changed model whatever the previous model had cached.
+pub fn vitisai_kv(opts: &VitisAiOpts) -> Vec<(&'static str, String)> {
+    vec![
+        ("config_file", opts.config_file.display().to_string()),
+        ("cache_dir", opts.cache_dir.display().to_string()),
+    ]
+}
+
+/// Resolve the VitisAI options from explicit paths, falling back to the Ryzen AI installation.
+/// Pure: every input is a parameter, so this is unit-testable without touching the environment —
+/// same split as `kbx`'s `nli_verdict` against `nli_check`. [`vitisai_opts_from_env`] is the
+/// one-line wrapper that reads `RYZEN_AI_PATH`.
+///
+/// Nothing here fails open. A missing config file or an uncreatable cache directory is a
+/// configuration error, because the alternative — quietly scoring on CPU while the deployment
+/// believes it has an NPU — is the exact failure this whole path exists to avoid.
+pub fn vitisai_opts(
+    config_file: Option<&std::path::Path>,
+    cache_dir: &std::path::Path,
+    ryzen_ai_path: Option<&std::path::Path>,
+) -> anyhow::Result<VitisAiOpts> {
+    let config_file = match config_file {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let root = ryzen_ai_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device = \"vitisai\" needs AMD's vaip_config.json: set RYZEN_AI_PATH (the \
+                     Ryzen AI package sets it from /etc/profile.d/ryzen-ai-runtime.sh), or name \
+                     the file directly with GLOSSA_VERIFY_NLI_VITISAI_CONFIG"
+                )
+            })?;
+            root.join("voe-4.0-linux_x86_64").join("vaip_config.json")
+        }
+    };
+    if !config_file.is_file() {
+        anyhow::bail!(
+            "VitisAI config file not found: {} — point at AMD's vaip_config.json",
+            config_file.display()
+        );
+    }
+
+    let cache_dir = cache_dir.to_path_buf();
+    // What lands in here is compiled and then handed to the NPU, so the directory itself is part
+    // of the trust boundary. Two checks, both cheap and dependency-free:
+    //
+    // - a symlink is refused outright (`symlink_metadata`, which does not follow it): on a shared
+    //   host, a pre-created link aims our writes somewhere else and our reads at someone's
+    //   contents;
+    // - a directory any group or other can write is refused for the same reason.
+    //
+    // Ownership is NOT verified — reading the current uid needs libc, which this crate does not
+    // depend on. Callers that can be asked for an explicit location do ask (see `kbi`).
+    match std::fs::symlink_metadata(&cache_dir) {
+        Ok(md) if md.file_type().is_symlink() => anyhow::bail!(
+            "VitisAI cache dir {} is a symlink; refusing to use it (it holds compiled artifacts \
+             handed to the NPU)",
+            cache_dir.display()
+        ),
+        #[cfg(unix)]
+        Ok(md) if md.is_dir() => {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = md.permissions().mode();
+            if mode & 0o022 != 0 {
+                anyhow::bail!(
+                    "VitisAI cache dir {} is group- or world-writable (mode {:o}); refusing to use \
+                     it (it holds compiled artifacts handed to the NPU)",
+                    cache_dir.display(),
+                    mode & 0o777
+                );
+            }
+        }
+        _ => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache_dir)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "VitisAI cache dir {} could not be created: {e} — without it the provider \
+                     recompiles the graph on every start",
+                    cache_dir.display()
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&cache_dir).map_err(|e| {
+        anyhow::anyhow!(
+            "VitisAI cache dir {} could not be created: {e} — without it the provider recompiles \
+             the graph on every start",
+            cache_dir.display()
+        )
+    })?;
+
+    Ok(VitisAiOpts {
+        config_file,
+        cache_dir,
+    })
+}
+
+/// Whether THIS build compiled the VitisAI provider in.
+///
+/// It lives here because this is the only crate that knows: the feature is `glossa-nli`'s, and a
+/// dependent can enable it without enabling its own same-named feature — `kb-eval`'s `nli-vitisai`
+/// reaches `glossa-nli/nli-vitisai` through `glossa/nli-dynamic`, so `cfg!(feature =
+/// "nli-vitisai")` in `glossa` is FALSE on a build that fully supports the NPU. Asking that
+/// question of the wrong crate shipped a binary whose serving path refused to load while its own
+/// probe registered the provider happily; the question is asked here now, once.
+pub const fn has_vitisai() -> bool {
+    cfg!(feature = "nli-vitisai")
+}
+
+/// [`vitisai_opts`] with the environment read: `RYZEN_AI_PATH` for the installation root, and
+/// `GLOSSA_VERIFY_NLI_VITISAI_CONFIG` for an explicit `vaip_config.json` when a caller passes none.
+///
+/// That second variable exists because the error says "or give an explicit config path", and a
+/// promise with nothing behind it is worse than no promise: the derived path hardcodes
+/// `voe-4.0-linux_x86_64`, which is a Ryzen AI version number, and an operator on the next layout
+/// needs a way out that does not involve waiting for us.
+pub fn vitisai_opts_from_env(
+    config_file: Option<&std::path::Path>,
+    cache_dir: &std::path::Path,
+) -> anyhow::Result<VitisAiOpts> {
+    let from_env = std::env::var_os("GLOSSA_VERIFY_NLI_VITISAI_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let ryzen = std::env::var_os("RYZEN_AI_PATH").map(std::path::PathBuf::from);
+    vitisai_opts(
+        config_file.or(from_env.as_deref()),
+        cache_dir,
+        ryzen.as_deref(),
+    )
 }
 
 #[cfg(feature = "nli-ort")]
@@ -252,11 +412,12 @@ mod ort_engine {
     use std::sync::{Arc, Mutex};
 
     use ort::execution_providers::ExecutionProviderDispatch;
-    use ort::session::{builder::GraphOptimizationLevel, Session};
-    use ort::value::Tensor;
-    use tokenizers::{
-        PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, TruncationStrategy,
+    use ort::session::{
+        builder::{GraphOptimizationLevel, SessionBuilder},
+        Session,
     };
+    use ort::value::Tensor;
+    use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer};
 
     use crate::harness::{self, RawForward, RerankForward, DEFAULT_MAX_SEQ_LEN};
 
@@ -270,10 +431,15 @@ mod ort_engine {
         session: Mutex<Session>,
         max_seq_len: usize,
         batch_budget_tokens: usize,
+        /// `Some((batch, seq))` when the session declares static input dimensions — the shape an
+        /// NPU-compiled model is fixed to. `None` is the ordinary dynamic case. Read from the
+        /// session at load; see [`fixed_shape_chunks`].
+        fixed_shape: Option<(usize, usize)>,
     }
 
     /// `MODEL_CACHE`'s key: `(canonicalized model_dir, providers, device_id, mem_limit_mb,
-    /// batch_tokens, intra_threads)`. Factored out to satisfy `clippy::type_complexity`.
+    /// batch_tokens, intra_threads, vitisai (config_file, cache_dir))`. Factored out to satisfy
+    /// `clippy::type_complexity`.
     type ModelCacheKey = (
         PathBuf,
         Vec<String>,
@@ -281,8 +447,35 @@ mod ort_engine {
         Option<usize>,
         Option<usize>,
         Option<usize>,
+        Option<(PathBuf, PathBuf)>,
     );
     type ModelCache = harness::LoadOnce<ModelCacheKey, Inner>;
+
+    /// Build [`ModelCacheKey`]. Pure, so the "two callers must not share a session" rule is
+    /// unit-testable without loading a model. The VitisAI options enter as their two paths: a
+    /// different `vaip_config.json` compiles the graph differently, and a different cache
+    /// directory is a different compiled artifact.
+    fn session_cache_key(
+        model_dir: &Path,
+        providers: &[String],
+        device_id: Option<i32>,
+        mem_limit_mb: Option<usize>,
+        batch_tokens: Option<usize>,
+        intra_threads: Option<usize>,
+        vitisai: Option<&crate::VitisAiOpts>,
+    ) -> ModelCacheKey {
+        (
+            model_dir
+                .canonicalize()
+                .unwrap_or_else(|_| model_dir.to_path_buf()),
+            providers.to_vec(),
+            device_id,
+            mem_limit_mb,
+            batch_tokens,
+            intra_threads,
+            vitisai.map(|o| (o.config_file.clone(), o.cache_dir.clone())),
+        )
+    }
 
     /// Process-global load-once cache, keyed by [`ModelCacheKey`]. A different EP set, GPU device,
     /// GPU memory limit, batch budget or thread count is a different ONNX session (spec §2.1a), so
@@ -358,6 +551,10 @@ mod ort_engine {
         /// `batch_tokens` and `intra_threads` are `None` for the engine default; both are
         /// properties of the SESSION, so both join the cache key — two callers pointing at one
         /// model dir with different values must not silently share whichever loaded first.
+        // Every argument is a session property that joins the cache key; grouping them into a
+        // struct would move the same list one level down for no reader's benefit, and the public
+        // `load_nli` wrapper already carries this allow for the same reason.
+        #[allow(clippy::too_many_arguments)]
         pub fn load(
             model_dir: &Path,
             entail_index: usize,
@@ -366,16 +563,16 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<Self> {
-            let cache_key = (
-                model_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| model_dir.to_path_buf()),
-                providers.to_vec(),
+            let cache_key = session_cache_key(
+                model_dir,
+                providers,
                 device_id,
                 mem_limit_mb,
                 batch_tokens,
                 intra_threads,
+                vitisai,
             );
             let inner = MODEL_CACHE.get_or_try_init(cache_key, "nli model", || {
                 let built = Arc::new(Self::build_inner(
@@ -385,6 +582,7 @@ mod ort_engine {
                     mem_limit_mb,
                     batch_tokens,
                     intra_threads,
+                    vitisai,
                 )?);
                 // Inside the build closure, so validation happens BEFORE the entry is visible.
                 // Publishing first and validating after leaves a session that cannot run its own
@@ -435,6 +633,11 @@ mod ort_engine {
             })
         }
 
+        // `vitisai` is threaded all the way down to `build_session`, NOT dropped here. It was
+        // dropped here once: `load` took it, put it in the cache key, and handed `build_inner` the
+        // six arguments it used to take — so every served query scored on CPU while `kbx nli check`
+        // (which builds its own session in `probe_gpu_ep`) reported the provider as registered.
+        #[allow(clippy::too_many_arguments)]
         fn build_inner(
             model_dir: &Path,
             providers: &[String],
@@ -442,6 +645,7 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<Inner> {
             let tokenizer_path = model_dir.join("tokenizer.json");
             let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
@@ -463,14 +667,25 @@ mod ort_engine {
                 eps,
                 mem_limit_mb,
                 intra_threads.unwrap_or(harness::DEFAULT_INTRA_THREADS),
+                vitisai,
             )?;
 
+            let fixed_shape = declared_fixed_shape(&session);
+            if let Some((b, s)) = fixed_shape {
+                // Said out loud once per load: from here every row is padded to `s` tokens, which
+                // is a throughput decision the operator should not have to infer from a slowdown.
+                eprintln!(
+                    "[nli] session declares a static input shape [{b}x{s}]; every row is padded to \
+                     {s} tokens and batches are re-cut to {b} row(s)"
+                );
+            }
             Ok(Inner {
                 tokenizer,
                 session: Mutex::new(session),
-                max_seq_len: DEFAULT_MAX_SEQ_LEN,
+                max_seq_len: effective_max_seq_len(fixed_shape, DEFAULT_MAX_SEQ_LEN),
                 batch_budget_tokens: batch_tokens
                     .unwrap_or_else(harness::parse_batch_budget_tokens),
+                fixed_shape,
             })
         }
 
@@ -512,11 +727,151 @@ mod ort_engine {
     /// Shared by the fail-open [`InProcessNli::build_inner`] and the strict [`probe_gpu_ep`] — the
     /// ONLY difference between the two is whether the caller applied `.error_on_failure()` to the
     /// dispatches it hands in, so both paths build byte-identically otherwise.
+    /// Register the VitisAI execution provider (AMD XDNA2 NPU) on `builder`, by name, through
+    /// ORT's generic provider append. Three other routes lead nowhere, all measured:
+    ///
+    /// - `ort::ep::Vitis` calls `SessionOptionsAppendExecutionProvider_VitisAI`, a symbol AMD's
+    ///   ONNX Runtime 1.30 does not export at all (`objdump -T` finds zero VitisAI symbols).
+    /// - `Environment::register_ep_library` expects a plugin EP, and
+    ///   `libonnxruntime_providers_vitisai.so` carries no `CreateEpFactories` — the call fails on
+    ///   exactly that symbol.
+    /// - [`dispatch_for_gpu_name`] cannot carry it: `ExecutionProviderDispatch::new` is
+    ///   `pub(crate)` in `ort`, so a dispatch is not constructible from outside that crate. That is
+    ///   why [`compiled_gpu_name`] deliberately returns `None` for `"vitisai"` — the registration
+    ///   for this one provider lives here instead, and a reader looking for a missing arm there
+    ///   should look here.
+    fn register_vitisai(
+        builder: &mut SessionBuilder,
+        opts: &crate::VitisAiOpts,
+    ) -> anyhow::Result<()> {
+        use ort::AsPointer;
+        use std::ffi::{CStr, CString};
+
+        let kv = crate::vitisai_kv(opts);
+        let to_c = |s: &str| {
+            CString::new(s).map_err(|_| anyhow::anyhow!("VitisAI option contains a NUL byte: {s}"))
+        };
+        let name = to_c("VitisAI")?;
+        let keys = kv
+            .iter()
+            .map(|(k, _)| to_c(k))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let values = kv
+            .iter()
+            .map(|(_, v)| to_c(v))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let key_ptrs: Vec<*const std::ffi::c_char> = keys.iter().map(|c| c.as_ptr()).collect();
+        let value_ptrs: Vec<*const std::ffi::c_char> = values.iter().map(|c| c.as_ptr()).collect();
+
+        // SAFETY: every pointer points into a `CString` that outlives the call, and the two arrays
+        // have the same length, which is what `num_keys` declares.
+        let status = unsafe {
+            (ort::api().SessionOptionsAppendExecutionProvider)(
+                builder.ptr_mut(),
+                name.as_ptr(),
+                key_ptrs.as_ptr(),
+                value_ptrs.as_ptr(),
+                kv.len(),
+            )
+        };
+        if !status.0.is_null() {
+            // SAFETY: a non-null status is an owned error we must read and then release.
+            let msg = unsafe { CStr::from_ptr((ort::api().GetErrorMessage)(status.0)) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { (ort::api().ReleaseStatus)(status.0) };
+            anyhow::bail!("onnx session VitisAI provider: {msg}");
+        }
+        Ok(())
+    }
+
+    /// The session's declared input shape when BOTH dimensions are static, which is what an
+    /// NPU-compiled model looks like; `None` for the ordinary dynamic model. Read from `input_ids`
+    /// because that input exists in both heads and carries the batch and sequence dimensions.
+    fn declared_fixed_shape(session: &Session) -> Option<(usize, usize)> {
+        let outlet = session
+            .inputs()
+            .iter()
+            .find(|o| o.name() == "input_ids")
+            .or_else(|| session.inputs().first())?;
+        let ort::value::ValueType::Tensor { shape, .. } = outlet.dtype() else {
+            return None;
+        };
+        match shape.iter().copied().collect::<Vec<i64>>().as_slice() {
+            [batch, seq] if *batch > 0 && *seq > 0 => Some((*batch as usize, *seq as usize)),
+            _ => None,
+        }
+    }
+
+    /// The row length the harness must build to. A session with a static sequence dimension
+    /// accepts nothing else, so that length — not [`DEFAULT_MAX_SEQ_LEN`] — is the cap the
+    /// tokenizer has to respect.
+    ///
+    /// This is a CORRECTNESS rule, not a tuning one. The harness encodes an NLI row as the pair
+    /// (premise window, hypothesis) and truncates it longest-first, so the hypothesis sits at the
+    /// END of the row. Had the harness kept building 512-token rows while the engine cut them to
+    /// the session's 128, the cut would have removed the hypothesis and left scores that are
+    /// nonsense while every report still said READY.
+    fn effective_max_seq_len(fixed_shape: Option<(usize, usize)>, default: usize) -> usize {
+        match fixed_shape {
+            Some((_, seq)) => seq,
+            None => default,
+        }
+    }
+
+    /// Re-cut a harness batch of `n` rows × `seq` tokens into chunks of exactly `fixed_batch` ×
+    /// `fixed_seq`, the shape a session declares when its inputs are static. Each row is truncated
+    /// to `fixed_seq` or zero-padded to it with `attention_mask == 0`, and the last chunk's spare
+    /// rows are padding whose logits the caller drops.
+    ///
+    /// This exists because a model compiled for the NPU cannot have dynamic dimensions: VitisAI's
+    /// shape-inference pass fails on `[-1, -1]`, the subgraph is skipped, and inference falls back
+    /// to the CPU while every report still says the provider registered (measured on the real NPU:
+    /// `vaip_vaiml::inferShapesPass2` → `Check failed: status == 0 resolve error: 1`). The harness
+    /// stays engine-agnostic and plans token-budgeted batches as before; adapting them to the
+    /// session's declared shape is the engine's business, which is why it happens here.
+    ///
+    /// Cost, deliberately not hidden: every row is padded to `fixed_seq`, so short rows pay a full
+    /// forward. On a corpus of short rows the accelerator can lose to the CPU for exactly this
+    /// reason, and `kbx nli fit` is the instrument that says which it is.
+    fn fixed_shape_chunks(
+        input_ids: &[i64],
+        attention_mask: &[i64],
+        token_type_ids: &[i64],
+        n: usize,
+        seq: usize,
+        fixed_batch: usize,
+        fixed_seq: usize,
+    ) -> Vec<(Vec<i64>, Vec<i64>, Vec<i64>)> {
+        let copy = seq.min(fixed_seq);
+        let mut chunks = Vec::new();
+        let mut row = 0;
+        while row < n {
+            let span = fixed_batch * fixed_seq;
+            let (mut ids, mut mask, mut tt) =
+                (vec![0i64; span], vec![0i64; span], vec![0i64; span]);
+            for slot in 0..fixed_batch {
+                let src = row + slot;
+                if src >= n {
+                    break; // spare rows stay zero: padding, dropped by the caller
+                }
+                let (s, d) = (src * seq, slot * fixed_seq);
+                ids[d..d + copy].copy_from_slice(&input_ids[s..s + copy]);
+                mask[d..d + copy].copy_from_slice(&attention_mask[s..s + copy]);
+                tt[d..d + copy].copy_from_slice(&token_type_ids[s..s + copy]);
+            }
+            chunks.push((ids, mask, tt));
+            row += fixed_batch;
+        }
+        chunks
+    }
+
     fn build_session(
         model_path: &Path,
         eps: Vec<ExecutionProviderDispatch>,
         mem_limit_mb: Option<usize>,
         intra_threads: usize,
+        vitisai: Option<&crate::VitisAiOpts>,
     ) -> anyhow::Result<Session> {
         let mut builder = Session::builder()
             .map_err(|e| anyhow::anyhow!("onnx session builder: {e}"))?
@@ -536,6 +891,22 @@ mod ort_engine {
             builder = builder
                 .with_memory_pattern(false)
                 .map_err(|e| anyhow::anyhow!("onnx session memory pattern: {e}"))?;
+        }
+        // `GLOSSA_ORT_LOG_INFO=1` raises this session's log severity to INFO. It is the only way to
+        // see ORT's own `Actually running on NPU <n>` line, and that number is the one fact that
+        // separates "the provider registered" from "the accelerator is doing work": the report can
+        // observe the first and never the second. Off by default — INFO is hundreds of lines per
+        // session.
+        if std::env::var_os("GLOSSA_ORT_LOG_INFO").is_some_and(|v| v == "1") {
+            builder = builder
+                .with_log_level(ort::logging::LogLevel::Info)
+                .map_err(|e| anyhow::anyhow!("onnx session log level: {e}"))?;
+        }
+        // One provider is registered here rather than in the dispatch list above — see
+        // `register_vitisai` for why it cannot be a dispatch. Order matters only in that it must
+        // precede `commit_from_file`, which is where ORT partitions the graph across providers.
+        if let Some(opts) = vitisai {
+            register_vitisai(&mut builder, opts)?;
         }
         builder
             .commit_from_file(model_path)
@@ -563,7 +934,32 @@ mod ort_engine {
         providers: &[String],
         device_id: Option<i32>,
         mem_limit_mb: Option<usize>,
+        vitisai: Option<&crate::VitisAiOpts>,
     ) -> anyhow::Result<Option<String>> {
+        // VitisAI is checked BEFORE the dispatch list, because it is never in it:
+        // `compiled_gpu_providers` returns empty for "vitisai" by design, and falling through to
+        // the early return below would report "nothing to probe" — indistinguishable, in the
+        // report, from a CPU-only deployment. Registration is strict by nature here: the generic
+        // append returns the EP's own error rather than falling back.
+        #[cfg(feature = "nli-vitisai")]
+        if providers.iter().any(|p| p == "vitisai") {
+            let opts = vitisai.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device = \"vitisai\" needs its provider options (vaip_config.json + a cache \
+                     directory) and none were resolved"
+                )
+            })?;
+            let model_path = resolve_model_file(model_dir)?;
+            build_session(
+                &model_path,
+                Vec::new(),
+                mem_limit_mb,
+                harness::DEFAULT_INTRA_THREADS,
+                Some(opts),
+            )?;
+            return Ok(Some("vitisai".to_string()));
+        }
+        let _ = vitisai;
         let Some(name) = compiled_gpu_providers(providers).into_iter().next() else {
             return Ok(None); // CPU-only (or no GPU EP compiled) — nothing to probe.
         };
@@ -578,6 +974,7 @@ mod ort_engine {
             vec![dispatch.error_on_failure()],
             mem_limit_mb,
             harness::DEFAULT_INTRA_THREADS,
+            None,
         )?;
         Ok(Some(name.to_string()))
     }
@@ -587,6 +984,42 @@ mod ort_engine {
         /// (row-major, `n * 3`). Padding invariance is guaranteed by the caller zeroing the
         /// `attention_mask` on padded positions.
         fn forward_logits(
+            &self,
+            input_ids: &[i64],
+            attention_mask: &[i64],
+            token_type_ids: &[i64],
+            n: usize,
+            seq: usize,
+        ) -> anyhow::Result<Vec<f32>> {
+            // A session whose inputs are static (an NPU-compiled model — see `fixed_shape_chunks`)
+            // takes exactly one shape, so the harness's token-budgeted batch is re-cut into chunks
+            // of that shape and run one chunk at a time. Logits come back row-major, so
+            // concatenating them and trimming the padded tail reconstructs `n * 3` exactly.
+            if let Some((fixed_batch, fixed_seq)) = self.inner.fixed_shape {
+                let chunks = fixed_shape_chunks(
+                    input_ids,
+                    attention_mask,
+                    token_type_ids,
+                    n,
+                    seq,
+                    fixed_batch,
+                    fixed_seq,
+                );
+                let mut all = Vec::with_capacity(n * 3);
+                for (ids, mask, tt) in chunks {
+                    all.extend(self.run_batch(&ids, &mask, &tt, fixed_batch, fixed_seq)?);
+                }
+                all.truncate(n * 3);
+                return Ok(all);
+            }
+            self.run_batch(input_ids, attention_mask, token_type_ids, n, seq)
+        }
+    }
+
+    impl InProcessNli {
+        /// One session call for one already-shaped batch. Split out of `forward_logits` so the
+        /// fixed-shape path can call it per chunk without duplicating the tensor plumbing.
+        fn run_batch(
             &self,
             input_ids: &[i64],
             attention_mask: &[i64],
@@ -635,6 +1068,9 @@ mod ort_engine {
         /// Resolved once at load, not re-read per call: a process must not change its own batching
         /// mid-flight, and this is the one place that knows the session's configuration.
         batch_budget_tokens: usize,
+        /// `Some((batch, seq))` when the session declares static input dimensions — see
+        /// [`fixed_shape_chunks`] and the NLI counterpart on `Inner`.
+        fixed_shape: Option<(usize, usize)>,
     }
 
     type RerankCache = harness::LoadOnce<ModelCacheKey, RerankInner>;
@@ -664,16 +1100,16 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<Self> {
-            let cache_key = (
-                model_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| model_dir.to_path_buf()),
-                providers.to_vec(),
+            let cache_key = session_cache_key(
+                model_dir,
+                providers,
                 device_id,
                 mem_limit_mb,
                 batch_tokens,
                 intra_threads,
+                vitisai,
             );
             let inner = RERANK_CACHE.get_or_try_init(cache_key, "rerank model", || {
                 let built = Arc::new(Self::build_inner(
@@ -683,6 +1119,7 @@ mod ort_engine {
                     mem_limit_mb,
                     batch_tokens,
                     intra_threads,
+                    vitisai,
                 )?);
                 // Inside the build closure, so this happens BEFORE the entry becomes visible: a
                 // session left in the map after its own budget failed is one the next caller picks
@@ -735,6 +1172,9 @@ mod ort_engine {
                 })
         }
 
+        // Threaded to `build_session`, not dropped here — the NLI counterpart was dropped exactly
+        // here once, and the serving session then scored on CPU while the probe said otherwise.
+        #[allow(clippy::too_many_arguments)]
         fn build_inner(
             model_dir: &Path,
             providers: &[String],
@@ -742,21 +1182,19 @@ mod ort_engine {
             mem_limit_mb: Option<usize>,
             batch_tokens: Option<usize>,
             intra_threads: Option<usize>,
+            vitisai: Option<&crate::VitisAiOpts>,
         ) -> anyhow::Result<RerankInner> {
             let tokenizer_path = model_dir.join("tokenizer.json");
             let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
                 anyhow::anyhow!("tokenizer load ({}): {e}", tokenizer_path.display())
             })?;
-            // A cross-encoder scores a (query, passage) pair as one sequence; truncate the pair to the
-            // model's max length (longest-first, so the query is preserved) and pad each batch to its
-            // own longest member. Padded positions are masked by the attention mask, so the pad token
-            // id does not affect the score.
+            // Passage windowing does its own truncation, exactly as on the NLI side; a baked-in
+            // `max_length` here would cut a window again — and silently from the RIGHT, dropping
+            // the end of the passage the window was built to cover. It would also be the wrong
+            // number for any session whose declared length is not `DEFAULT_MAX_SEQ_LEN`.
+            // Padding stays per batch; masked positions never reach the score.
             tokenizer
-                .with_truncation(Some(TruncationParams {
-                    max_length: DEFAULT_MAX_SEQ_LEN,
-                    strategy: TruncationStrategy::LongestFirst,
-                    ..Default::default()
-                }))
+                .with_truncation(None)
                 .map_err(|e| anyhow::anyhow!("tokenizer truncation config: {e}"))?;
             tokenizer.with_padding(Some(PaddingParams {
                 strategy: PaddingStrategy::BatchLongest,
@@ -774,6 +1212,7 @@ mod ort_engine {
                 eps,
                 mem_limit_mb,
                 intra_threads.unwrap_or(harness::DEFAULT_INTRA_THREADS),
+                vitisai,
             )?;
             let input_names = session
                 .inputs()
@@ -781,13 +1220,21 @@ mod ort_engine {
                 .map(|i| i.name().to_string())
                 .collect();
 
+            let fixed_shape = declared_fixed_shape(&session);
+            if let Some((b, s)) = fixed_shape {
+                eprintln!(
+                    "[rerank] session declares a static input shape [{b}x{s}]; every row is padded \
+                     to {s} tokens and batches are re-cut to {b} row(s)"
+                );
+            }
             Ok(RerankInner {
                 tokenizer,
                 session: Mutex::new(session),
                 input_names,
-                max_seq_len: DEFAULT_MAX_SEQ_LEN,
+                max_seq_len: effective_max_seq_len(fixed_shape, DEFAULT_MAX_SEQ_LEN),
                 batch_budget_tokens: batch_tokens
                     .unwrap_or_else(harness::parse_batch_budget_tokens),
+                fixed_shape,
             })
         }
 
@@ -828,6 +1275,41 @@ mod ort_engine {
         /// passage) segment pair still scores correctly for a relevance head trained with segment 0
         /// throughout under masking).
         fn forward_logits(
+            &self,
+            input_ids: &[i64],
+            attention_mask: &[i64],
+            n: usize,
+            seq: usize,
+        ) -> anyhow::Result<Vec<f32>> {
+            // Same re-cut as the NLI head: a static-shaped session (an NPU-compiled model) takes
+            // one shape only, so the batch is split into chunks of it and run one at a time. One
+            // logit per row, so the padded tail is trimmed to `n`.
+            if let Some((fixed_batch, fixed_seq)) = self.inner.fixed_shape {
+                let zeros = vec![0i64; n * seq];
+                let chunks = fixed_shape_chunks(
+                    input_ids,
+                    attention_mask,
+                    &zeros,
+                    n,
+                    seq,
+                    fixed_batch,
+                    fixed_seq,
+                );
+                let mut all = Vec::with_capacity(n);
+                for (ids, mask, _) in chunks {
+                    all.extend(self.run_batch(&ids, &mask, fixed_batch, fixed_seq)?);
+                }
+                all.truncate(n);
+                return Ok(all);
+            }
+            self.run_batch(input_ids, attention_mask, n, seq)
+        }
+    }
+
+    impl InProcessReranker {
+        /// One session call for one already-shaped batch; split out so the fixed-shape path can
+        /// call it per chunk without duplicating the input plumbing.
+        fn run_batch(
             &self,
             input_ids: &[i64],
             attention_mask: &[i64],
@@ -889,7 +1371,29 @@ mod ort_engine {
         providers: &[String],
         device_id: Option<i32>,
         mem_limit_mb: Option<usize>,
+        vitisai: Option<&crate::VitisAiOpts>,
     ) -> anyhow::Result<Option<String>> {
+        // Before the dispatch list, for the same reason as the NLI probe: VitisAI is never in it,
+        // so falling through would report "nothing to probe" — which reads as CPU-only.
+        #[cfg(feature = "nli-vitisai")]
+        if providers.iter().any(|p| p == "vitisai") {
+            let opts = vitisai.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device = \"vitisai\" needs its provider options (vaip_config.json + a cache \
+                     directory) and none were resolved"
+                )
+            })?;
+            let model_path = resolve_model_file(model_dir)?;
+            build_session(
+                &model_path,
+                Vec::new(),
+                mem_limit_mb,
+                harness::DEFAULT_INTRA_THREADS,
+                Some(opts),
+            )?;
+            return Ok(Some("vitisai".to_string()));
+        }
+        let _ = vitisai;
         let Some(name) = compiled_gpu_providers(providers).into_iter().next() else {
             return Ok(None);
         };
@@ -902,6 +1406,7 @@ mod ort_engine {
             vec![dispatch.error_on_failure()],
             mem_limit_mb,
             harness::DEFAULT_INTRA_THREADS,
+            None,
         )?;
         Ok(Some(name.to_string()))
     }
@@ -1045,6 +1550,7 @@ mod ort_engine {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("model load should succeed against a real GLOSSA_NLI_TEST_MODEL dir");
             let scores = nli
@@ -1079,6 +1585,7 @@ mod ort_engine {
                 Some(1), // a 1 MB arena cannot hold a 64-row batch
                 Some(huge),
                 None,
+                None,
             ) {
                 Ok(_) => panic!("a budget of {huge} tokens must not load under a 1 MB arena"),
                 Err(e) => e.to_string(),
@@ -1100,10 +1607,10 @@ mod ort_engine {
             let args = || (Path::new(&dir), vec!["cpu".to_string()], Some(1usize));
             let (p, eps, cap) = args();
             let budget = Some(64 * DEFAULT_MAX_SEQ_LEN);
-            assert!(InProcessReranker::load(p, &eps, None, cap, budget, None).is_err());
+            assert!(InProcessReranker::load(p, &eps, None, cap, budget, None, None).is_err());
             let (p, eps, cap) = args();
             assert!(
-                InProcessReranker::load(p, &eps, None, cap, budget, None).is_err(),
+                InProcessReranker::load(p, &eps, None, cap, budget, None, None).is_err(),
                 "a second load with the same failing budget must fail the same way, not hit a \
                  cached session that never validated"
             );
@@ -1124,6 +1631,7 @@ mod ort_engine {
                 None,
                 Some(512),
                 None,
+                None,
             )
             .expect("load with a small budget");
             let large = InProcessReranker::load(
@@ -1132,6 +1640,7 @@ mod ort_engine {
                 None,
                 None,
                 Some(8192),
+                None,
                 None,
             )
             .expect("load with a large budget");
@@ -1150,6 +1659,7 @@ mod ort_engine {
                 None,
                 Some(512),
                 None,
+                None,
             )
             .expect("load again");
             assert!(Arc::ptr_eq(&small.inner, &again.inner));
@@ -1166,6 +1676,7 @@ mod ort_engine {
             let rr = InProcessReranker::load(
                 Path::new(&dir),
                 &["cpu".to_string()],
+                None,
                 None,
                 None,
                 None,
@@ -1242,6 +1753,92 @@ mod ort_engine {
         }
 
         #[test]
+        fn a_static_sequence_dimension_becomes_the_harness_row_length() {
+            // Correctness, not tuning: an NLI row is (premise window, hypothesis) truncated
+            // longest-first, so the hypothesis is at the END. If the harness kept building rows of
+            // 512 while the session took 128, the engine's cut would drop the hypothesis and the
+            // scores would be nonsense under a READY verdict.
+            assert_eq!(effective_max_seq_len(Some((1, 128)), 512), 128);
+            assert_eq!(effective_max_seq_len(Some((2, 384)), 512), 384);
+            assert_eq!(effective_max_seq_len(None, 512), 512);
+        }
+
+        #[test]
+        fn fixed_shape_rebatch_pads_each_chunk_to_the_declared_shape() {
+            // Two rows of 3 tokens against a session that declares [1, 4]: two chunks, each exactly
+            // 1*4, the tail zero-padded with `attention_mask == 0` so the forward stays
+            // padding-invariant — the same guarantee the dynamic path relies on.
+            let ids = vec![11, 12, 13, 21, 22, 23];
+            let mask = vec![1, 1, 1, 1, 1, 1];
+            let tt = vec![0, 0, 0, 0, 0, 0];
+            let chunks = fixed_shape_chunks(&ids, &mask, &tt, 2, 3, 1, 4);
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].0, vec![11, 12, 13, 0]);
+            assert_eq!(chunks[0].1, vec![1, 1, 1, 0]);
+            assert_eq!(chunks[1].0, vec![21, 22, 23, 0]);
+        }
+
+        #[test]
+        fn fixed_shape_rebatch_truncates_rows_longer_than_the_declared_length() {
+            let ids = vec![1, 2, 3, 4, 5];
+            let mask = vec![1, 1, 1, 1, 1];
+            let tt = vec![0; 5];
+            let chunks = fixed_shape_chunks(&ids, &mask, &tt, 1, 5, 1, 3);
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].0, vec![1, 2, 3]);
+            assert_eq!(chunks[0].1, vec![1, 1, 1]);
+        }
+
+        #[test]
+        fn fixed_shape_rebatch_packs_several_rows_when_the_batch_dim_allows() {
+            // A session declaring [2, 2] takes three rows as two chunks; the spare row in the last
+            // chunk is padding, and its logits are dropped by the caller.
+            let ids = vec![1, 2, 3, 4, 5, 6];
+            let mask = vec![1; 6];
+            let tt = vec![0; 6];
+            let chunks = fixed_shape_chunks(&ids, &mask, &tt, 3, 2, 2, 2);
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].0, vec![1, 2, 3, 4]);
+            assert_eq!(chunks[1].0, vec![5, 6, 0, 0]);
+            assert_eq!(chunks[1].1, vec![1, 1, 0, 0]);
+        }
+
+        #[test]
+        fn session_cache_key_separates_distinct_vitisai_cache_dirs() {
+            // The options are a property of the SESSION, exactly like batch_tokens: two callers on
+            // one model dir with different caches must not share whichever loaded first.
+            let opts = |cache: &str| crate::VitisAiOpts {
+                config_file: PathBuf::from("/x/vaip_config.json"),
+                cache_dir: PathBuf::from(cache),
+            };
+            let key = |v: Option<&crate::VitisAiOpts>| {
+                session_cache_key(
+                    Path::new("/m"),
+                    &["vitisai".to_string()],
+                    None,
+                    None,
+                    None,
+                    None,
+                    v,
+                )
+            };
+            let (a, b) = (opts("/a"), opts("/b"));
+            assert_ne!(key(Some(&a)), key(Some(&b)));
+            assert_ne!(key(Some(&a)), key(None));
+            assert_eq!(key(None), key(None));
+        }
+
+        /// A GUARD, not a red-green cycle: `compiled_gpu_name` has no `vitisai` arm and must not
+        /// grow one. The VitisAI provider cannot be an `ExecutionProviderDispatch` at all
+        /// (`ExecutionProviderDispatch::new` is `pub(crate)` in `ort`), so an arm here would have
+        /// to return a dispatch that cannot be built. `register_vitisai` is where it belongs.
+        #[test]
+        fn compiled_gpu_name_never_claims_vitisai() {
+            assert_eq!(compiled_gpu_name("vitisai"), None);
+            assert!(compiled_gpu_providers(&["vitisai".to_string()]).is_empty());
+        }
+
+        #[test]
         fn compiled_gpu_providers_cuda_gated_by_compiled_feature() {
             let input = vec!["cuda".to_string(), "cpu".to_string()];
             let out = compiled_gpu_providers(&input);
@@ -1309,6 +1906,7 @@ mod ort_engine {
                 Path::new(&model_dir),
                 ENTAIL_IDX,
                 &["cpu".to_string()],
+                None,
                 None,
                 None,
                 None,
@@ -1403,6 +2001,112 @@ mod ort_engine {
                 padded[0]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod vitisai_tests {
+    use super::{vitisai_kv, vitisai_opts, VitisAiOpts};
+    use std::path::{Path, PathBuf};
+
+    /// A readable stand-in for `vaip_config.json`; its contents are never parsed by us.
+    fn written_config(dir: &Path) -> PathBuf {
+        let p = dir.join("vaip_config.json");
+        std::fs::write(&p, b"{}").expect("write config");
+        p
+    }
+
+    #[test]
+    fn vitisai_kv_sets_config_and_cache_but_never_cache_key() {
+        // `cache_key` is deliberately absent: the EP derives it from the graph signature, and a
+        // key we pinned ourselves would hand a changed model whatever the old key cached.
+        let opts = VitisAiOpts {
+            config_file: PathBuf::from("/x/vaip_config.json"),
+            cache_dir: PathBuf::from("/y/cache"),
+        };
+        let kv = vitisai_kv(&opts);
+        assert_eq!(
+            kv.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec!["config_file", "cache_dir"]
+        );
+        assert!(!kv.iter().any(|(k, _)| *k == "cache_key"));
+    }
+
+    #[test]
+    fn vitisai_opts_error_names_the_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = vitisai_opts(Some(Path::new("/nope/vaip_config.json")), dir.path(), None)
+            .expect_err("a missing config file is a configuration error, not a CPU fallback")
+            .to_string();
+        assert!(err.contains("vaip_config.json"), "{err}");
+    }
+
+    #[test]
+    fn vitisai_opts_error_names_an_uncreatable_cache_dir() {
+        // Not silent: without a cache the EP recompiles the graph on every start.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = written_config(dir.path());
+        let blocker = dir.path().join("a-file");
+        std::fs::write(&blocker, b"").unwrap();
+        let cache = blocker.join("cache");
+        let err = vitisai_opts(Some(&cfg), &cache, None)
+            .expect_err("a cache dir that cannot be created is an error")
+            .to_string();
+        assert!(err.contains("cache"), "{err}");
+    }
+
+    #[test]
+    fn vitisai_opts_error_names_ryzen_ai_path_when_unset() {
+        // No explicit config and no RYZEN_AI_PATH: a configuration error that names the variable,
+        // never a quiet fall back to CPU.
+        let dir = tempfile::tempdir().unwrap();
+        let err = vitisai_opts(None, dir.path(), None)
+            .expect_err("no config and no RYZEN_AI_PATH is an error")
+            .to_string();
+        assert!(err.contains("RYZEN_AI_PATH"), "{err}");
+    }
+
+    /// Unix only: creating a symlink needs privileges on Windows, so CI (ubuntu) is this test's
+    /// arbiter, not a developer machine.
+    #[cfg(unix)]
+    #[test]
+    fn vitisai_opts_refuses_a_symlinked_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = written_config(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = dir.path().join("cache-link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let err = vitisai_opts(Some(&cfg), &link, None)
+            .expect_err("a symlinked cache dir aims our writes at someone else's directory")
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vitisai_opts_refuses_a_world_writable_cache_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = written_config(dir.path());
+        let cache = dir.path().join("loose");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = vitisai_opts(Some(&cfg), &cache, None)
+            .expect_err("anyone could pre-seed a world-writable cache")
+            .to_string();
+        assert!(err.contains("world-writable"), "{err}");
+    }
+
+    #[test]
+    fn vitisai_opts_derives_the_config_from_ryzen_ai_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let voe = dir.path().join("voe-4.0-linux_x86_64");
+        std::fs::create_dir_all(&voe).unwrap();
+        let cfg = written_config(&voe);
+        let opts = vitisai_opts(None, dir.path(), Some(dir.path())).expect("derived");
+        assert_eq!(opts.config_file, cfg);
+        assert!(opts.cache_dir.is_dir(), "cache dir is created eagerly");
     }
 }
 

@@ -353,6 +353,7 @@ pub fn retrieve(
     scope: Option<&str>,
 ) -> anyhow::Result<(Vec<RankedHit>, RerankInfo)> {
     let cfg = RerankConfig::resolve(glossa_dir);
+    warn_http_scorer_missing(&cfg);
     let reranker = resolve_reranker(&cfg);
     retrieve_with(
         idx,
@@ -386,6 +387,42 @@ fn warn_if_compute_knobs_inert(cfg: &RerankConfig) {
              scorer = \"http\" (backend {}); tune that server instead",
             cfg.backend
         );
+    }
+}
+
+/// What to say when `[rerank]` asks for the remote reranker and this binary has no client to reach
+/// it with. `None` when the configuration asks for anything else.
+///
+/// Without the `http-scorer` feature the http branch of `resolve_reranker` compiles away, so
+/// `scorer = "http"` falls through to the `model_dir` test, returns `None`, and search keeps its
+/// lexical order. That is the right fallback and the wrong silence — and unlike the verifier,
+/// which has said so since `gate::http_scorer_missing_message`, this path said nothing at all.
+/// MEASURED on the pilot's deployed `none`-row binary (2026-12-16): with `scorer = "http"` aimed
+/// at a listener on the same host, `kb` sent no request and printed no line, while `kbx` from an
+/// engine row sent `POST /rerank` to that very port. The operator had configured a reranker, got
+/// BM25, and had nothing to read.
+#[cfg(not(feature = "http-scorer"))]
+fn http_scorer_missing_message(cfg: &RerankConfig) -> Option<String> {
+    (cfg.enabled && cfg.scorer.as_deref() == Some("http")).then(|| {
+        format!(
+            "[rerank] scorer = \"http\" but this binary was built without the `http-scorer`              feature: there is no client to reach {}, so results keep their lexical order.              Rebuild with `--features http-scorer` to use it.",
+            cfg.endpoint.as_deref().unwrap_or("the configured endpoint")
+        )
+    })
+}
+
+/// With the feature compiled in there is nothing to report: the branch exists and handles it.
+#[cfg(feature = "http-scorer")]
+fn http_scorer_missing_message(_cfg: &RerankConfig) -> Option<String> {
+    None
+}
+
+/// Print [`http_scorer_missing_message`] ONCE per process: `retrieve` runs per search, and a line
+/// repeated per search is a line an operator learns to scroll past.
+fn warn_http_scorer_missing(cfg: &RerankConfig) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let Some(message) = http_scorer_missing_message(cfg) {
+        ONCE.call_once(|| eprintln!("{message}"));
     }
 }
 
@@ -431,6 +468,31 @@ pub fn resolve_reranker(cfg: &RerankConfig) -> Option<Box<dyn Reranker>> {
         );
         return None;
     }
+    // Same two steps as the verifier's gate: say which thing is missing when the provider was asked
+    // for but is not in this build, and resolve its options before a session exists.
+    let vitisai = if cfg
+        .execution_providers
+        .first()
+        .is_some_and(|p| p == "vitisai")
+    {
+        if !glossa_nli::has_vitisai() {
+            eprintln!(
+                "[rerank] device = \"vitisai\" but this binary was built without the \
+                 `nli-vitisai` feature: the provider cannot be registered, so the reranker would \
+                 run on the CPU — skipping it instead. Use a build that carries it (the `rocm` row)."
+            );
+            return None;
+        }
+        match glossa_nli::vitisai_opts_from_env(None, &cfg.vitisai_cache) {
+            Ok(opts) => Some(opts),
+            Err(e) => {
+                eprintln!("[rerank] device = \"vitisai\": {e} — skipping the reranker");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     match glossa_nli::InProcessReranker::load(
         dir,
         &cfg.execution_providers,
@@ -438,6 +500,7 @@ pub fn resolve_reranker(cfg: &RerankConfig) -> Option<Box<dyn Reranker>> {
         cfg.ep_mem_limit_mb,
         cfg.batch_tokens,
         cfg.intra_threads,
+        vitisai.as_ref(),
     ) {
         Ok(r) => Some(Box::new(r)),
         Err(e) => {
@@ -840,6 +903,43 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = crate::retrieve::config::RerankConfig::resolve(dir.path());
         assert!(resolve_reranker(&cfg).is_none());
+    }
+
+    /// Measured on the pilot's deployed `none`-row binary (2026-12-16): with
+    /// `[rerank] scorer = "http"` pointed at a listener it could reach, the process sent NOTHING
+    /// and printed nothing, while `kbx` from an engine row sent `POST /rerank` to the same port.
+    /// The verifier side already says this (`gate::http_scorer_missing_message`); the reranker
+    /// stayed silent, so an operator who configured a remote reranker saw plain BM25 and no hint.
+    #[cfg(not(feature = "http-scorer"))]
+    #[test]
+    fn a_build_without_the_http_client_says_so_when_rerank_asks_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path().join(".glossa");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(
+            g.join("ontology.toml"),
+            "[rerank]
+enabled=true
+scorer=\"http\"
+endpoint=\"http://gpu:8080\"
+",
+        )
+        .unwrap();
+        let mut cfg = crate::retrieve::config::RerankConfig::resolve(&g);
+        let msg = http_scorer_missing_message(&cfg).expect("must report it");
+        assert!(
+            msg.contains("http-scorer"),
+            "names the missing feature: {msg}"
+        );
+        assert!(msg.contains("http://gpu:8080"), "names the endpoint: {msg}");
+
+        cfg.scorer = Some("in_process".into());
+        assert!(
+            http_scorer_missing_message(&cfg).is_none(),
+            "only the configuration that asks for HTTP is affected"
+        );
+        cfg.scorer = None;
+        assert!(http_scorer_missing_message(&cfg).is_none());
     }
 
     #[cfg(feature = "http-scorer")]

@@ -52,6 +52,7 @@ fn engine_label() -> &'static str {
     feature = "nli-cpu",
     feature = "nli-cuda",
     feature = "nli-rocm",
+    feature = "nli-vitisai",
     feature = "nli-burn",
     feature = "nli-burn-cpu",
 ))]
@@ -158,6 +159,7 @@ pub fn rerank_check(
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
     ))]
     {
         // `--device` is a single value with auto-CPU fallback; expand to the provider list the
@@ -200,16 +202,46 @@ pub fn rerank_check(
             }
             return Ok(());
         }
-        let ep_active = match glossa_nli::probe_rerank_ep(&model_dir, &ep, gpu_id, gpu_mem_mb) {
-            Ok(Some(name)) => format!("{name} (initialized)"),
-            Ok(None) => "cpu (no GPU EP configured)".to_string(),
-            Err(e) => {
-                let requested = ep
-                    .iter()
-                    .find(|p| p.as_str() != "cpu")
-                    .map(String::as_str)
-                    .unwrap_or("gpu");
-                format!("{requested} REQUESTED but FAILED to init -> running on CPU: {e}")
+        // This command takes a model dir, not a corpus, so there is no `[rerank] vitisai_cache` to
+        // read: the cache is GLOSSA_VERIFY_NLI_VITISAI_CACHE, else a directory beside the model.
+        // The resolution error is kept — it is the only thing that names what is missing.
+        let wants_npu = ep.first().is_some_and(|p| p == "vitisai");
+        let (vitisai, vitisai_err) = if wants_npu {
+            let cache = std::env::var_os("GLOSSA_VERIFY_NLI_VITISAI_CACHE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_dir.join("vitisai-cache"));
+            match glossa_nli::vitisai_opts_from_env(None, &cache) {
+                Ok(opts) => (Some(opts), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        } else {
+            (None, None)
+        };
+        let probed =
+            glossa_nli::probe_rerank_ep(&model_dir, &ep, gpu_id, gpu_mem_mb, vitisai.as_ref());
+        let ep_active = if wants_npu {
+            let reason = vitisai_err
+                .clone()
+                .or_else(|| probed.as_ref().err().map(|e| e.to_string()));
+            crate::nli_check::ep_active_label(
+                "vitisai",
+                glossa_nli::has_vitisai(),
+                matches!(probed, Ok(Some(_))),
+                reason.as_deref(),
+            )
+        } else {
+            match probed {
+                Ok(Some(name)) => format!("{name} (initialized)"),
+                Ok(None) => "cpu (no GPU EP configured)".to_string(),
+                Err(e) => {
+                    let requested = ep
+                        .iter()
+                        .find(|p| p.as_str() != "cpu")
+                        .map(String::as_str)
+                        .unwrap_or("gpu");
+                    format!("{requested} REQUESTED but FAILED to init -> running on CPU: {e}")
+                }
             }
         };
         if !json {
@@ -230,6 +262,7 @@ pub fn rerank_check(
             gpu_mem_mb,
             batch_tokens,
             intra_threads,
+            vitisai.as_ref(),
         )?;
         let scores = reranker.rerank(query, &[relevant, irrelevant])?;
         report_scores(&scores, json, &model_dir, Some(&ep_active))?;
@@ -269,6 +302,7 @@ pub fn rerank_check(
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
         feature = "nli-burn-cpu",
     )))]
@@ -334,16 +368,34 @@ pub fn rerank_fit(opts: &FitOpts) -> Result<()> {
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
     ))]
     {
         use crate::fit::{fit_refusal, fit_report, select, sweep, RerankTarget, SweepOpts};
 
         let ep = glossa::config_util::expand_device(opts.device.as_deref());
+        // Resolved once and handed to both the probe and the load, so the fit measures the session
+        // it will serve with. Same cache rule as `check`: the env var, else beside the model.
+        let vitisai = if ep.first().is_some_and(|p| p == "vitisai") {
+            let cache = std::env::var_os("GLOSSA_VERIFY_NLI_VITISAI_CACHE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| opts.model_dir.join("vitisai-cache"));
+            Some(glossa_nli::vitisai_opts_from_env(None, &cache)?)
+        } else {
+            None
+        };
         // The same STRICT probe `check` runs, and for the same reason: `load` is fail-open, so a
         // configured GPU that failed to register would otherwise be measured as if it were a GPU.
         let ep_bound = matches!(
-            glossa_nli::probe_rerank_ep(&opts.model_dir, &ep, opts.gpu_id, opts.gpu_mem_mb),
+            glossa_nli::probe_rerank_ep(
+                &opts.model_dir,
+                &ep,
+                opts.gpu_id,
+                opts.gpu_mem_mb,
+                vitisai.as_ref()
+            ),
             Ok(Some(_))
         );
         if let Some(why) = fit_refusal(opts.scorer.as_deref(), opts.backend.as_deref(), ep_bound) {
@@ -363,6 +415,7 @@ pub fn rerank_fit(opts: &FitOpts) -> Result<()> {
             opts.gpu_mem_mb,
             None,
             None,
+            vitisai.as_ref(),
         )?;
         let samples = sweep(
             &RerankTarget {
@@ -418,6 +471,7 @@ pub fn rerank_fit(opts: &FitOpts) -> Result<()> {
         feature = "nli-cpu",
         feature = "nli-cuda",
         feature = "nli-rocm",
+        feature = "nli-vitisai",
         feature = "nli-burn",
     )))]
     {
