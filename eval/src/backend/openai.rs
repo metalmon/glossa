@@ -498,7 +498,10 @@ pub(crate) fn is_transient_upstream(body: &str) -> bool {
 /// default-launched server advertises, not more — `get_source_file` is gated off by default,
 /// `src/main.rs:2340`: `no_source_file: !source_file` with `--source-file` off unless passed;
 /// eval previously hardcoded the opposite everywhere, which is the defect this constructor
-/// closes); `features` is always `FeatureSet::default()` (notebook/constraint stay off).
+/// closes); `features` leaves notebook/constraint off (eval never exercises those tool
+/// families) but sets `graph: true` — eval has no CLI switch for the `graph` cargo feature,
+/// it always links against glossa's default (graph-on) build, and `graph_on` below is the
+/// actual per-corpus toggle `Gate::Graph` reads.
 ///
 /// Varying: `graph_on`, `verify_available` and `no_image` — callers resolve these themselves
 /// (from corpus config, a CLI flag, or a test literal) and pass the result in.
@@ -514,7 +517,10 @@ pub(crate) fn reader_tool_context(
         verify_available,
         no_source_file: true,
         no_image,
-        features: FeatureSet::default(),
+        features: FeatureSet {
+            graph: true,
+            ..FeatureSet::default()
+        },
     }
 }
 

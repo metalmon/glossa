@@ -221,6 +221,7 @@ impl GlossaServer {
                 features: FeatureSet {
                     notebook: cfg!(feature = "notebook"),
                     constraint: cfg!(feature = "constraint"),
+                    graph: cfg!(feature = "graph"),
                 },
             };
             (ctx, nli_dylib_missing)
@@ -4506,6 +4507,7 @@ mod tests {
             features: FeatureSet {
                 notebook: cfg!(feature = "notebook"),
                 constraint: cfg!(feature = "constraint"),
+                graph: cfg!(feature = "graph"),
             },
         };
         let expected: std::collections::BTreeSet<String> = available_names(&ctx)
