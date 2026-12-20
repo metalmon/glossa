@@ -1376,7 +1376,9 @@ pub(crate) fn strip_section_anchor(input: &str) -> String {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+// `Clone` so an orchestrator can report the same statistics to more than one consumer (a gauge and
+// a caller) without moving them; it is a handful of counters, not a resource.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct IndexStats {
     pub added: usize,
     pub removed: usize,
