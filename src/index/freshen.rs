@@ -135,6 +135,11 @@ impl Freshener {
     /// Is a pass owed right now? Exposed so a caller with gauges can decide whether to touch them
     /// BEFORE the pass starts — [`Freshener::freshen`] re-checks the same window, so a caller that
     /// skips this cannot accidentally lose it.
+    ///
+    /// A FRESH `Freshener` IS ALWAYS DUE (`last_ms == 0`), and that is a contract, not an accident:
+    /// a face that constructs one per pass — to be certain the window never swallows a pass it
+    /// owes — may treat [`Outcome::Skipped`] from such an instance as a broken invariant and fail
+    /// loudly. `the_window_is_pure_and_a_first_call_is_always_due` pins it.
     pub fn due_now(&self) -> bool {
         due(
             crate::trace::now_ms(),
@@ -150,9 +155,17 @@ impl Freshener {
     /// visible to an already-open reader: tantivy's auto-reload rides a filesystem watcher that is
     /// dead on the network folders this engine targets. Leaving the swap to the caller is the one
     /// mistake that produces a silent, permanent "the index never updates", so the only way to get
-    /// a pass is to hand over the reader that must follow it. `None` is for a caller that has not
-    /// opened one yet (the server builds its handle lazily) — NOT a way around the type: implement
-    /// [`ReaderSwap`] over whatever holds your `DocIndex` instead.
+    /// a pass is to hand over the reader that must follow it.
+    ///
+    /// `None` IS A SUPPORTED FORM, not a loophole, and both current faces use it for sound reasons:
+    /// the server has not built its handle yet (it builds lazily) and runs its own richer hook
+    /// afterwards; an embedder that opens the index per call has no long-lived reader to swap, so
+    /// the next read is fresh by construction. Do not tighten this signature to demand a
+    /// [`ReaderSwap`] — that would break the second case, where there is nothing to implement it
+    /// over but a wrapper around "open it again". What `None` must never be is a way around the
+    /// type when a long-lived reader DOES exist: that reader will not see the commit, because
+    /// tantivy's auto-reload rides a filesystem watcher that is dead on the network folders this
+    /// engine targets.
     pub fn freshen(&self, reader: Option<&dyn ReaderSwap>) -> Outcome {
         if !self.due_now() {
             return Outcome::Skipped;
