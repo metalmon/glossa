@@ -1,3 +1,7 @@
+//! Gated with the graph feature: every test here builds real graph content through
+//! `GraphStore` and asserts on it.
+#![cfg(feature = "graph")]
+
 use assert_cmd::Command;
 use glossa::graph::store::{Edge, GraphStore, Node, Provenance};
 use predicates::str::contains;

@@ -7,6 +7,10 @@
 //! (bypassing the ontology-validated `upsert`, like `graph_temporal_it.rs` does), with a
 //! matching `.glossa/ontology.toml` so the CLI's `Ontology::load_or_default` sees the same
 //! ontology the unit test constructs in-process.
+//!
+//! Gated with the graph feature: every test here builds real graph content through
+//! `GraphStore` and asserts on it.
+#![cfg(feature = "graph")]
 
 use assert_cmd::Command;
 use glossa::graph::store::{Edge, GraphStore, Node, Provenance};

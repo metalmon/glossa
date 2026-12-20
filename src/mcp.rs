@@ -2617,6 +2617,7 @@ mod tests {
     /// Task 7 spec test: `GlossaServer` reads corpus content from `roots` but every on-disk write
     /// (index, graph store) lands under `state_base` — never under the corpus root.
     #[test]
+    #[cfg(feature = "graph")]
     fn server_reads_corpus_but_writes_only_state() {
         let corpus = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -2750,6 +2751,7 @@ mod tests {
     // `#[tokio::test]` runs on a current-thread runtime so the std guard never crosses threads.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn freshen_now_picks_up_a_change_under_the_secondary_root() {
         let _env = crate::TEST_ENV_LOCK
             .lock()
@@ -2803,6 +2805,7 @@ mod tests {
     // `#[tokio::test]` runs on a current-thread runtime so the std guard never crosses threads.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn search_same_handle_sees_file_added_after_open() {
         let _env = crate::TEST_ENV_LOCK
             .lock()
@@ -3318,6 +3321,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn read_picks_up_an_in_place_edit() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\noldbody\n").unwrap();
@@ -3360,6 +3364,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn read_picks_up_an_in_place_edit_under_secondary_root() {
         // Task 9 carry-forward (c): the `read` tool's lazy single-file reindex
         // (`index_one_file_locked_at`) must resolve a SECONDARY labeled root's doc via its
@@ -3481,6 +3486,7 @@ mod tests {
     // ---- per-session retrieval signals (repeat/streak/plateau) --------------------------------
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn search_exact_repeat_returns_replace_with_marker() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nalpha content here\n").unwrap();
@@ -3528,6 +3534,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn search_streak_of_zero_new_varied_calls_emits_marker() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nalpha content here\n").unwrap();
@@ -3562,6 +3569,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn http_factory_style_session_reset_does_not_leak_signals() {
         // Mirrors the streamable-http factory closure in `main.rs::serve_streamable_http`: a NEW
         // session clones the server (sharing index caches etc.) but must get its OWN fresh
@@ -3616,6 +3624,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn dedup_off_by_default_no_marker_on_repeat() {
         // ServerFlags::default() has dedup=false, so even an exact repeat renders Full.
         let dir = tempfile::tempdir().unwrap();
@@ -3645,6 +3654,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn raw_true_bypasses_dedup_even_when_enabled() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nalpha content here\n").unwrap();
@@ -3676,6 +3686,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn read_governed_repeat_and_raw_bypass_and_distinct_chunk_id() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3821,6 +3832,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn read_by_number_returns_body_and_footer() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("d.md"), b"# A\nalpha\n# B\nbravo\n").unwrap();
@@ -3976,6 +3988,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn run_generalize_populates_node_meta() {
         use crate::graph::store::{Node, Provenance};
         let dir = tempfile::tempdir().unwrap();
@@ -4059,6 +4072,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn run_generalize_skips_when_lock_held() {
         use crate::graph::store::{Node, Provenance};
         use fs4::FileExt;
@@ -4268,6 +4282,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn search_sees_a_file_added_after_startup() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nalpha\n").unwrap();
@@ -4302,6 +4317,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn index_tool_reindexes_a_single_edited_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\noriginaltoken\n").unwrap();
@@ -4339,6 +4355,7 @@ mod tests {
     // CLI parity (`kb index --force` also re-runs generalize): a forced MCP `index` must leave the
     // derived layer populated, not stale until the debounced maintenance loop happens to catch up.
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn index_tool_force_true_runs_generalize() {
         use crate::graph::store::{Node, Provenance};
         let dir = tempfile::tempdir().unwrap();
@@ -4854,6 +4871,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_relink_applies_the_plan_and_reports_the_counts() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());
@@ -4886,6 +4904,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_refuses_relink_combined_with_any_prune() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());
@@ -4921,6 +4940,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_relink_backs_up_the_graph_first() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());
@@ -4950,6 +4970,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_relink_leaves_ambiguous_and_orphans_untouched() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());

@@ -67,7 +67,10 @@ fn kb_ontology_init_command_never_writes_into_corpus_root() {
     );
 }
 
+// Asserts `graph.sqlite` is actually written — real graph content through `GraphStore` — so
+// gated with the graph feature; the stub store never creates that file.
 #[test]
+#[cfg(feature = "graph")]
 fn full_cycle_never_writes_into_corpus_roots() {
     use glossa::root::Root;
     let corpus = tempfile::tempdir().unwrap();
@@ -136,7 +139,10 @@ fn full_cycle_never_writes_into_corpus_roots() {
 /// and a secondary root must actually work end-to-end — not just sit there unindexed. Covers both
 /// halves: (a) a two-root index + a lazy reindex never write into EITHER corpus root, and (b) a
 /// lazy reindex picks up an in-place edit made under the SECONDARY root.
+// Asserts `graph.sqlite` is actually written — real graph content through `GraphStore` — so
+// gated with the graph feature; the stub store never creates that file.
 #[test]
+#[cfg(feature = "graph")]
 fn two_root_index_leaves_both_corpus_roots_unchanged() {
     use glossa::root::Root;
     let docs = tempfile::tempdir().unwrap();

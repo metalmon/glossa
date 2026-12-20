@@ -469,7 +469,10 @@ mod tests {
     use crate::trace::TraceLog;
     use std::path::PathBuf;
 
-    use crate::graph::store::{Edge, GraphStore, Node};
+    use crate::graph::store::GraphStore;
+    // `Edge`/`Node` are only used by the gated `read_reasoning_node_id_unchanged` test below.
+    #[cfg(feature = "graph")]
+    use crate::graph::store::{Edge, Node};
     use crate::tools::testdata::*;
 
     /// A corpus whose PATH is Cyrillic and contains a space, round-tripping search -> ref -> read.
@@ -905,6 +908,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn read_of_node_shows_validity_and_status() {
         let (_d, i) = idx();
         let (_gd, g) = reasoning_graph();
@@ -938,6 +942,7 @@ mod tests {
         assert!(!out.text.contains("status:"), "{}", out.text);
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn resolve_node_handle_exact_and_unique_suffix() {
         let (_gd, g) = reasoning_graph();
         // exact id
@@ -964,6 +969,7 @@ mod tests {
         assert!(resolve_node_handle(&g, "").is_none());
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn read_resolves_node_handle_appended_to_path() {
         let (_d, i) = idx();
         let (_gd, g) = reasoning_graph();
@@ -988,6 +994,7 @@ mod tests {
         assert_eq!(direct.text, via_handle.text);
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn read_leaves_numeric_page_suffix_to_document() {
         let (_d, i) = idx();
         let d = tempfile::tempdir().unwrap();
@@ -1037,6 +1044,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn read_is_omnivorous_over_reasoning_node_ids() {
         let (_d, i) = idx(); // MODULE.pdf's only chunk (ord=1) = "response timeout param equals 3000"
         let gd = tempfile::tempdir().unwrap();
@@ -1359,6 +1367,7 @@ mod tests {
         assert!(out.contains("Calibration"), "suggest real path: {out}");
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn read_reasoning_node_id_unchanged() {
         let d = tempfile::tempdir().unwrap();
         let i = DocIndex::open_or_create(d.path()).unwrap();
@@ -1391,6 +1400,7 @@ mod tests {
         assert!(out.contains("evidence body"), "reasoning node read: {out}");
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn read_page_image_rejects_reasoning_node_id() {
         let d = tempfile::tempdir().unwrap();
         let i = DocIndex::open_or_create(d.path()).unwrap();
@@ -1418,6 +1428,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn gather_mentions_surfaces_existing_chunk_and_filters_missing() {
         let dir = tempfile::tempdir().unwrap();
         let i = DocIndex::open_or_create(dir.path()).unwrap();

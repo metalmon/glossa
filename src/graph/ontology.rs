@@ -1667,6 +1667,22 @@ props = []
         assert!(o2.validate_node("Alien").is_err());
     }
 
+    // Review Focus 4: the TOML half of the ontology subsystem has nothing to do with
+    // `GraphStore`/rusqlite, so it must keep working with the graph feature off. NOT gated
+    // by `feature = "graph"` — this is the proof.
+    #[test]
+    fn ontology_toml_loads_and_reads_a_field_back_without_the_graph_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".glossa")).unwrap();
+        std::fs::write(
+            dir.path().join(".glossa/ontology.toml"),
+            "[retrieval]\nsearch_limit = 7\n",
+        )
+        .unwrap();
+        let o = Ontology::load_or_default(dir.path());
+        assert_eq!(o.search_limit(), Some(7));
+    }
+
     #[test]
     fn load_or_default_checked_reports_origin() {
         let dir = tempfile::tempdir().unwrap();

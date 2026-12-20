@@ -183,10 +183,13 @@ mod tests {
 
     use crate::trace::TraceLog;
 
+    // Only used by the two gated tests below (the smoke test uses the fully-qualified path).
+    #[cfg(feature = "graph")]
     use crate::graph::store::GraphStore;
     use crate::tools::testdata::*;
 
     #[test]
+    #[cfg(feature = "graph")]
     fn graph_stats_lists_communities_with_top_examples() {
         use crate::graph::store::NodeMeta;
         let gd = tempfile::tempdir().unwrap();
@@ -238,6 +241,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn graph_stats_without_meta_shows_none() {
         let gd = tempfile::tempdir().unwrap();
         let g = GraphStore::open(gd.path()).unwrap();
