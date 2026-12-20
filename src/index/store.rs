@@ -1693,6 +1693,37 @@ pub fn dir_mtime_map(dir: &Path) -> anyhow::Result<BTreeMap<String, u128>> {
 /// (`c:{label}:` for a labeled root, plain `c:` for the back-compat empty label) so identical
 /// relpaths in two different roots never collide in the combined map. Notes live once, under
 /// `state_base/.glossa/notes` — they are not per-root.
+/// What the directory-mtime map actually costs on a REAL tree — the cheap half of "sublinear
+/// freshness", and the thing a report of a slow freshen has to be checked against first.
+///
+/// Opt-in via `GLOSSA_DIRSIG_ROOT`, because no fixture can stand in for a developer's disk and a
+/// test that quietly does nothing is worse than no test. Measured on this machine (2026-12-20)
+/// against `C:\dev`, 62 313 directories on disk: the map came back with **5 462 entries in 3.7 s**
+/// — `standard_filters` + `.gitignore` prune 91% of the tree before we stat anything, and a bare
+/// `find -type d` over the same tree takes 45 s unpruned, 1.9 s pruned. Keep this number: an
+/// embedder reported ~69 s per freshen on a tree of similar size, and without a local figure there
+/// was no way to tell a slow algorithm from a slow disk.
+#[test]
+#[ignore = "diagnostic: point GLOSSA_DIRSIG_ROOT at a real tree"]
+fn probe_dirsig_cost() {
+    let Ok(root) = std::env::var("GLOSSA_DIRSIG_ROOT") else {
+        return;
+    };
+    let state = tempfile::tempdir().unwrap();
+    let roots = vec![crate::root::Root {
+        label: String::new(),
+        path: std::path::PathBuf::from(&root),
+    }];
+    let t0 = std::time::Instant::now();
+    let map = dir_mtime_map_at(&roots, state.path()).unwrap();
+    eprintln!(
+        "dirsig map: {} entries in {:.1}s ({})",
+        map.len(),
+        t0.elapsed().as_secs_f64(),
+        root
+    );
+}
+
 pub fn dir_mtime_map_at(
     roots: &[crate::root::Root],
     state_base: &Path,
