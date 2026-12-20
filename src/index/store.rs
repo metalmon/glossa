@@ -1730,9 +1730,10 @@ fn probe_dirsig_cost() {
 /// number an embedder's "~69 s per pass" report has to be read against.
 ///
 /// Opt-in through `GLOSSA_DIRSIG_ROOT`, same reason as [`probe_dirsig_cost`]. Set
-/// `GLOSSA_FRESHEN_DEADLINE_MS` to bound the walk the way production does; a TEST build leaves that
-/// budget effectively unbounded by default (see `freshen_deadline_ms`), so a pass measured without
-/// it indexes until it finishes and answers a different question.
+/// `GLOSSA_FRESHEN_DEADLINE_MS` to bound DISCOVERY the way production does — and do not read the
+/// pass time as a budget overrun: the budget stops the scan from taking further directories, while
+/// the files it already collected are indexed to completion. A pass time therefore measures how
+/// much work this pass grabbed, not how slow the engine is.
 #[test]
 #[ignore = "diagnostic: point GLOSSA_DIRSIG_ROOT at a real tree"]
 fn probe_freshen_pass_cost() {
@@ -2164,7 +2165,15 @@ fn read_retry_backoff_ms() -> u64 {
         .unwrap_or(200)
 }
 
-/// `GLOSSA_FRESHEN_DEADLINE_MS` (default 3000) — wall budget for the awaited freshen walk+reindex
+/// `GLOSSA_FRESHEN_DEADLINE_MS` (default 3000) — wall budget for DISCOVERY, not for the call.
+///
+/// Read that literally, because it is easy to read as "a pass takes at most 3 s" and an embedder
+/// did: the check sits BETWEEN directory keys in `scan_scoped_delta_at`'s loop, so once the budget
+/// is spent no further directory is scanned — but every file the scan already collected is then
+/// indexed to completion, outside any budget. Measured on a developer tree (2026-12-20): a 3 s
+/// budget discovered 3 347 files and the pass ran 123 s at ~27 documents/s, in debug and release
+/// alike. A pass always finishes and never hangs; it can honestly take minutes.
+///
 /// (Task 10, D1). Bounds `reindex_dirs_at_locked`'s scoped per-dir walk on the latency-bounded
 /// `freshen_blocking_at` path only; `kb index` (`index_dir_at_locked`) is unbounded (`deadline:
 /// None`) and always uses the full `read_retries()` budget, never this one.
@@ -3667,7 +3676,8 @@ pub fn freshen_blocking(dir: &Path, timeout: std::time::Duration) -> anyhow::Res
     )
 }
 
-/// Bring the on-disk index up to date with EVERY root, synchronously, without ever hanging — the
+/// Bring the on-disk index up to date with EVERY root, synchronously, without ever hanging (which
+/// is not the same as quickly — the wall budget bounds DISCOVERY, see `freshen_deadline_ms`) — the
 /// multi-root primitive behind the live MCP freshen path (`GlossaServer::freshen_now`). Fast path:
 /// if `.glossa/dirsig` already equals the current combined dir-map, return immediately. Else take
 /// `index.lock` (held under `state_base`) and reindex across all roots via
