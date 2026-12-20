@@ -21,10 +21,17 @@ use std::path::{Path, PathBuf};
 ///   never descends — nothing inside is stat-ed, extracted or indexed. This is where the cost is:
 ///   measured on a development tree, the whitelist matched 249,889 files, of which ~218,000 were
 ///   build output; excluding the folders left 32,140.
-/// - the generated-file block sits LAST, after the `!*.ext` lines, or `!*.js` would re-include
-///   `app.min.js`. The behavioural test is what caught that; a `contains()` check would not have.
-/// - only types the whitelist re-includes are worth listing. `*.map`, `*.lock`, `go.sum` and
-///   `*.class` are already dropped by the blanket `*`, so lines for them would be decoration.
+/// - only what an extractor can PARSE is re-included. A type with no extractor falls through to
+///   `extract::text::stream_text`, which labels every chunk `String::new()`, so each becomes a
+///   graph node with no name that `resolve`/`find_by_label` can never match. Measured on a real
+///   corpus: md/docx/csv carried a label, and 0.0% of sections did for all fourteen other
+///   extensions, `.c` and `.json` alone supplying 94% of half a million nameless nodes.
+/// - flat formats are the exception that proves it. `.txt`/`.log`/`.rst`/`.ini` have no structure
+///   to miss, so the flat reader is the right reader and they stay.
+/// - a block of generated-file patterns (`*.min.js`, `*-lock.json`, `*_pb2.py`) used to sit last,
+///   beating the `!*.ext` lines. It is gone with the types it qualified: once `.js`/`.json`/`.py`
+///   are not re-included, the blanket `*` drops the generated ones too, and lines for them would
+///   be decoration.
 pub const DEFAULT_IGNORE: &str = "\
 # glossa: index only supported document types. This file is a WHITELIST via the gitignore idiom:
 #   `*` ignores everything, `!*/` keeps directories so the walk descends, each `!*.ext` re-includes
@@ -37,7 +44,9 @@ pub const DEFAULT_IGNORE: &str = "\
 # does not descend into them. Delete a line if your corpus has a real folder by that name.
 node_modules/
 vendor/
+vendored/
 .git/
+.cache/
 target/
 dist/
 build/
@@ -81,54 +90,18 @@ System Volume Information/
 !*.tif
 !*.tiff
 
-# text & code
+# Flat text and flat config. These have no NESTING to miss, so reading them as a stream of lines
+# is the CORRECT
+# reading, not a fallback. Code and structured data are deliberately NOT here: see the doc
+# comment on DEFAULT_IGNORE for why a type with no extractor must not be indexed at all.
 !*.txt
 !*.log
 !*.rst
-!*.json
-!*.yaml
-!*.yml
-!*.toml
-!*.xml
 !*.ini
 !*.cfg
 !*.conf
-!*.rs
-!*.py
-!*.js
-!*.ts
-!*.tsx
-!*.jsx
-!*.java
-!*.kt
-!*.c
-!*.h
-!*.cpp
-!*.cc
-!*.hpp
-!*.cs
-!*.go
-!*.rb
-!*.php
-!*.sh
-!*.bash
-!*.ps1
-!*.sql
-!*.r
-!*.lua
-!*.swift
+!*.toml
 
-# Generated files of the types above. This block is last, so it wins over the `!*.ext` lines.
-# Delete a line to index them.
-*.min.js
-*.bundle.js
-*.d.ts
-*-lock.json
-pnpm-lock.yaml
-*_pb2.py
-*_pb2_grpc.py
-*.pb.go
-*_pb.js
 ";
 
 /// Write the default whitelist BESIDE THE INDEX (`<state_base>/.glossa/ignore`), but ONLY when
@@ -184,7 +157,7 @@ mod tests {
             "src",
         ] {
             std::fs::create_dir_all(corpus.path().join(d)).unwrap();
-            std::fs::write(corpus.path().join(d).join("a.js"), b"x\n").unwrap();
+            std::fs::write(corpus.path().join(d).join("a.md"), b"# x\n").unwrap();
         }
         std::fs::write(corpus.path().join("src").join("real.md"), b"# r\n").unwrap();
         seed_if_absent(corpus.path(), state.path()).expect("seeds when nothing exists");
@@ -205,56 +178,9 @@ mod tests {
 
         assert_eq!(
             seen,
-            vec!["src/a.js".to_string(), "src/real.md".to_string()],
+            vec!["src/a.md".to_string(), "src/real.md".to_string()],
             "only real content is walked; build output is not descended into"
         );
-    }
-
-    /// Generated files that live OUTSIDE the build folders, so the directory rules never see them.
-    /// The pairs matter as much as the drops: `*.pb.go` must not eat an ordinary `schema.go`, and
-    /// `*.min.js` must not eat `app.js`. Only types the whitelist re-includes are listed at all —
-    /// `*.map`, `*.lock`, `go.sum` and `*.class` are already dropped by the blanket `*`.
-    #[test]
-    fn the_seeded_whitelist_drops_generated_files_but_keeps_handwritten_ones() {
-        let corpus = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let generated = [
-            "app.min.js",
-            "app.bundle.js",
-            "types.d.ts",
-            "package-lock.json",
-            "pnpm-lock.yaml",
-            "schema_pb2.py",
-            "schema_pb2_grpc.py",
-            "schema.pb.go",
-            "schema_pb.js",
-        ];
-        let kept = [
-            "app.js",
-            "schema.go",
-            "requirements.txt",
-            "notes.md",
-            "schema.py",
-        ];
-        for f in generated.iter().chain(kept.iter()) {
-            std::fs::write(corpus.path().join(f), b"x\n").unwrap();
-        }
-        seed_if_absent(corpus.path(), state.path()).expect("seeds when nothing exists");
-
-        let m = crate::walk::state_ignore(corpus.path(), state.path());
-        let mut seen: Vec<String> = Vec::new();
-        crate::walk::walk_files(corpus.path(), None, true, m.as_ref(), &mut |p| {
-            seen.push(p.file_name().unwrap().to_string_lossy().into_owned());
-            Ok(())
-        })
-        .unwrap();
-
-        for g in generated {
-            assert!(!seen.contains(&g.to_string()), "{g} is generated, drop it");
-        }
-        for k in kept {
-            assert!(seen.contains(&k.to_string()), "{k} is content, keep it");
-        }
     }
 
     #[test]
