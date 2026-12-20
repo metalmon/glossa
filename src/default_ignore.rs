@@ -14,6 +14,17 @@ use std::path::{Path, PathBuf};
 
 /// The seeded whitelist. Kept in sync with the extractors in `walk::extractors` + the text/csv/html
 /// fallbacks in `extract::extract_file`. Editable by the user after seeding.
+///
+/// Three things about its ORDER, because gitignore gives the last matching rule and the file reads
+/// top to bottom:
+/// - the folder block sits after `!*/`, so each folder beats that blanket re-include and the walk
+///   never descends — nothing inside is stat-ed, extracted or indexed. This is where the cost is:
+///   measured on a development tree, the whitelist matched 249,889 files, of which ~218,000 were
+///   build output; excluding the folders left 32,140.
+/// - the generated-file block sits LAST, after the `!*.ext` lines, or `!*.js` would re-include
+///   `app.min.js`. The behavioural test is what caught that; a `contains()` check would not have.
+/// - only types the whitelist re-includes are worth listing. `*.map`, `*.lock`, `go.sum` and
+///   `*.class` are already dropped by the blanket `*`, so lines for them would be decoration.
 pub const DEFAULT_IGNORE: &str = "\
 # glossa: index only supported document types. This file is a WHITELIST via the gitignore idiom:
 #   `*` ignores everything, `!*/` keeps directories so the walk descends, each `!*.ext` re-includes
@@ -21,6 +32,24 @@ pub const DEFAULT_IGNORE: &str = "\
 #   one. Delete this file entirely to go back to indexing every file.
 *
 !*/
+
+# Folders that are never content: dependency trees, build output, caches, system folders. The walk
+# does not descend into them. Delete a line if your corpus has a real folder by that name.
+node_modules/
+vendor/
+.git/
+target/
+dist/
+build/
+out/
+obj/
+coverage/
+.next/
+.nuxt/
+.venv/
+__pycache__/
+$RECYCLE.BIN/
+System Volume Information/
 
 # documents
 !*.pdf
@@ -88,6 +117,18 @@ pub const DEFAULT_IGNORE: &str = "\
 !*.r
 !*.lua
 !*.swift
+
+# Generated files of the types above. This block is last, so it wins over the `!*.ext` lines.
+# Delete a line to index them.
+*.min.js
+*.bundle.js
+*.d.ts
+*-lock.json
+pnpm-lock.yaml
+*_pb2.py
+*_pb2_grpc.py
+*.pb.go
+*_pb.js
 ";
 
 /// Write the default whitelist BESIDE THE INDEX (`<state_base>/.glossa/ignore`), but ONLY when
@@ -120,6 +161,101 @@ pub fn seed_if_absent(root: &Path, state_base: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whitelist says WHICH TYPES to index; it said nothing about WHERE, and `!*/` told the
+    /// walk to descend into every directory. On a tree that carries build output that is most of
+    /// the work: `node_modules`, `target` and `dist` are walked, stat-ed and (for the types the
+    /// whitelist re-includes — `.js`, `.json`, `.ts`) extracted and indexed, so the corpus is
+    /// dominated by generated files nobody asked about. Asserted through the WALK rather than by
+    /// searching the file's text, because the property that matters is gitignore precedence —
+    /// a later rule beating the earlier `!*/` — not the presence of a line.
+    #[test]
+    fn the_seeded_whitelist_does_not_descend_into_build_output() {
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        for d in [
+            "node_modules/pkg",
+            "target/debug",
+            "dist",
+            "build",
+            "__pycache__",
+            "$RECYCLE.BIN",
+            "System Volume Information",
+            "src",
+        ] {
+            std::fs::create_dir_all(corpus.path().join(d)).unwrap();
+            std::fs::write(corpus.path().join(d).join("a.js"), b"x\n").unwrap();
+        }
+        std::fs::write(corpus.path().join("src").join("real.md"), b"# r\n").unwrap();
+        seed_if_absent(corpus.path(), state.path()).expect("seeds when nothing exists");
+
+        let m = crate::walk::state_ignore(corpus.path(), state.path());
+        let mut seen: Vec<String> = Vec::new();
+        crate::walk::walk_files(corpus.path(), None, true, m.as_ref(), &mut |p| {
+            seen.push(
+                p.strip_prefix(corpus.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            Ok(())
+        })
+        .unwrap();
+        seen.sort();
+
+        assert_eq!(
+            seen,
+            vec!["src/a.js".to_string(), "src/real.md".to_string()],
+            "only real content is walked; build output is not descended into"
+        );
+    }
+
+    /// Generated files that live OUTSIDE the build folders, so the directory rules never see them.
+    /// The pairs matter as much as the drops: `*.pb.go` must not eat an ordinary `schema.go`, and
+    /// `*.min.js` must not eat `app.js`. Only types the whitelist re-includes are listed at all —
+    /// `*.map`, `*.lock`, `go.sum` and `*.class` are already dropped by the blanket `*`.
+    #[test]
+    fn the_seeded_whitelist_drops_generated_files_but_keeps_handwritten_ones() {
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let generated = [
+            "app.min.js",
+            "app.bundle.js",
+            "types.d.ts",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "schema_pb2.py",
+            "schema_pb2_grpc.py",
+            "schema.pb.go",
+            "schema_pb.js",
+        ];
+        let kept = [
+            "app.js",
+            "schema.go",
+            "requirements.txt",
+            "notes.md",
+            "schema.py",
+        ];
+        for f in generated.iter().chain(kept.iter()) {
+            std::fs::write(corpus.path().join(f), b"x\n").unwrap();
+        }
+        seed_if_absent(corpus.path(), state.path()).expect("seeds when nothing exists");
+
+        let m = crate::walk::state_ignore(corpus.path(), state.path());
+        let mut seen: Vec<String> = Vec::new();
+        crate::walk::walk_files(corpus.path(), None, true, m.as_ref(), &mut |p| {
+            seen.push(p.file_name().unwrap().to_string_lossy().into_owned());
+            Ok(())
+        })
+        .unwrap();
+
+        for g in generated {
+            assert!(!seen.contains(&g.to_string()), "{g} is generated, drop it");
+        }
+        for k in kept {
+            assert!(seen.contains(&k.to_string()), "{k} is content, keep it");
+        }
+    }
 
     #[test]
     fn seeds_a_whitelist_ignore_when_none_present() {
