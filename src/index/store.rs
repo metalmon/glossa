@@ -3691,26 +3691,42 @@ pub fn freshen_blocking_at(
     freshen_blocking_at_with_budget(roots, state_base, timeout, None)
 }
 
-/// [`freshen_blocking_at`] with the DISCOVERY budget supplied by the caller instead of read from
-/// `GLOSSA_FRESHEN_DEADLINE_MS`.
+/// What a freshen pass actually did — the distinction `IndexStats` cannot carry, because all three
+/// cases below can produce all-zero statistics.
 ///
-/// Exists because one index serves two jobs with opposite latency contracts, and a process-wide
-/// environment variable cannot express both. Freshness before serving has somebody waiting on the
-/// answer, so it takes the short budget and leaves the rest for the next pass. The first collection
-/// of a newly added folder has nobody waiting and a progress indicator instead, and there a short
-/// budget is actively harmful: each call grabs three seconds of directories, so a large folder
-/// appears to index forever (the embedder's user watched exactly that for four days).
+/// It exists because the all-zero return was load-bearing in the wrong direction: an embedded host
+/// could not tell "the index is up to date" from "a peer held the lock and I did nothing", built a
+/// generation ledger outside the library to recover that fact, and twice shipped an endless
+/// indexing loop from it. One variant here removes the need for that whole apparatus.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PassOutcome {
+    /// Nothing was owed: the directory signature already matched, or a peer brought the index to
+    /// the state this call observed while we waited for its lock. Either way the index is as fresh
+    /// as this call could see.
+    Fresh,
+    /// This process owned `index.lock` and ran a pass to a conclusion. The statistics are the
+    /// pass's own, and may still be all-zero (it walked and found nothing).
+    Ran(IndexStats),
+    /// Another process held `index.lock` for the whole `timeout` and never reached the state this
+    /// call observed. This process did nothing, and **the index may still be behind**: a caller
+    /// that must converge has to call again.
+    Contended,
+}
+
+/// [`freshen_blocking_at`] reporting WHICH of the three outcomes happened (see [`PassOutcome`]),
+/// rather than flattening all of them to statistics.
 ///
-/// `None` keeps the environment default, so every existing caller is unchanged.
-pub fn freshen_blocking_at_with_budget(
+/// The flattening delegate below is kept for the callers that only ever ask "what moved"; anything
+/// that has to decide whether to retry must use this one.
+pub fn freshen_blocking_reporting_at(
     roots: &[crate::root::Root],
     state_base: &Path,
     timeout: std::time::Duration,
     discovery_budget: Option<std::time::Duration>,
-) -> anyhow::Result<IndexStats> {
+) -> anyhow::Result<PassOutcome> {
     let cur = dir_mtime_map_at(roots, state_base)?;
     if read_dirsig(state_base).as_ref() == Some(&cur) {
-        return Ok(IndexStats::default());
+        return Ok(PassOutcome::Fresh);
     }
     // Task 10 (D1): the wall budget for DISCOVERY (checked between directory keys inside
     // `scan_scoped_delta_at`'s loop) — separate from `lock_deadline` below, which only bounds how
@@ -3738,17 +3754,44 @@ pub fn freshen_blocking_at_with_budget(
                 notes_touched,
                 Some(deadline),
                 read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
-            );
+            )
+            .map(PassOutcome::Ran);
         }
         // Another process is indexing. If it already reached our observed state, we are fresh.
         if read_dirsig(state_base).as_ref() == Some(&cur) {
-            return Ok(IndexStats::default());
+            return Ok(PassOutcome::Fresh);
         }
         if std::time::Instant::now() >= lock_deadline {
-            return Ok(IndexStats::default());
+            return Ok(PassOutcome::Contended);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// [`freshen_blocking_at`] with the DISCOVERY budget supplied by the caller instead of read from
+/// `GLOSSA_FRESHEN_DEADLINE_MS`.
+///
+/// Exists because one index serves two jobs with opposite latency contracts, and a process-wide
+/// environment variable cannot express both. Freshness before serving has somebody waiting on the
+/// answer, so it takes the short budget and leaves the rest for the next pass. The first collection
+/// of a newly added folder has nobody waiting and a progress indicator instead, and there a short
+/// budget is actively harmful: each call grabs three seconds of directories, so a large folder
+/// appears to index forever (the embedder's user watched exactly that for four days).
+///
+/// `None` keeps the environment default, so every existing caller is unchanged.
+pub fn freshen_blocking_at_with_budget(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    timeout: std::time::Duration,
+    discovery_budget: Option<std::time::Duration>,
+) -> anyhow::Result<IndexStats> {
+    // `Fresh` and `Contended` both flatten to all-zero statistics here, which is exactly the
+    // conflation `freshen_blocking_reporting_at` exists to undo. Callers that must decide whether
+    // to retry use that function instead of this one.
+    freshen_blocking_reporting_at(roots, state_base, timeout, discovery_budget).map(|o| match o {
+        PassOutcome::Ran(s) => s,
+        PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
+    })
 }
 
 #[cfg(test)]
@@ -5193,6 +5236,45 @@ mod search_tests {
             vec!["S".into()],
             text.into(),
         )
+    }
+
+    /// The graph-less half of [`shared_reader_is_stale_until_reopen_when_watcher_is_dead`].
+    ///
+    /// An embedded host at `Tier::Reader` holds a bare `DocIndex` and has nothing to implement
+    /// `ReaderSwap` over, so it writes that seam itself and each one diverges.
+    /// [`crate::index::freshen::IndexHandle`] is that holder, and this asserts the single thing it
+    /// exists for: after a commit made through ANOTHER instance — which is how freshen commits —
+    /// the handle serves a REOPENED index, not the dead reader it was holding.
+    #[test]
+    fn a_bare_index_handle_surfaces_a_commit_made_through_another_instance() {
+        use crate::index::freshen::{IndexHandle, ReaderSwap};
+        use tantivy::ReloadPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut bare = DocIndex::open_or_create(dir.path()).unwrap();
+        // Defeat the background watcher — the network-share reality this handle is for.
+        bare.reader = bare
+            .index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        let handle = IndexHandle::from_index(bare);
+
+        let external = DocIndex::open_or_create(dir.path()).unwrap();
+        external
+            .write_chunks(&[chunk("a.md", "alpha content")])
+            .unwrap();
+
+        assert!(
+            handle.index().search("alpha", 10).unwrap().is_empty(),
+            "sanity: the held reader cannot see a commit made elsewhere"
+        );
+        handle.refresh_reader().unwrap();
+        assert!(
+            !handle.index().search("alpha", 10).unwrap().is_empty(),
+            "refresh_reader must REOPEN the index, not merely reload a watcher-less reader"
+        );
     }
 
     #[test]

@@ -23,11 +23,11 @@ use crate::root::Root;
 /// What one [`Freshener::freshen`] call did. `Ran` carries the pass statistics unchanged, so a
 /// caller that has gauges can fill them and a caller that has none can ignore them.
 ///
-/// Note what `Ran` does NOT tell you: `freshen_blocking_at` returns all-zero statistics both when
-/// the directory signature matched (nothing to do, the cheap path) and when it walked and found
-/// nothing. Distinguishing those needs a change inside that function; until then treat all-zero as
-/// "no work was owed" and read [`Outcome::corpus_changed`] for the only question a caller must act
-/// on.
+/// Note what `Ran` does NOT tell you: all-zero statistics mean both "the directory signature
+/// matched, nothing to do" and "it walked and found nothing". Those two are interchangeable for
+/// every caller — neither owes any follow-up — so they stay folded together, and
+/// [`Outcome::corpus_changed`] answers the only question a caller must act on. What is NOT folded
+/// in is `Contended`: there the pass did nothing at all and the index may still be behind.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     /// The min-rescan window had not elapsed. Nothing was walked, nothing was stat'd, no gauge
@@ -36,6 +36,11 @@ pub enum Outcome {
     Skipped,
     /// The pass ran to a conclusion.
     Ran(IndexStats),
+    /// Another process held `index.lock` for the whole lock timeout. **Nothing was walked and the
+    /// index may still be behind** — unlike `Ran` with all-zero statistics, which means no work was
+    /// owed. A caller that must converge calls again; a caller that only serves can ignore it, the
+    /// peer is doing the work.
+    Contended,
     /// The pass failed. Freshness is best-effort everywhere it is used, so the caller decides
     /// whether that is fatal; it never is for serving.
     Failed(String),
@@ -67,6 +72,54 @@ pub trait ReaderSwap {
 impl ReaderSwap for crate::graph::handle::GraphHandle {
     fn refresh_reader(&self) -> anyhow::Result<()> {
         self.refresh_idx()
+    }
+}
+
+/// A served [`DocIndex`](crate::index::store::DocIndex) with no graph beside it — the holder for a
+/// host at `Tier::Reader`.
+///
+/// [`GraphHandle`](crate::graph::handle::GraphHandle) already is this, plus a graph; a host that
+/// never opens the graph should not have to carry one to get a swappable reader, and until now it
+/// had to write the seam itself. Which is worse than it sounds: the obvious seam —
+/// `index.reload()` on the handle you already hold — does not work, because a commit made through
+/// freshen's own `Index` reaches an open reader only through tantivy's filesystem watcher, and that
+/// watcher is dead on the network folders this engine targets. The index has to be REOPENED. Both
+/// handles do exactly that and nothing else.
+///
+/// Cheap to read and safe to share: serving takes an `Arc` snapshot, a swap never blocks a reader.
+pub struct IndexHandle {
+    idx: arc_swap::ArcSwap<crate::index::store::DocIndex>,
+}
+
+impl IndexHandle {
+    /// Open the index under `state_base` across `roots` and hold it.
+    pub fn open_at(roots: &[Root], state_base: &Path) -> anyhow::Result<Self> {
+        Ok(Self::from_index(
+            crate::index::store::DocIndex::open_or_create_at(roots, state_base)?,
+        ))
+    }
+
+    /// Hold an index the caller already opened — the embedder's entry point, since that is the
+    /// thing it has.
+    pub fn from_index(idx: crate::index::store::DocIndex) -> Self {
+        Self {
+            idx: arc_swap::ArcSwap::from_pointee(idx),
+        }
+    }
+
+    /// The index to serve this request from. Take it per request, not once at startup: that is the
+    /// whole point of the swap.
+    pub fn index(&self) -> std::sync::Arc<crate::index::store::DocIndex> {
+        self.idx.load_full()
+    }
+}
+
+impl ReaderSwap for IndexHandle {
+    fn refresh_reader(&self) -> anyhow::Result<()> {
+        let cur = self.idx.load();
+        let fresh = crate::index::store::DocIndex::open_or_create_at(&cur.roots, &cur.state_base)?;
+        self.idx.store(std::sync::Arc::new(fresh));
+        Ok(())
     }
 }
 
@@ -173,13 +226,17 @@ impl Freshener {
         self.last_ms
             .store(crate::trace::now_ms(), Ordering::Relaxed);
 
-        let outcome = match crate::index::store::freshen_blocking_at_with_budget(
+        let outcome = match crate::index::store::freshen_blocking_reporting_at(
             &self.roots,
             &self.state_base,
             self.lock_timeout,
             self.discovery_budget,
         ) {
-            Ok(stats) => Outcome::Ran(stats),
+            Ok(crate::index::store::PassOutcome::Ran(stats)) => Outcome::Ran(stats),
+            // `Fresh` carries no statistics of its own and owes the caller nothing, so it reads as
+            // a pass that ran and moved nothing — the shape every current caller already handles.
+            Ok(crate::index::store::PassOutcome::Fresh) => Outcome::Ran(IndexStats::default()),
+            Ok(crate::index::store::PassOutcome::Contended) => Outcome::Contended,
             Err(e) => Outcome::Failed(format!("{e:#}")),
         };
 
@@ -240,6 +297,40 @@ mod tests {
         assert!(Outcome::Ran(r).corpus_changed(), "so is a removed one");
         assert!(!Outcome::Skipped.corpus_changed());
         assert!(!Outcome::Failed("x".into()).corpus_changed());
+    }
+
+    /// A peer that holds `index.lock` for the whole timeout is NOT "nothing was owed".
+    ///
+    /// The pass did nothing and the index may still be behind, so a caller that must converge has
+    /// to call again — and `Ran(zeros)` cannot say that, because it means the same thing as a
+    /// signature that already matched. The embedded host built a whole generation ledger outside
+    /// the library to recover this one fact, and it twice produced an endless indexing loop.
+    #[test]
+    fn a_peer_holding_the_lock_is_reported_as_contention_not_as_a_quiet_pass() {
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("note.md"), "# Note\n\nбарбарис\n").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().to_path_buf(),
+        }];
+
+        // Hold the lock the pass needs, for longer than it is willing to wait for it.
+        let held = crate::index::lock::try_index_lock(state.path()).expect("the lock starts free");
+
+        let f = Freshener::new(roots, state.path()).with_lock_timeout(Duration::from_millis(50));
+        let out = f.freshen(None);
+        drop(held);
+
+        assert_eq!(
+            out,
+            Outcome::Contended,
+            "a pass that never owned the lock must say so, not report a quiet success"
+        );
+        assert!(
+            !out.corpus_changed(),
+            "and it must not claim the corpus moved"
+        );
     }
 
     /// The reader is refreshed exactly when documents moved, and not otherwise.

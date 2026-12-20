@@ -166,9 +166,19 @@ fn read_node(
     }
 }
 /// Split a copy-ready `path#<digits>` chunk reference into its document path and chunk ordinal.
-/// `None` when `path` carries no numeric anchor — mirrors `store::strip_section_anchor`'s
-/// digit-only rule so a real `#` in a filename (e.g. `C#_notes.md`) is left untouched.
-fn parse_path_anchor(path: &str) -> Option<(String, u64)> {
+///
+/// Public because a host that checks a reference BEFORE calling `read` — "is this inside a folder
+/// the user included?" — has to split it the same way, and a second implementation diverges. One
+/// already did: on `Док/а.md#1a` glossa says "a path with no anchor" and an embedder said "error".
+///
+/// The rule, exactly, so it can be matched rather than guessed:
+/// - the split is the LAST `#`, which is what makes paths containing spaces or `#` safe;
+/// - the character after it must be an ASCII digit, and the WHOLE remainder must parse as a `u64`;
+/// - anything else is `None` — not an error. `C#_notes.md` and `а.md#1a` are both just paths.
+///
+/// Mirrors `store::strip_section_anchor`'s digit-only rule, and returns the path with the anchor
+/// stripped by that same function, so the two never disagree.
+pub fn parse_path_anchor(path: &str) -> Option<(String, u64)> {
     let pos = path.rfind('#')?;
     if !path[pos + 1..].starts_with(|c: char| c.is_ascii_digit()) {
         return None;
@@ -481,6 +491,41 @@ mod tests {
     /// in the code that PARSES the reference afterwards, because it split on whitespace. Ours
     /// splits on the last `#` (`parse_path_anchor`), which is space-safe; this test pins that, and
     /// pins that a Cyrillic directory name survives indexing and comes back as a usable reference.
+    /// The published contract of [`parse_path_anchor`], pinned case by case because a second
+    /// implementation now has to match it. The cases that actually diverged, or would: a bare
+    /// path, a `#` that is part of the FILENAME, and a tail that starts with a digit but is not a
+    /// number — the last is what an embedder turned into an error while glossa reads it as a plain
+    /// path.
+    #[test]
+    fn the_published_anchor_rule_is_last_hash_then_a_whole_number() {
+        assert_eq!(
+            parse_path_anchor("Договоры/договор поставки.md#1"),
+            Some(("Договоры/договор поставки.md".to_string(), 1)),
+            "a space in the path is irrelevant: the split is the LAST #"
+        );
+        assert_eq!(
+            parse_path_anchor("a#b/c.md#12"),
+            Some(("a#b/c.md".to_string(), 12)),
+            "an earlier # belongs to the path"
+        );
+        assert_eq!(parse_path_anchor("Док/а.md"), None, "no anchor at all");
+        assert_eq!(
+            parse_path_anchor("C#_notes.md"),
+            None,
+            "a # inside a filename is not an anchor"
+        );
+        assert_eq!(
+            parse_path_anchor("Док/а.md#1a"),
+            None,
+            "starts with a digit but is not a number: a path, NOT an error"
+        );
+        assert_eq!(
+            parse_path_anchor("Док/а.md#"),
+            None,
+            "an empty anchor is not an anchor"
+        );
+    }
+
     #[test]
     fn a_cyrillic_path_with_a_space_round_trips_from_search_into_read() {
         let d = tempfile::tempdir().unwrap();
