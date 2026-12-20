@@ -1724,6 +1724,42 @@ fn probe_dirsig_cost() {
     );
 }
 
+/// What ONE `freshen_blocking_at` pass costs on a real tree, split into map and the rest — the
+/// number an embedder's "~69 s per pass" report has to be read against.
+///
+/// Opt-in through `GLOSSA_DIRSIG_ROOT`, same reason as [`probe_dirsig_cost`]. Set
+/// `GLOSSA_FRESHEN_DEADLINE_MS` to bound the walk the way production does; a TEST build leaves that
+/// budget effectively unbounded by default (see `freshen_deadline_ms`), so a pass measured without
+/// it indexes until it finishes and answers a different question.
+#[test]
+#[ignore = "diagnostic: point GLOSSA_DIRSIG_ROOT at a real tree"]
+fn probe_freshen_pass_cost() {
+    let Ok(root) = std::env::var("GLOSSA_DIRSIG_ROOT") else {
+        return;
+    };
+    let state = tempfile::tempdir().unwrap();
+    let roots = vec![crate::root::Root {
+        label: String::new(),
+        path: std::path::PathBuf::from(&root),
+    }];
+    let t0 = std::time::Instant::now();
+    let map = dir_mtime_map_at(&roots, state.path()).unwrap();
+    let map_s = t0.elapsed().as_secs_f64();
+
+    let t1 = std::time::Instant::now();
+    let stats = freshen_blocking_at(&roots, state.path(), std::time::Duration::from_secs(3))
+        .expect("pass must not fail");
+    eprintln!(
+        "map {} entries in {:.1}s | whole pass {:.1}s | added={} unchanged={} ({})",
+        map.len(),
+        map_s,
+        t1.elapsed().as_secs_f64(),
+        stats.added,
+        stats.unchanged,
+        root
+    );
+}
+
 pub fn dir_mtime_map_at(
     roots: &[crate::root::Root],
     state_base: &Path,
