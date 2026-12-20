@@ -88,7 +88,10 @@ impl GraphHandle {
     }
 }
 
-#[cfg(test)]
+// `GraphHandle::open_at` pre-warms the CSR via `graph.csr()?`, which errs in a graph-less build
+// (see `store_stub.rs`) — gated with `GraphStore`, not with `#[cfg(test)]` alone, per the `graph`
+// cargo feature (`[features]` in `Cargo.toml`).
+#[cfg(all(test, feature = "graph"))]
 mod tests {
     use super::*;
 

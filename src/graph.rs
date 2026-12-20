@@ -3,6 +3,14 @@ pub mod node_index;
 pub mod ontology;
 pub mod ontology_export;
 pub mod ppr;
+// `graph::store` is `rusqlite`-backed and the one file of this module that carries it — see
+// `[features] graph` in `Cargo.toml`. Feature on: the real store. Feature off: the dependency-free
+// stub with the same public types and methods (`store_stub.rs`'s module doc has the detail).
+#[cfg(feature = "graph")]
+#[path = "graph/store.rs"]
+pub mod store;
+#[cfg(not(feature = "graph"))]
+#[path = "graph/store_stub.rs"]
 pub mod store;
 
 /// The structural anchor edge from a reasoning node to the section that is its evidence. A FIXED
