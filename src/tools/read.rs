@@ -472,6 +472,78 @@ mod tests {
     use crate::graph::store::{Edge, GraphStore, Node};
     use crate::tools::testdata::*;
 
+    /// A corpus whose PATH is Cyrillic and contains a space, round-tripping search -> ref -> read.
+    ///
+    /// Every path in this suite was ASCII until now; the Cyrillic we had lived in document TEXT,
+    /// which exercises the tokenizer and nothing about path handling. The embedder (Volt) reported
+    /// the gap from the field: its corpora sit at Cyrillic roots with human-chosen labels, and its
+    /// first run broke on a reference like `Договоры/договор поставки.md#1` — not in the index, but
+    /// in the code that PARSES the reference afterwards, because it split on whitespace. Ours
+    /// splits on the last `#` (`parse_path_anchor`), which is space-safe; this test pins that, and
+    /// pins that a Cyrillic directory name survives indexing and comes back as a usable reference.
+    #[test]
+    fn a_cyrillic_path_with_a_space_round_trips_from_search_into_read() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("Подпапка с пробелом");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(
+            sub.join("смета №7.md"),
+            "# Смета
+
+вертоград подрядчику на территорию
+",
+        )
+        .unwrap();
+        crate::index::store::index_dir(d.path(), true).unwrap();
+        let i = DocIndex::open_or_create(d.path()).unwrap();
+
+        // Indexed at all: a Cyrillic directory + file name must reach the term dictionary.
+        let found = crate::tools::search::answer(
+            &i,
+            &d.path().join(".glossa"),
+            "вертоград",
+            10,
+            None,
+            None,
+            &TraceLog::disabled(),
+            None,
+        );
+        assert_eq!(
+            found.failed,
+            None,
+            "search must not fail: {found:?}",
+            found = found.failed
+        );
+        assert_eq!(
+            found.hits.len(),
+            1,
+            "one hit expected, got {:?}",
+            found.hits.len()
+        );
+        assert!(
+            found.hits[0].path.contains("смета"),
+            "the hit must name the Cyrillic file: {}",
+            found.hits[0].path
+        );
+
+        // The copy-ready reference a model pastes back, space and all.
+        let reference = "Подпапка с пробелом/смета №7.md#1";
+        let out = read(
+            d.path(),
+            &i,
+            None,
+            reference,
+            0,
+            false,
+            &TraceLog::disabled(),
+        );
+        assert!(
+            out.text.contains("вертоград"),
+            "the reference must resolve to the chunk body: {}",
+            out.text
+        );
+    }
+
     #[test]
     fn read_page_image_returns_pdf_page_jpeg_without_chunk_body() {
         let d = tempfile::tempdir().unwrap();
