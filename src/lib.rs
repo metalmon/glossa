@@ -42,7 +42,12 @@ pub mod walk;
 pub mod conn_cap;
 #[cfg(feature = "server")]
 pub mod http_metrics;
-#[cfg(feature = "server")]
+// NOT behind `server`, except for its one tokio-dependent function (see the module). `tracing` is
+// not behind the feature either, so glossa emits events for an embedded host — but with the whole
+// module gated, that host could reach neither `RELOAD_HANDLE` nor `apply_from_file`, and so could
+// not change the level of those events at runtime. The cost was real: a host linked glossa with no
+// subscriber at all, and every warning glossa writes — "holding stale index (possible unmounted
+// network share)" included — went nowhere.
 pub mod logreload;
 #[cfg(feature = "server")]
 pub mod mcp;

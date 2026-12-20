@@ -6,6 +6,14 @@
 use std::sync::OnceLock;
 use tracing_subscriber::{filter::EnvFilter, prelude::*, reload, Registry};
 
+/// The reload handle the level is applied through. Set by [`install`] — but public and settable by
+/// a host that builds its OWN subscriber, which an embedded one must: [`install`] writes to stderr,
+/// and a windowed Windows build has no console to write to.
+///
+/// The type pins the shape: the reload layer has to sit directly on `Registry`, i.e. build it as
+/// `Registry::default().with(reload::Layer::new(filter))` and add the writer layer after. Do that,
+/// call `RELOAD_HANDLE.set(handle)`, and [`apply_from_file`] drives your subscriber exactly as it
+/// drives ours.
 pub static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 
 /// Build and install the global subscriber with a reloadable EnvFilter layer. Best-effort: a second
@@ -40,6 +48,11 @@ pub fn apply_from_file(path: &std::path::Path) -> Option<String> {
 
 /// mtime-poll the control file (~5s) and apply on change. Cross-platform (the only reload trigger
 /// on Windows). Stops with `cancel`.
+///
+/// The one part of this module that needs the `server` feature, and the reason is tokio, not the
+/// server: it spawns onto an ambient runtime. An embedded host with no runtime polls the file on
+/// its own schedule and calls [`apply_from_file`] — the rest of the module is available to it.
+#[cfg(feature = "server")]
 pub fn spawn_poll(path: std::path::PathBuf, cancel: tokio_util::sync::CancellationToken) {
     tokio::spawn(async move {
         let mut last: Option<std::time::SystemTime> = None;
@@ -128,6 +141,9 @@ mod tests {
     // Holds `TEST_ENV_LOCK` across `.await` points on purpose: the guard must serialize this test's
     // reload of the process-global subscriber against sibling logreload tests for the WHOLE body, and
     // `#[tokio::test]` runs on a current-thread runtime so the std guard never crosses threads.
+    //
+    // Gated with the function it covers: `spawn_poll` is the module's only `server`-only part.
+    #[cfg(feature = "server")]
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn spawn_poll_detects_the_control_file_and_applies_it() {
