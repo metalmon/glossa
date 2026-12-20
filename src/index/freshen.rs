@@ -63,9 +63,16 @@ pub fn due(now_ms: u64, last_ms: u64, window_ms: u64) -> bool {
 pub struct Freshener {
     roots: Vec<Root>,
     state_base: PathBuf,
-    /// How long to wait for a PEER's index lock before giving up — not a budget for the walk, which
-    /// `freshen_blocking_at` takes from `GLOSSA_FRESHEN_DEADLINE_MS` itself.
+    /// How long to wait for a PEER's index lock before giving up — not the discovery budget below.
     lock_timeout: Duration,
+    /// Budget for DISCOVERY, not for the call: how long the scan may keep taking directories
+    /// before it leaves the rest to the next pass. `None` reads
+    /// `GLOSSA_FRESHEN_DEADLINE_MS` (3 s), which is right for freshness before serving — somebody
+    /// is waiting on that answer. It is wrong for the first collection of a newly added folder,
+    /// where nobody waits and a short budget turns a large folder into "indexing forever": each
+    /// call grabs three seconds of directories and hands the rest back. One index, two jobs, and a
+    /// process-wide environment variable cannot express both — hence a field.
+    discovery_budget: Option<Duration>,
     last_ms: AtomicU64,
 }
 
@@ -75,6 +82,7 @@ impl Freshener {
             roots,
             state_base: state_base.to_path_buf(),
             lock_timeout: Duration::from_secs(3),
+            discovery_budget: None,
             last_ms: AtomicU64::new(0),
         }
     }
@@ -82,6 +90,20 @@ impl Freshener {
     /// Override the peer-lock wait. The default matches what the MCP server has always passed.
     pub fn with_lock_timeout(mut self, t: Duration) -> Self {
         self.lock_timeout = t;
+        self
+    }
+
+    /// Set the DISCOVERY budget (see the field). Pass a long one — or
+    /// [`Freshener::until_converged`] — for first collection; leave it alone for serving.
+    pub fn with_discovery_budget(mut self, t: Duration) -> Self {
+        self.discovery_budget = Some(t);
+        self
+    }
+
+    /// Let discovery run to convergence: no budget at all, for the job nobody is waiting on.
+    /// Honest about what it costs — the pass returns when the corpus is swept, not sooner.
+    pub fn until_converged(mut self) -> Self {
+        self.discovery_budget = Some(Duration::from_secs(u32::MAX as u64));
         self
     }
 
@@ -119,10 +141,11 @@ impl Freshener {
         self.last_ms
             .store(crate::trace::now_ms(), Ordering::Relaxed);
 
-        let outcome = match crate::index::store::freshen_blocking_at(
+        let outcome = match crate::index::store::freshen_blocking_at_with_budget(
             &self.roots,
             &self.state_base,
             self.lock_timeout,
+            self.discovery_budget,
         ) {
             Ok(stats) => Outcome::Ran(stats),
             Err(e) => Outcome::Failed(format!("{e:#}")),
@@ -185,6 +208,58 @@ mod tests {
         assert!(Outcome::Ran(r).corpus_changed(), "so is a removed one");
         assert!(!Outcome::Skipped.corpus_changed());
         assert!(!Outcome::Failed("x".into()).corpus_changed());
+    }
+
+    /// The discovery budget must actually REACH the scan, and spending it must not cost the work.
+    ///
+    /// Two different jobs share this index: freshness before serving (somebody waits — short
+    /// budget, leave the rest for next time) and the first collection of an added folder (nobody
+    /// waits — run to convergence). A budget that is merely stored and never threaded through
+    /// would leave the second job indexing three seconds at a time forever, which is what the
+    /// embedder's user watched for four days. A zero budget is the cheapest way to see the lever
+    /// move: the scan stops before it takes a single directory.
+    ///
+    /// The second half matters as much: the abandoned pass must NOT record the directory
+    /// signature, or the next pass would take the fast path and the file would stay invisible —
+    /// the same silent "indexed, honest" that a timed-out pass must never claim. Each `Freshener`
+    /// carries its own window clock, so the second one is due immediately.
+    #[test]
+    fn the_discovery_budget_reaches_the_scan_without_losing_the_work() {
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(
+            corpus.path().join("note.md"),
+            "# Note
+
+барбарис
+",
+        )
+        .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = || {
+            vec![Root {
+                label: String::new(),
+                path: corpus.path().to_path_buf(),
+            }]
+        };
+
+        let starved =
+            Freshener::new(roots(), state.path()).with_discovery_budget(Duration::from_millis(0));
+        match starved.freshen(None) {
+            Outcome::Ran(s) => assert_eq!(
+                s.added, 0,
+                "a spent budget must stop discovery before the first directory: {s:?}"
+            ),
+            other => panic!("expected a pass, got {other:?}"),
+        }
+
+        let patient = Freshener::new(roots(), state.path());
+        match patient.freshen(None) {
+            Outcome::Ran(s) => assert_eq!(
+                s.added, 1,
+                "the abandoned pass must not have recorded the dirsig, or this finds nothing: {s:?}"
+            ),
+            other => panic!("expected a pass, got {other:?}"),
+        }
     }
 
     #[test]

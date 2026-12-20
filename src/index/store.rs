@@ -3688,15 +3688,36 @@ pub fn freshen_blocking_at(
     state_base: &Path,
     timeout: std::time::Duration,
 ) -> anyhow::Result<IndexStats> {
+    freshen_blocking_at_with_budget(roots, state_base, timeout, None)
+}
+
+/// [`freshen_blocking_at`] with the DISCOVERY budget supplied by the caller instead of read from
+/// `GLOSSA_FRESHEN_DEADLINE_MS`.
+///
+/// Exists because one index serves two jobs with opposite latency contracts, and a process-wide
+/// environment variable cannot express both. Freshness before serving has somebody waiting on the
+/// answer, so it takes the short budget and leaves the rest for the next pass. The first collection
+/// of a newly added folder has nobody waiting and a progress indicator instead, and there a short
+/// budget is actively harmful: each call grabs three seconds of directories, so a large folder
+/// appears to index forever (the embedder's user watched exactly that for four days).
+///
+/// `None` keeps the environment default, so every existing caller is unchanged.
+pub fn freshen_blocking_at_with_budget(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    timeout: std::time::Duration,
+    discovery_budget: Option<std::time::Duration>,
+) -> anyhow::Result<IndexStats> {
     let cur = dir_mtime_map_at(roots, state_base)?;
     if read_dirsig(state_base).as_ref() == Some(&cur) {
         return Ok(IndexStats::default());
     }
-    // Task 10 (D1): the wall budget for the awaited walk+reindex itself (checked mid-walk inside
-    // `scan_scoped_delta_at`'s per-dir loop) — separate from `lock_deadline` below, which only
-    // bounds how long we spin waiting for a PEER to release `index.lock`.
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(freshen_deadline_ms());
+    // Task 10 (D1): the wall budget for DISCOVERY (checked between directory keys inside
+    // `scan_scoped_delta_at`'s loop) — separate from `lock_deadline` below, which only bounds how
+    // long we spin waiting for a PEER to release `index.lock`.
+    let deadline = std::time::Instant::now()
+        + discovery_budget
+            .unwrap_or_else(|| std::time::Duration::from_millis(freshen_deadline_ms()));
     let lock_deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(_guard) = crate::index::lock::try_index_lock(state_base) {
