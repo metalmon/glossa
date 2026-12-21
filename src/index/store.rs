@@ -4369,6 +4369,7 @@ mod incremental_tests {
             state.path(),
             std::time::Duration::from_secs(5),
             Some(std::time::Duration::from_secs(60)),
+            None,
         )
         .unwrap();
         match out {
