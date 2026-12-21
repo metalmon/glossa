@@ -1414,6 +1414,17 @@ impl GlossaServer {
         // No chunks ⇒ chunk-free mode: check the text's terms against the KB vocabulary
         // (did-you-mean for unknown/misspelled query terms) rather than grounding an answer.
         if paths.is_empty() {
+            // A build with no graph has no vocabulary to check against, and `check_question`
+            // would then report EVERY content term as unknown — an inverted answer, which is
+            // worse than an error: the caller reads "none of your terms are in the knowledge
+            // base" when the truth is "this build cannot tell". Say the truth instead.
+            if !cfg!(feature = "graph") {
+                let json = serde_json::json!({
+                    "terms": [],
+                    "unavailable": "this build has no knowledge graph, so question terms cannot be                                     checked against a vocabulary; pass chunk_paths to ground an                                     answer instead, which needs no graph",
+                });
+                return Ok(CallToolResult::success(vec![Content::json(json)?]));
+            }
             let h = self.handle().map_err(internal)?;
             let report = crate::gate::question::check_question(&h.graph, &a.text)
                 .map_err(|e| McpError::internal_error(format!("verify: {e}"), None))?;
