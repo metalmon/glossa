@@ -4454,10 +4454,14 @@ mod tests {
         )
         .enabled_tools();
         assert!(ng.contains(&"search".to_string()) && ng.contains(&"read".to_string()));
+        assert!(!ng.contains(&"related".to_string()) && !ng.contains(&"graph_upsert".to_string()));
+        // `index` used to be in that list, and it was wrong to be: `--no-graph` withholds the GRAPH
+        // surface, and indexing is not it. A host that wants a corpus kept current without a graph
+        // had no way to ask for a pass. Asserted here as well as in the registry's own test because
+        // this is the SERVER's view of the catalog, which is what a client actually sees.
         assert!(
-            !ng.contains(&"related".to_string())
-                && !ng.contains(&"graph_upsert".to_string())
-                && !ng.contains(&"index".to_string())
+            ng.contains(&"index".to_string()),
+            "--no-graph must still offer a way to reindex"
         );
     }
 
