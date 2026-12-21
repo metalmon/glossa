@@ -236,7 +236,12 @@ pub fn catalog() -> Vec<ToolMeta> {
         // MCP-only Editor
         mcp_only("note", Tier::Editor, &[Gate::Feature("notebook")]),
         mcp_only("del", Tier::Editor, &[Gate::Feature("notebook")]),
-        mcp_only("index", Tier::Editor, &[Gate::Graph]),
+        // NOT a graph tool. `index_dir_at` needs no graph -- the stub build's own test proves a
+        // pass runs without one -- and `run_generalize`, the only graph-touching part, returns
+        // early when the store cannot be opened. Gating it on the graph hid the reindex tool from
+        // a host that wants indexing and not the graph, which is exactly the shape the cargo
+        // feature exists to serve.
+        mcp_only("index", Tier::Editor, &[]),
         mcp_only("resolve", Tier::Editor, &[Gate::Graph]),
         mcp_only("neighbors", Tier::Editor, &[Gate::Graph]),
         mcp_only("related", Tier::Editor, &[Gate::Graph]),
@@ -495,6 +500,27 @@ mod tests {
                 "fd must be listed for {profile:?} even with the graph off"
             );
         }
+    }
+
+    #[test]
+    fn index_is_offered_without_a_graph() {
+        // `index` carried `Gate::Graph`, so a build or a server with the graph off advertised no
+        // way to reindex -- while `index_dir_at` demonstrably needs no graph. A host that wants
+        // indexing and not the graph is exactly the shape the cargo feature exists to serve, and it
+        // could not ask for a pass over MCP.
+        //
+        // Asserted at Editor tier because that is the tier the tool is declared at; the point is the
+        // GATE, not the tier.
+        let ctx = ToolContext {
+            profile: Tier::Editor,
+            graph_on: false,
+            ..reader_ctx()
+        };
+        assert!(
+            resolve_tools(&ctx).iter().any(|t| t.name == "index"),
+            "index must be listed with the graph off"
+        );
+        assert!(available_names(&ctx).contains("index"));
     }
 
     #[test]
