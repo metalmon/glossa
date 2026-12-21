@@ -475,7 +475,9 @@ type = \"boolean\"\n";
             "surrounding text [metrics.em] missing"
         );
 
-        // (d) tool-list region contains "related"
+        // (d) tool-list region contains "related" — a `Gate::Graph` tool, so only in a build that
+        // has one. (b) above already proves the region is generated at all.
+        #[cfg(feature = "graph")]
         assert!(
             toml_out.contains("\"related\""),
             "tool list missing 'related'"
@@ -501,6 +503,9 @@ type = \"boolean\"\n";
 
         // (f) the enrich list is generated from the Editor profile — it carries an editor-only
         // write tool (graph_upsert, absent from the Reader/answer_hotpot list) and keeps its markers.
+        // `graph_upsert` is `Gate::Graph`; the markers below are asserted in every build, and (g)
+        // proves the enrich list is a real Editor-profile list via the ungated runtime `done` tool.
+        #[cfg(feature = "graph")]
         assert!(
             toml_out.contains("\"graph_upsert\""),
             "enrich list missing editor-only 'graph_upsert'"
