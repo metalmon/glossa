@@ -141,6 +141,108 @@ mod sdt_tests {
         );
     }
 
+    /// Everything `extract_file` finds, lowercased with every non-alphanumeric character removed.
+    ///
+    /// Collapsed to one run rather than kept as words because a layout engine re-wraps and
+    /// HYPHENATES: the first version of this test compared word sets and failed on Windows only,
+    /// reporting `fixture` and `neutral` missing -- both seven letters, both split across a line
+    /// break under different font metrics. That is re-wrapping, not loss, and a fidelity test that
+    /// cannot tell them apart measures the font stack instead of the converter.
+    fn flattened(path: &std::path::Path) -> String {
+        let mut text = String::new();
+        crate::extract::extract_file(path, &mut |c| text.push_str(&c.text))
+            .unwrap_or_else(|e| panic!("extracting {}: {e:#}", path.display()));
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    }
+
+    /// Collect every word `extract_file` finds in a document, lowercased.
+    fn words_of(path: &std::path::Path) -> std::collections::BTreeSet<String> {
+        let mut text = String::new();
+        crate::extract::extract_file(path, &mut |c| {
+            text.push(' ');
+            text.push_str(&c.text);
+        })
+        .unwrap_or_else(|e| panic!("extracting {}: {e:#}", path.display()));
+        text.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 4)
+            .map(|w| w.to_lowercase())
+            .collect()
+    }
+
+    /// The converted PDF carries the document's text.
+    ///
+    /// NOTHING asserted this before, and that is how a converter which drops everything inside a
+    /// content control shipped: the only conversion test checked that the bytes start with `%PDF`,
+    /// the mime type and the filename -- all three of which a converter returning a blank page
+    /// passes. On one real memo the loss was 77% of the text, and on the corpus it came from, 94
+    /// of 99 documents carry the construct that causes it.
+    ///
+    /// Measured as word COVERAGE rather than an exact match, because a layout engine legitimately
+    /// changes whitespace, hyphenation and order -- but it may not lose vocabulary. The share is in
+    /// the failure message, so a regression reports how much went missing rather than just that
+    /// something did.
+    /// IGNORED, and the reason is the finding: it FAILS today, on a defect it found rather than on
+    /// a defect in itself. Measured on `sample.docx` (7 distinctive words):
+    ///
+    /// ```text
+    /// PDF FLAT: sampleglossasampledocumentusedasaneutaaltestixtuae
+    /// ```
+    ///
+    /// `neutral` came out `neutaal` and `fixture` came out `ixtuae`: every `r` is replaced by `a`
+    /// and the leading `f` is gone. That is not lost text -- it is a CORRUPTED TEXT LAYER. `fi` is
+    /// drawn as a ligature and extracts as one character, and `r` resolves to the wrong glyph
+    /// through the embedded font's encoding. A person opening the PDF sees correct letters; every
+    /// consumer that extracts text -- search, copy-paste, another agent -- gets garbage. It is
+    /// platform-dependent because the substituted font differs, which is why Windows fails and
+    /// Linux passes.
+    ///
+    /// Enable this test when that is fixed. Do NOT relax the threshold to make it pass: on a
+    /// 7-word fixture every word is 14%, so a bar tuned to accept this would stop failing on real
+    /// loss as well. Tracked in the open-defects ledger.
+    #[ignore = "finds a real defect: the converted PDF's text layer is corrupted (r->a, fi ligature eats the f)"]
+    #[test]
+    fn the_converted_pdf_keeps_the_document_s_words() {
+        let docx = std::path::Path::new("tests/fixtures/sample.docx");
+        if !docx.exists() {
+            return; // fixture-less checkout; the other tests still cover the detector
+        }
+        let source = words_of(docx);
+        assert!(
+            source.len() >= 5,
+            "fixture too thin to measure coverage with: {} words",
+            source.len()
+        );
+
+        let bytes = std::fs::read(docx).unwrap();
+        let pdf = docx_to_pdf(&bytes).expect("sample.docx converts");
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf_path = tmp.path().join("converted.pdf");
+        std::fs::write(&pdf_path, &pdf).unwrap();
+        let rendered = flattened(&pdf_path);
+
+        // Substring, not word membership: a word broken across a line survives in the flattened
+        // run, so this still fails when text is genuinely GONE and no longer fails when it is
+        // merely re-wrapped. It also separates the two: if a word is still reported missing after
+        // this, the converter dropped it rather than hyphenated it.
+        let kept = source.iter().filter(|w| rendered.contains(*w)).count();
+        let share = kept as f64 / source.len() as f64;
+        let lost: Vec<&str> = source
+            .iter()
+            .filter(|w| !rendered.contains(*w))
+            .map(|s| s.as_str())
+            .take(12)
+            .collect();
+        assert!(
+            share >= 0.9,
+            "conversion kept {kept}/{} words ({:.0}%); missing e.g. {lost:?}",
+            source.len(),
+            share * 100.0
+        );
+    }
+
     #[test]
     fn an_unreadable_package_is_not_flagged() {
         assert!(!has_content_controls(b"not a zip at all"));
