@@ -4948,12 +4948,17 @@ mod incremental_tests {
         let held = crate::index::lock::try_index_lock(dir.path());
         assert!(held.is_some(), "the test itself holds the index lock");
 
-        // Under contention index_dir must SKIP: no work reported, nothing written.
+        // Under contention index_dir must SKIP: no work reported, nothing written -- and it must
+        // SAY so. The assertion used to be `stats == IndexStats::default()`, which was a proxy for
+        // this comment's "no work reported"; it is exactly the wrong proxy now, because telling a
+        // contended pass apart from an empty-but-successful one is the point of `contended`.
         let stats = index_dir(dir.path(), false).unwrap();
-        assert_eq!(
-            stats,
-            IndexStats::default(),
-            "contended index_dir returns default stats"
+        assert_eq!(stats.added, 0, "contended index_dir reports no work");
+        assert_eq!(stats.removed, 0, "contended index_dir reports no work");
+        assert_eq!(stats.unchanged, 0, "contended index_dir reports no work");
+        assert!(
+            stats.contended,
+            "and it says why nothing was done, rather than looking like an empty success"
         );
         let idx = DocIndex::open_or_create(dir.path()).unwrap();
         assert!(
