@@ -258,6 +258,23 @@ impl Freshener {
 mod tests {
     use super::*;
 
+    /// Restores `GLOSSA_MIN_RESCAN_MS` on drop, so a panicking test cannot leak its window into
+    /// whatever runs next in the same binary.
+    struct RescanWindow(Option<String>);
+    impl Drop for RescanWindow {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("GLOSSA_MIN_RESCAN_MS", v),
+                None => std::env::remove_var("GLOSSA_MIN_RESCAN_MS"),
+            }
+        }
+    }
+    fn pin_rescan_window(ms: &str) -> RescanWindow {
+        let prev = std::env::var("GLOSSA_MIN_RESCAN_MS").ok();
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", ms);
+        RescanWindow(prev)
+    }
+
     #[test]
     fn the_window_is_pure_and_a_first_call_is_always_due() {
         let w = 2000;
@@ -342,6 +359,16 @@ mod tests {
     /// every gated call would put a cold open on the hot read path.
     #[test]
     fn the_reader_is_refreshed_exactly_when_the_corpus_moved() {
+        // The window is wall-clock, and the pass it must outlast is a COLD first index. On a
+        // loaded Windows CI runner in the release profile that pass exceeded the 2000 ms default,
+        // so the "immediate" second call was already due and the assertion below flipped — twice,
+        // on this very branch. Pin a window no pass can outrun; the test is about the gate, not
+        // about how fast indexing happens to be.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _window = pin_rescan_window("600000");
+
         struct Counting(std::cell::Cell<usize>);
         impl ReaderSwap for Counting {
             fn refresh_reader(&self) -> anyhow::Result<()> {
@@ -451,6 +478,16 @@ mod tests {
 
     #[test]
     fn a_first_pass_indexes_and_the_next_call_is_skipped_by_the_window() {
+        // The window is wall-clock, and the pass it must outlast is a COLD first index. On a
+        // loaded Windows CI runner in the release profile that pass exceeded the 2000 ms default,
+        // so the "immediate" second call was already due and the assertion below flipped — twice,
+        // on this very branch. Pin a window no pass can outrun; the test is about the gate, not
+        // about how fast indexing happens to be.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _window = pin_rescan_window("600000");
+
         let corpus = tempfile::tempdir().unwrap();
         std::fs::write(corpus.path().join("note.md"), "# Note\n\nбарбарис\n").unwrap();
         let state = tempfile::tempdir().unwrap();
