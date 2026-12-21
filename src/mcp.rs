@@ -888,7 +888,7 @@ impl GlossaServer {
         const DUTY_PCT: u32 = 2;
         const FLOOR: Duration = Duration::from_secs(60);
         const CEILING: Duration = Duration::from_secs(3600);
-        let factor = u32::from(100 / DUTY_PCT - 1);
+        let factor = 100 / DUTY_PCT - 1;
         last_pass.saturating_mul(factor).clamp(FLOOR, CEILING)
     }
 
