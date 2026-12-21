@@ -262,9 +262,16 @@ mod tests {
             s.next_interval(Duration::from_secs(600)),
             Duration::from_secs(3600)
         );
+        // Against the DEFAULT window (2000 ms, `store::min_rescan_ms`), written as a literal
+        // rather than read from the getter. The getter reads `GLOSSA_MIN_RESCAN_MS`, which other
+        // tests in this binary deliberately set to ten minutes -- reading it here made this
+        // assertion depend on which sibling happened to be running, and it failed in CI for exactly
+        // that reason. An assertion about OUR floor must not be a function of process-global state.
+        const DEFAULT_WINDOW_MS: u64 = 2000;
         assert!(
             s.next_interval(Duration::from_millis(5))
-                > Duration::from_millis(crate::index::store::min_rescan_ms() * 2)
+                > Duration::from_millis(DEFAULT_WINDOW_MS * 2),
+            "the floor must clear the default min-rescan window by a wide margin"
         );
     }
 
