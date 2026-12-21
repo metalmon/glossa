@@ -955,9 +955,6 @@ pub(crate) fn run_serve(
             dedup: p.dedup,
         },
     );
-    // Freshness runs on EVERY instance (readers stay current). The heavy generalize loop runs ONLY on
-    // the indexer (editor/full); among multiple editors it is further serialized by generalize.lock.
-    let run_maintenance = p.profile != glossa::mcp::Profile::Reader;
     let transport = p.transport;
     let bind = p.bind;
     let allowed_hosts = p.allowed_hosts;
@@ -1021,18 +1018,19 @@ pub(crate) fn run_serve(
                 }
             });
         }
-        if run_maintenance {
-            tokio::spawn(server.clone().maintenance_loop(cancel.clone()));
-        }
+        // Spawned on EVERY profile now: the loop carries freshness, which a Reader needs as much
+        // as an indexer -- it used to get it from the per-call pass this change removes. The split
+        // this `if` used to express ("freshness everywhere, the heavy generalize only on an
+        // indexer") moved INSIDE the loop, over the half it actually describes.
+        tokio::spawn(server.clone().maintenance_loop(cancel.clone()));
         match transport {
             McpTransport::Stdio => {
                 use rmcp::{transport::stdio, ServiceExt};
-                let freshen_srv = server.clone();
                 let service = server.serve(stdio()).await?;
                 if let Some(f) = on_transport_ready {
                     f();
                 }
-                tokio::spawn(async move { freshen_srv.freshen_now().await });
+                // The startup pass lived here; the maintenance loop's first tick is now it.
                 let _ = service.waiting().await; // client-driven: exit on stdin EOF
                 cancel.cancel();
             }
@@ -1141,7 +1139,6 @@ async fn serve_streamable_http(
     }
     let ready_srv = server.clone();
     let metrics_srv = server.clone();
-    let freshen_srv = server.clone();
     let loglevel_path = server.state_dir().join(".glossa").join("loglevel");
     let http = server.http_metrics();
     let service = StreamableHttpService::new(
@@ -1277,7 +1274,7 @@ async fn serve_streamable_http(
     if let Some(f) = on_transport_ready {
         f();
     }
-    tokio::spawn(async move { freshen_srv.freshen_now().await });
+    // The startup pass lived here; the maintenance loop's first tick is now it.
     if let Some(usec) = glossa::sdnotify::watchdog_usec() {
         tracing::info!("systemd watchdog armed: pinging every {}us", usec / 2);
         glossa::sdnotify::spawn_watchdog(usec, cancel.clone());
