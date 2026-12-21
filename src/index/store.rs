@@ -3238,6 +3238,10 @@ pub(crate) mod rescan_probe {
 /// `stored` was empty and every corpus dir already shows up in `added` — scoping would just re-walk
 /// everything anyway) or a dir key fails to resolve against `roots` (a stale label, a malformed key)
 /// — a scoping bug must never silently under-scan.
+// Eight parameters, one over clippy's bar: the dir-key diff is four of them and splitting it
+// into a struct would be churn for no readability gain (same call as `reindex_dirs_at_locked`,
+// which carries this allow for the same reason).
+#[allow(clippy::too_many_arguments)]
 fn scan_scoped_delta_at(
     roots: &[crate::root::Root],
     state_base: &Path,
