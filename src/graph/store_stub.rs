@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+// Derives are copied verbatim from `store.rs` — NO `Default` — so the trait surface is identical
+// in both builds and a caller cannot compile against one and fail on the other.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Provenance {
     pub source_path: String,
     pub range: Option<String>,
@@ -31,7 +33,7 @@ pub struct Provenance {
     pub created_at: u64,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: String,
     pub node_type: String,
@@ -384,7 +386,21 @@ mod tests {
         assert!(g.all_nodes().unwrap().is_empty());
         assert!(g.outgoing("x").unwrap().is_empty());
         assert_eq!(g.delete_auto_by_source("a.md").unwrap(), 0);
-        g.put_node(&Node::default()).expect("a write is a successful no-op");
+        g.put_node(&Node {
+            id: "res:whatever".into(),
+            node_type: "Resource".into(),
+            label: "whatever".into(),
+            aliases: vec![],
+            prov: Provenance {
+                source_path: "a.md".into(),
+                range: None,
+                file_sig: None,
+                origin: "agent".into(),
+                confidence: 1.0,
+                created_at: 0,
+            },
+        })
+        .expect("a write is a successful no-op");
 
         assert_eq!(
             std::fs::read(&sqlite).unwrap(),
