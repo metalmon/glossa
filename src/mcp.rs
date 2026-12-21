@@ -587,6 +587,16 @@ impl GlossaServer {
                         "the freshness pass is failing; the server log has the reason".to_string(),
                     );
                 }
+                // We stopped it ourselves. It touches NEITHER piece of state, and the reasons
+                // differ: `index_warm` stays un-set because no pass completed, and
+                // `last_pass_failure` stays clear because a cancellation is not a failure — storing
+                // one would tell the next caller "passes are failing", which is a diagnosis an
+                // operator acts on and a state that does not clear itself. A clean shutdown must
+                // not arm that alarm. Logged because a pass that stops needs to be visible: the
+                // operator sees why the process took a moment to exit.
+                crate::index::freshen::Outcome::Cancelled => {
+                    tracing::info!("freshen pass cancelled; nothing was written");
+                }
                 // The window gated this call; it says nothing about whether a pass has ever run, so
                 // it must not touch either piece of state.
                 crate::index::freshen::Outcome::Skipped => {}
