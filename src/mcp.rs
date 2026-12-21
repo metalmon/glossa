@@ -1445,7 +1445,7 @@ impl GlossaServer {
             &a.path,
             a.n.map(u64::from),
             max,
-            a.raw.unwrap_or(false),
+            a.as_pdf.unwrap_or(false),
         );
         Ok(source_file_result(out))
     }
