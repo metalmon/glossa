@@ -141,6 +141,68 @@ mod sdt_tests {
         );
     }
 
+    /// Collect every word `extract_file` finds in a document, lowercased.
+    fn words_of(path: &std::path::Path) -> std::collections::BTreeSet<String> {
+        let mut text = String::new();
+        crate::extract::extract_file(path, &mut |c| {
+            text.push(' ');
+            text.push_str(&c.text);
+        })
+        .unwrap_or_else(|e| panic!("extracting {}: {e:#}", path.display()));
+        text.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 4)
+            .map(|w| w.to_lowercase())
+            .collect()
+    }
+
+    /// The converted PDF carries the document's text.
+    ///
+    /// NOTHING asserted this before, and that is how a converter which drops everything inside a
+    /// content control shipped: the only conversion test checked that the bytes start with `%PDF`,
+    /// the mime type and the filename -- all three of which a converter returning a blank page
+    /// passes. On one real memo the loss was 77% of the text, and on the corpus it came from, 94
+    /// of 99 documents carry the construct that causes it.
+    ///
+    /// Measured as word COVERAGE rather than an exact match, because a layout engine legitimately
+    /// changes whitespace, hyphenation and order -- but it may not lose vocabulary. The share is in
+    /// the failure message, so a regression reports how much went missing rather than just that
+    /// something did.
+    #[test]
+    fn the_converted_pdf_keeps_the_document_s_words() {
+        let docx = std::path::Path::new("tests/fixtures/sample.docx");
+        if !docx.exists() {
+            return; // fixture-less checkout; the other tests still cover the detector
+        }
+        let source = words_of(docx);
+        assert!(
+            source.len() >= 5,
+            "fixture too thin to measure coverage with: {} words",
+            source.len()
+        );
+
+        let bytes = std::fs::read(docx).unwrap();
+        let pdf = docx_to_pdf(&bytes).expect("sample.docx converts");
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf_path = tmp.path().join("converted.pdf");
+        std::fs::write(&pdf_path, &pdf).unwrap();
+        let rendered = words_of(&pdf_path);
+
+        let kept = source.iter().filter(|w| rendered.contains(*w)).count();
+        let share = kept as f64 / source.len() as f64;
+        let lost: Vec<&str> = source
+            .iter()
+            .filter(|w| !rendered.contains(*w))
+            .map(|s| s.as_str())
+            .take(12)
+            .collect();
+        assert!(
+            share >= 0.9,
+            "conversion kept {kept}/{} words ({:.0}%); missing e.g. {lost:?}",
+            source.len(),
+            share * 100.0
+        );
+    }
+
     #[test]
     fn an_unreadable_package_is_not_flagged() {
         assert!(!has_content_controls(b"not a zip at all"));
