@@ -516,11 +516,15 @@ mod tests {
             graph_on: false,
             ..reader_ctx()
         };
+        // `available_names`, not `resolve_tools`: the latter filters on `m.schema.is_some()` and
+        // `mcp_only` declares `schema: None`, so an MCP-only tool can never appear there. My first
+        // version of this test asserted through `resolve_tools` and failed for that reason -- the
+        // test was wrong, not the gate. (The `fd` test above can use `resolve_tools` because `fd`
+        // carries a schema.)
         assert!(
-            resolve_tools(&ctx).iter().any(|t| t.name == "index"),
-            "index must be listed with the graph off"
+            available_names(&ctx).contains("index"),
+            "index must be offered with the graph off"
         );
-        assert!(available_names(&ctx).contains("index"));
     }
 
     #[test]
