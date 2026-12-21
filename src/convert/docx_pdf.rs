@@ -243,6 +243,92 @@ mod sdt_tests {
         );
     }
 
+    /// Rewrite `word/document.xml` inside a REAL docx, wrapping its whole body in one content
+    /// control, and leave every other part byte-identical.
+    ///
+    /// Injecting into a known-good package rather than hand-building one is the whole point: a
+    /// minimal docx assembled here might fail to convert for reasons unrelated to `<w:sdt>`, and
+    /// then a negative result would prove nothing. This way exactly one thing differs.
+    fn wrap_body_in_a_content_control(docx: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut src = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+        let mut out = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..src.len() {
+                let mut f = src.by_index(i).unwrap();
+                let name = f.name().to_string();
+                let mut bytes = Vec::new();
+                f.read_to_end(&mut bytes).unwrap();
+                if name == "word/document.xml" {
+                    let xml = String::from_utf8_lossy(&bytes).to_string();
+                    let (open, close) = ("<w:body>", "</w:body>");
+                    let a = xml.find(open).expect("a body") + open.len();
+                    let b = xml.rfind(close).expect("a body end");
+                    let wrapped = format!(
+                        "{}{}<w:sdt><w:sdtPr/><w:sdtContent>{}</w:sdtContent></w:sdt>{}",
+                        &xml[..a],
+                        "",
+                        &xml[a..b],
+                        &xml[b..]
+                    );
+                    bytes = wrapped.into_bytes();
+                }
+                z.start_file(name, opts).unwrap();
+                use std::io::Write;
+                z.write_all(&bytes).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        out
+    }
+
+    /// Does the converter keep the text INSIDE a content control?
+    ///
+    /// This is the defect that matters most on a real corpus: on one memo it was 77% of the text,
+    /// and 94 of 99 documents in that corpus carry the construct. The detector test above only
+    /// proves we can SEE a content control; nothing proved what conversion does with one, and a
+    /// changelog claiming support is a claim, not a measurement.
+    ///
+    /// Same word-coverage instrument as the fidelity test, against the SAME document unwrapped, so
+    /// the only difference between the two numbers is the content control itself.
+    #[test]
+    fn the_converted_pdf_keeps_text_inside_a_content_control() {
+        let path = std::path::Path::new("tests/fixtures/sample.docx");
+        if !path.exists() {
+            return;
+        }
+        let plain = std::fs::read(path).unwrap();
+        let wrapped = wrap_body_in_a_content_control(&plain);
+        assert!(
+            has_content_controls(&wrapped),
+            "precondition: the rewrite actually inserted a content control"
+        );
+
+        let source = words_of(path);
+        let pdf = docx_to_pdf(&wrapped).expect("the wrapped document still converts");
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf_path = tmp.path().join("wrapped.pdf");
+        std::fs::write(&pdf_path, &pdf).unwrap();
+        let rendered = flattened(&pdf_path);
+
+        let kept = source.iter().filter(|w| rendered.contains(*w)).count();
+        let lost: Vec<&str> = source
+            .iter()
+            .filter(|w| !rendered.contains(*w))
+            .map(|s| s.as_str())
+            .take(12)
+            .collect();
+        assert!(
+            kept * 10 >= source.len() * 9,
+            "content control kept {kept}/{} words ({:.0}%); missing e.g. {lost:?}",
+            source.len(),
+            kept as f64 / source.len() as f64 * 100.0
+        );
+    }
+
     #[test]
     fn an_unreadable_package_is_not_flagged() {
         assert!(!has_content_controls(b"not a zip at all"));
