@@ -4167,6 +4167,57 @@ mod incremental_tests {
     /// errno table is unix-only (see its doc comment), so an errno-keyed fault would silently fail to
     /// classify as transient on Windows, per `index_file_into_preserves_prior_doc_when_read_fails`'s
     /// same choice for the analogous read-fault test.
+    /// `index_dir_at`'s no-op fast path used to settle a directory whose file it never read.
+    ///
+    /// The gate asks whether `changed`/`removed`/`notes_*`/`empty_mount_roots` are empty — and a
+    /// transient `stat` failure puts the file in NONE of them: a file with no manifest entry yet
+    /// does not even reach `next.files` (see the `is_transient` arm of `scan_dir_delta_into`), so
+    /// the pass looks like "nothing to do" and writes `dir_mtime_map_at` RAW, bypassing
+    /// `settled_dirsig`. The directory is then recorded at the mtime the ADD already moved, so the
+    /// next freshen matches the dirsig, returns `Fresh`, and the file stays invisible forever.
+    ///
+    /// Asserted through the NEXT pass rather than by reading the dirsig, because the property that
+    /// matters is "a later freshen still finds the file", not the shape of the stored map.
+    #[test]
+    fn a_transient_stat_does_not_let_the_fast_path_settle_the_dir() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("seed.md"), "body").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+
+        // The ADD moves the directory mtime, which is what makes the raw write harmful.
+        std::fs::write(a.path().join("late.md"), "late body").unwrap();
+        let abs = abs_root(a.path()).join("late.md");
+        read_fault::arm_stat(&abs, 1, std::io::ErrorKind::TimedOut, None);
+        let stats = index_dir_at(&roots, state.path(), false).unwrap();
+        read_fault::clear();
+        assert_eq!(
+            stats.added, 0,
+            "precondition: the stat failure means this pass indexed nothing"
+        );
+
+        // With the dir held back, the next pass must still see `late.md`.
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            Some(std::time::Duration::from_secs(60)),
+        )
+        .unwrap();
+        match out {
+            PassOutcome::Ran(s) => assert_eq!(
+                s.added, 1,
+                "the file the stat failure skipped must be indexed by the next pass"
+            ),
+            other => panic!("expected a pass that indexes `late.md`, got {other:?}"),
+        }
+    }
+
     #[test]
     fn scan_delta_at_transient_stat_preserves_doc_and_marks_stat_failed() {
         use crate::root::Root;
