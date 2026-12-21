@@ -251,7 +251,14 @@ mod tests {
     #[test]
     fn get_source_file_converts_to_pdf_only_when_asked() {
         let (_d, i) = docx_corpus();
-        let out = get_source_file(&i, None, "report.docx", None, DEFAULT_SOURCE_MAX_BYTES, true);
+        let out = get_source_file(
+            &i,
+            None,
+            "report.docx",
+            None,
+            DEFAULT_SOURCE_MAX_BYTES,
+            true,
+        );
         let f = out.file.expect("file delivered");
         assert_eq!(f.mime, "application/pdf");
         assert!(f.filename.ends_with(".pdf"));
@@ -271,7 +278,14 @@ mod tests {
         crate::index::store::index_dir(d.path(), true).unwrap();
         let i = DocIndex::open_or_create(d.path()).unwrap();
 
-        let out = get_source_file(&i, None, "export.doc", None, DEFAULT_SOURCE_MAX_BYTES, false);
+        let out = get_source_file(
+            &i,
+            None,
+            "export.doc",
+            None,
+            DEFAULT_SOURCE_MAX_BYTES,
+            false,
+        );
         let f = out.file.expect("file delivered");
         assert_eq!(f.filename, "export.doc", "the name is untouched");
         assert_eq!(
