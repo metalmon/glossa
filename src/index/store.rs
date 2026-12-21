@@ -1401,6 +1401,14 @@ pub struct IndexStats {
     /// not a cumulative count — reflects this pass's snapshot so callers (`GlossaServer::freshen_now`)
     /// can overwrite rather than accumulate.
     pub empty_mount_holds: usize,
+    /// True when the pass did not run at all because a peer held `index.lock`.
+    ///
+    /// Without it, `index_dir_at`'s skip-on-contention returns `IndexStats::default()`, which is a
+    /// success indistinguishable from "ran, found nothing" — and the MCP `index` tool renders that
+    /// to someone who ASKED for a pass as "indexed: 0 added, 0 removed, 0 unchanged". Every other
+    /// field here is a count of work done; this one says whether any was attempted, so a caller can
+    /// tell "nothing to do" from "did not look".
+    pub contended: bool,
 }
 
 pub fn file_sig(path: &Path) -> anyhow::Result<FileSig> {
