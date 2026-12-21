@@ -2660,6 +2660,7 @@ pub fn index_dir_at_locked(
         && delta.notes_changed.is_empty()
         && delta.notes_removed.is_empty()
         && delta.empty_mount_roots.is_empty()
+        && delta.stat_failed.is_empty()
     {
         write_dirsig(
             state_base,
@@ -2672,12 +2673,22 @@ pub fn index_dir_at_locked(
             ..Default::default()
         });
     }
-    // An empty-mount hold (Task 8) must NOT take the fast no-op path above: that path writes the
-    // dirsig straight from the CURRENT (empty) dir-mtime map, which would permanently mask the held
-    // root from ever re-triggering a rescan once the share comes back. Falling through to the full
-    // pass below still finds nothing to (re)extract, but its dirsig-advance step calls
-    // `hold_back_empty_mount_roots`, which reverts the held root's dir keys to their OLD `stored`
-    // values so the next freshen keeps re-diffing (and re-attempting) it instead of settling.
+    // Two kinds of hold must NOT take the fast no-op path above, for one reason: that path writes
+    // the dirsig straight from the CURRENT dir-mtime map, bypassing `settled_dirsig`, so anything it
+    // settles can never re-trigger a rescan. Falling through to the full pass below still finds
+    // nothing to (re)extract -- `delta.changed` is empty, so the indexing loop does no work -- but
+    // its dirsig-advance step holds the affected dirs back, and the next freshen keeps re-diffing
+    // them instead of settling.
+    //
+    // 1. An empty-mount hold (Task 8), which would otherwise permanently mask the held root once
+    //    the share comes back. `hold_back_empty_mount_roots` reverts its dir keys to `stored`.
+    // 2. A transient `stat` failure, which `unsettled_extra` holds back in the full pass. This one
+    //    was missing and is worse than it looks: a file with no manifest entry yet does not even
+    //    reach `next.files` on a transient stat (see `scan_dir_delta_into`'s `is_transient` arm),
+    //    so it lands in NONE of the gate's other sets -- while the ADD that created it has already
+    //    moved its directory's mtime. The fast path would settle the dir at that new mtime and the
+    //    file would stay invisible until something else moved it. Pinned by
+    //    `a_transient_stat_does_not_let_the_fast_path_settle_the_dir`.
 
     let mut writer = with_writer_retry(|| idx.index.writer(50_000_000))?;
     let mut stats = IndexStats::default();
