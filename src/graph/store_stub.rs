@@ -7,9 +7,10 @@
 //!
 //! `csr()` and `ppr_transition()` are the two exceptions: `CsrTransition` holds three `Mmap`s plus
 //! an `fst::Map<Mmap>` (`csr.rs`), so there is no empty value to construct without mapping real
-//! files. Both return `Err` naming the cause instead of silently serving less — a caller that
-//! pre-warms the CSR (`GraphHandle::open_at`) fails loudly in this build rather than yielding a
-//! handle that answers emptily.
+//! files. Both return `Err` naming the cause instead of silently serving less, so a GRAPH caller
+//! fails loudly here. The one convenience caller — `GraphHandle::open_at`'s CSR pre-warm — does not
+//! ask for one in this build: the handle is the shared snapshot behind `search`/`read`/…, and an
+//! absent capability must not present as a broken one.
 //!
 //! Signatures are copied verbatim from `store.rs` so the two cannot drift in shape — a method
 //! missing here is a build failure in the feature-off row, because the 26 other `src/graph/`
@@ -414,7 +415,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let g = GraphStore::open(d.path()).unwrap();
         // `CsrTransition` holds three mmaps; there is no empty value to hand back.
-        assert!(g.csr().is_err(), "csr() must fail loudly in a graph-less build");
+        assert!(
+            g.csr().is_err(),
+            "csr() must fail loudly in a graph-less build"
+        );
         assert!(g.ppr_transition().is_err());
     }
 
