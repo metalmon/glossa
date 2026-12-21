@@ -2452,7 +2452,15 @@ pub fn index_dir_at(
         Some(guard) => guard,
         None => {
             eprintln!("index_dir: another process is indexing, skipping");
-            return Ok(IndexStats::default());
+            // `contended` is the whole difference between this and an empty success. Without it a
+            // caller cannot tell "ran, found nothing" from "never looked", and the MCP `index` tool
+            // rendered the latter as "indexed: 0 added, 0 removed, 0 unchanged" to someone who had
+            // just ASKED for a pass. The single-file form of the same tool already says "index
+            // busy"; this path only lacked the means.
+            return Ok(IndexStats {
+                contended: true,
+                ..Default::default()
+            });
         }
     };
     index_dir_at_locked(roots, state_base, force)
