@@ -99,10 +99,10 @@ jobs:
           # engine instead.
           #
           # No engine at all: BM25 retrieval only. `kbi` cannot exist here — it has nothing to serve.
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "", crt_static: true }
-          - { os: macos-latest,   target: aarch64-apple-darwin,     archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "" }
-          - { os: macos-latest,   target: x86_64-apple-darwin,      archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls", kbx_flags: "" }
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "", crt_static: true }
+          - { os: macos-latest,   target: aarch64-apple-darwin,     archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "" }
+          - { os: macos-latest,   target: x86_64-apple-darwin,      archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "" }
           # Every ENGINE row also carries `http-scorer`. A build without it ignores
           # `scorer = "http"` in a corpus's config and falls back to the lexical gate — it now says
           # so on startup, but an artifact that cannot reach a scoring server at all is not what an
