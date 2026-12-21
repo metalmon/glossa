@@ -1401,6 +1401,15 @@ pub struct IndexStats {
     /// not a cumulative count — reflects this pass's snapshot so callers (`GlossaServer::freshen_now`)
     /// can overwrite rather than accumulate.
     pub empty_mount_holds: usize,
+    /// Directories this pass held back from the dirsig because a file it indexed moved under it, or
+    /// was written seconds ago and may still be mid-copy.
+    ///
+    /// Its neighbours are already visible — the empty-mount guard has `empty_mount_holds`, the
+    /// budget has `deadline_held_dirs` — and this one was not, so a corpus whose directories keep
+    /// being held looked identical to one that had settled. A hold is correct behaviour, not a
+    /// fault, but a RECURRING hold is why a pass keeps taking the index lock every tick: a held
+    /// directory cannot match the stored dirsig, so the next pass cannot take the fast path.
+    pub unsettled_holds: usize,
     /// Corpus roots this pass walked with NO type whitelist, because the root carries an ignore
     /// file of its own (`walk::state_ignore` steps aside for those -- see its comment for why).
     ///
@@ -2996,6 +3005,7 @@ pub fn index_dir_at_locked(
         &stored,
         &mut unsettled,
     );
+    stats.unsettled_holds = unsettled.len();
     write_dirsig(state_base, &settled_dirsig(&cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     stats.unfiltered_roots = delta.unfiltered_roots;
@@ -3823,6 +3833,7 @@ pub fn reindex_dirs_at_locked(
         &stored,
         &mut unsettled,
     );
+    stats.unsettled_holds = unsettled.len();
     write_dirsig(state_base, &settled_dirsig(cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     stats.unfiltered_roots = delta.unfiltered_roots;

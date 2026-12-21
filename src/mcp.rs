@@ -87,15 +87,17 @@ pub struct GlossaServer {
     /// telling a caller to be patient about a broken mount is the same inverted answer this gate is
     /// here to prevent. Cleared by a pass that runs.
     last_pass_failure: Arc<Mutex<Option<String>>>,
-    /// Epoch-ms of the last `freshen_now` stat-walk attempt (Task 10, D2 min-rescan interval) —
-    /// distinct from `last_change` (which only advances when a freshen actually indexed
-    /// something). Gates re-running the dir-mtime stat-walk on every read-tool call: within
-    /// `min_rescan_ms()` of the last attempt, `freshen_now` serves the current index unchanged
-    /// rather than re-walking. Must never gate `kb index`'s own path (unaffected — CLI-only) or
-    /// mask the T6/T8 dirsig holds (those live in the walk itself, not this outer clock).
-    /// The orchestrator itself (`index::freshen`): it owns the clock above, runs the pass and —
-    /// for a caller that has no richer hook — swaps the served reader. This face passes `None` for
-    /// that reader because `mark_dirty` below does the swap AND stamps the debounce clock.
+    /// Runs the freshness pass. Built for a BACKGROUND pass: discovery to convergence, no wait for
+    /// the index lock, and the stop flag above — see `maintenance_loop`, which is now the only
+    /// thing that drives it on a schedule, and SIGHUP, which drives it on demand.
+    ///
+    /// This face passes `None` as the reader to swap, because `mark_dirty` below does the swap AND
+    /// stamps the debounce clock the loop waits on before `generalize`; handing the reader here as
+    /// well would open a second `DocIndex` per changed pass for nothing.
+    ///
+    /// The prose that used to sit here described a `last_freshen_ms` field that no longer exists
+    /// and a behaviour that no longer happens — a per-read-tool window gating a stat-walk on every
+    /// call. Both went when freshness moved off the serving path.
     freshener: Arc<crate::index::freshen::Freshener>,
     /// When true, `read` tool strips all image content from responses.
     no_image: bool,
