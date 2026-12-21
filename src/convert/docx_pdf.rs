@@ -75,3 +75,75 @@ mod tests {
         );
     }
 }
+
+/// Whether a DOCX contains structured document tags (`<w:sdt>`) — Word's content controls.
+///
+/// This exists because `rdocx` does not implement them: the string `sdt` appears nowhere in
+/// `rdocx-0.1.2` or `rdocx-oxml-0.1.2`, so everything inside one is absent from a rendered PDF.
+/// Measured on a customer document: 960 of its 1,250 characters — 77% — lived inside five content
+/// controls, and 94 of that corpus's 99 .docx files carry them.
+///
+/// A missing or unreadable `word/document.xml` answers `false`: this decides whether to add a
+/// warning, and a file we cannot open is a problem the conversion itself will report.
+pub fn has_content_controls(bytes: &[u8]) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return false;
+    };
+    let Ok(mut doc) = zip.by_name("word/document.xml") else {
+        return false;
+    };
+    let mut xml = String::new();
+    use std::io::Read;
+    if doc.read_to_string(&mut xml).is_err() {
+        return false;
+    }
+    xml.contains("<w:sdt>") || xml.contains("<w:sdt ")
+}
+
+#[cfg(test)]
+mod sdt_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Builds the one part the detector reads. `rdocx` cannot write a content control — not
+    /// implementing them is the defect — so the fixture is assembled here rather than generated.
+    fn docx_with_body(body: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("word/document.xml", opts).unwrap();
+            write!(
+                z,
+                r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>{body}</w:body></w:document>"#
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn a_content_control_is_detected_and_a_plain_paragraph_is_not() {
+        let plain = docx_with_body("<w:p><w:r><w:t>just a paragraph</w:t></w:r></w:p>");
+        assert!(
+            !has_content_controls(&plain),
+            "a document with no content control must not be flagged"
+        );
+
+        let with_sdt = docx_with_body(
+            "<w:sdt><w:sdtContent><w:p><w:r><w:t>inside a control</w:t></w:r></w:p></w:sdtContent></w:sdt>",
+        );
+        assert!(
+            has_content_controls(&with_sdt),
+            "the text inside this one would be missing from a converted PDF"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_package_is_not_flagged() {
+        assert!(!has_content_controls(b"not a zip at all"));
+        assert!(!has_content_controls(&docx_with_body("")[..4]));
+    }
+}
