@@ -590,7 +590,10 @@ type = \"boolean\"\n";
                 no_source_file: false,
                 no_image: false,
                 features: FeatureSet {
-                    graph: true,
+                    // Parity fixture: it must track THIS build, not a hardcoded one — otherwise a
+                    // graph-less build compares its (graph-free) TZ dump against a graph-bearing
+                    // registry resolution and fails on tools it correctly never had.
+                    graph: cfg!(feature = "graph"),
                     ..FeatureSet::default()
                 },
             };
