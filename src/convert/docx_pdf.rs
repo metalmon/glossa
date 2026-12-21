@@ -259,7 +259,10 @@ mod sdt_tests {
                 .compression_method(zip::CompressionMethod::Stored);
             for i in 0..src.len() {
                 let mut f = src.by_index(i).unwrap();
-                let name = f.name().to_string();
+                // `zip` 9 returns `Result<Cow<str>, _>` here: a name that is not valid UTF-8 is
+                // an error rather than a lossy string. Unwrap in a test -- our own fixture's names
+                // are ASCII, and a failure would mean the fixture, not the code under test.
+                let name = f.name().expect("fixture entry names are UTF-8").to_string();
                 let mut bytes = Vec::new();
                 f.read_to_end(&mut bytes).unwrap();
                 if name == "word/document.xml" {
