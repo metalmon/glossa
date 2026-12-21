@@ -4665,21 +4665,43 @@ alpha
         std::thread::sleep(std::time::Duration::from_millis(10));
         std::fs::write(dir.path().join("b.md"), b"# B\nbravo\n").unwrap();
 
-        let out = srv
-            .search(Parameters(SearchArgs {
-                query: "bravo".into(),
-                limit: None,
-                glob: None,
-                file_type: None,
-                scope: None,
-                raw: None,
-            }))
-            .await
-            .unwrap();
-        let text = format!("{out:?}");
+        // The MECHANISM changed and the promise did not. `search` no longer runs a pass of its own
+        // -- that is the whole point of this change, and without the loop below the file would
+        // never appear -- so the loop is what has to find it, with nobody asking. Retargeted rather
+        // than deleted: a file an external agent drops in must still become searchable, which is
+        // the property this test was always about.
+        //
+        // Added BEFORE the loop starts so the first tick (immediate, by design) picks it up. A file
+        // added later would wait out the derived interval, whose 60 s floor is not something a test
+        // should sit through -- and pinning `GLOSSA_FRESHEN_INTERVAL_MS` to dodge that would make a
+        // process-global env var race every other test in this binary.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let loop_task = tokio::spawn(srv.clone().maintenance_loop(cancel.clone()));
+
+        let mut text = String::new();
+        for _ in 0..100 {
+            let out = srv
+                .search(Parameters(SearchArgs {
+                    query: "bravo".into(),
+                    limit: None,
+                    glob: None,
+                    file_type: None,
+                    scope: None,
+                    raw: None,
+                }))
+                .await
+                .unwrap();
+            text = format!("{out:?}");
+            if text.contains("b.md") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        cancel.cancel();
+        let _ = loop_task.await;
         assert!(
             text.contains("b.md"),
-            "search must reflect the newly added file: {text}"
+            "the loop must make an externally added file searchable, with no tool call asking for              it: {text}"
         );
     }
 
