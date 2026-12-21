@@ -35,8 +35,18 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_IGNORE: &str = "\
 # glossa: index only supported document types. This file is a WHITELIST via the gitignore idiom:
 #   `*` ignores everything, `!*/` keeps directories so the walk descends, each `!*.ext` re-includes
-#   a type glossa can extract. Edit freely: add `!*.myext` to include a type, delete a line to drop
-#   one. Delete this file entirely to go back to indexing every file.
+#   a type glossa can extract.
+#
+#   THIS FILE IS REGENERATED. It is rewritten from glossa's defaults whenever it is missing, so an
+#   edit here lasts only until the state directory is recreated. To change which types are indexed
+#   DURABLY, put an `.ignore` in the corpus root instead -- it lives with your documents and glossa
+#   never writes to it.
+#
+#   One thing to know before you do: a corpus that has its own `.ignore` (or `.gitignore`) REPLACES
+#   this whitelist entirely rather than adding to it. glossa then indexes every type your file does
+#   not exclude, including ones it has no parser for, which it reads as plain text. That is a
+#   deliberate choice -- your rules win -- but it means `!*.json` in a corpus `.ignore` re-includes
+#   JSON *and* drops the type discipline this file provides.
 *
 !*/
 
@@ -90,10 +100,9 @@ System Volume Information/
 !*.tif
 !*.tiff
 
-# Flat text and flat config. These have no NESTING to miss, so reading them as a stream of lines
-# is the CORRECT
-# reading, not a fallback. Code and structured data are deliberately NOT here: see the doc
-# comment on DEFAULT_IGNORE for why a type with no extractor must not be indexed at all.
+# Flat text and flat config. These have no NESTING to miss, so reading them as a stream of lines is
+# the CORRECT reading, not a fallback. Code and structured data are deliberately NOT here: see
+# the doc comment on DEFAULT_IGNORE for why a type with no extractor must not be indexed at all.
 !*.txt
 !*.log
 !*.rst
@@ -110,10 +119,19 @@ System Volume Information/
 ///
 /// It goes in the state dir because indexing has no business writing into someone's documents —
 /// a dotfile appearing among their files is the surprise this removed, and "glossa only reads your
-/// corpus" should hold for every command rather than for the reader alone. An existing
-/// corpus-level file is still honoured by the walk at higher precedence
-/// (`crate::walk::state_ignore`), so nobody has to move anything they already tuned, and a corpus
-/// that has one gets no second competing whitelist here.
+/// corpus" should hold for every command rather than for the reader alone.
+///
+/// A corpus that has its own `.ignore`/`.gitignore` does not get a whitelist at all — not a
+/// lower-precedence one. `crate::walk::state_ignore` returns `None` for exactly these roots (see
+/// its comment for why: in a multi-root corpus the seeded file is SHARED, so a root with its own
+/// rules would otherwise be type-whitelisted by a file written for its neighbour). The consequence
+/// is worth stating because it is easy to read the opposite: a folder of documents is governed by
+/// the whitelist and a project working copy is not, so the same content indexes by different rules
+/// depending on whether a dotfile sits in the root, and nothing reports which happened.
+///
+/// Durable type changes therefore belong in the corpus `.ignore`, which is the place this file's
+/// own header points at — the seeded file is regenerated whenever it is absent, so an edit to it
+/// survives only until the state directory is recreated.
 ///
 /// `.glossa/` is per STATE BASE, so a multi-root corpus shares one file. That is the right shape
 /// for a list of TYPES; a root that needs its own exclusions keeps using its own `.ignore`.
