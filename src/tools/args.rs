@@ -360,7 +360,15 @@ pub(crate) struct SourceFileArgs {
         deserialize_with = "crate::json_util::deserialize_opt_bool_loose"
     )]
     #[schemars(
-        description = "return the untouched original file instead of the default PDF conversion (currently only affects DOCX, delivered as PDF by default); default false"
+        description = "convert a DOCX to PDF before delivering it; default false. Off by default because the converter does not render Word content controls (`<w:sdt>`), so a document that uses them loses that text silently — the original always opens correctly"
+    )]
+    pub(crate) as_pdf: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json_util::deserialize_opt_bool_loose"
+    )]
+    #[schemars(
+        description = "accepted and ignored. Was the opt-out from an automatic PDF conversion that no longer happens; the original file is the default now. Kept so existing callers do not error"
     )]
     pub(crate) raw: Option<bool>,
 }

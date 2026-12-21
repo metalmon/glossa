@@ -36,6 +36,11 @@ pub struct SourceFileOut {
 /// is rejected — it backs evidence in possibly several documents, not one file. `n` is the cited
 /// page (1-based, PDF), used for provenance and for the over-cap page slice.
 ///
+/// `as_pdf` asks for a DOCX to be converted. It is OFF by default, and that default is the point:
+/// the converter (`rdocx`) does not implement `<w:sdt>`, so every content control's text is absent
+/// from the PDF — 77% of a real memo, in the case that prompted this. The author's own file always
+/// opens correctly; a conversion that quietly drops three quarters of it does not.
+///
 /// Delivery: the whole file when it is `<= max_bytes`; otherwise, for a page-scoped PDF, the cited
 /// page extracted as its own PDF (text preserved, no rasterization); otherwise a structured error
 /// asking for a specific PDF page. `text` always states what was delivered so the model cites honestly.
@@ -45,7 +50,7 @@ pub fn get_source_file(
     path: &str,
     n: Option<u64>,
     max_bytes: u64,
-    raw: bool,
+    as_pdf: bool,
 ) -> SourceFileOut {
     // Two shapes of no-file. `err` is guidance the agent can act on (see `SourceFileOut`);
     // `unavailable` is a file the index promises and the disk cannot produce, which is a tool
@@ -98,18 +103,30 @@ pub fn get_source_file(
         .to_lowercase();
     let page_note = n.map(|p| format!(" (cited page {p})")).unwrap_or_default();
 
-    // DOCX is delivered as PDF by default — many clients render .docx inconsistently. `raw`
-    // opts out. A conversion error is non-fatal: fall back to the original bytes with a note.
+    // DOCX is converted only when asked. Clients do render .docx inconsistently, which is why
+    // this existed — but the converter drops `<w:sdt>` content wholesale, and a document missing
+    // three quarters of its text is worse than one that renders imperfectly. A conversion error
+    // is non-fatal: fall back to the original bytes with a note.
     let mut convert_note: Option<String> = None;
-    if ext == "docx" && !raw {
+    if ext == "docx" && as_pdf {
+        // `bytes` is replaced by the PDF on success; the detector needs the DOCX it came from.
+        let original = bytes.clone();
         match crate::convert::docx_pdf::docx_to_pdf(&bytes) {
             Ok(pdf) if (pdf.len() as u64) <= max_bytes => {
                 let stem = name.strip_suffix(".docx").unwrap_or(&name).to_string();
                 let pages = crate::convert::docx_pdf::pdf_page_count(&pdf)
                     .map(|p| format!("{p} pages"))
                     .unwrap_or_else(|| "the full document".to_string());
+                // The warning is earned, not boilerplate: it fires only for a document that
+                // actually uses content controls, because a note that always appears is one
+                // nobody reads. Measured: 94 of 99 .docx in one customer corpus carry them.
+                let lost = if crate::convert::docx_pdf::has_content_controls(&original) {
+                    " WARNING: this document uses Word content controls (`<w:sdt>`), which the converter does not render — that text is MISSING from the PDF. Omit as_pdf to get the complete original."
+                } else {
+                    ""
+                };
                 convert_note = Some(format!(
-                    "{real} was converted to PDF for delivery (source format renders inconsistently across clients). Returned: {stem}.pdf, {pages}. To get the untouched original file, call again with raw: true."
+                    "{real} was converted to PDF for delivery (you asked for PDF). Returned: {stem}.pdf, {pages}.{lost}"
                 ));
                 bytes = pdf;
                 name = format!("{stem}.pdf");
@@ -117,9 +134,9 @@ pub fn get_source_file(
             Ok(_) => {
                 // The converted PDF is over the cap. Don't deliver an over-cap artifact; keep the
                 // original .docx so the under-cap whole-file path can still deliver it (the file
-                // was deliverable before this feature). raw: true always returns the original.
+                // was deliverable before this feature). The default already returns the original.
                 convert_note = Some(format!(
-                    "{real} converted to a PDF larger than the {max_bytes}-byte cap; delivering the original .docx instead. Pass raw: true to always get the original."
+                    "{real} converted to a PDF larger than the {max_bytes}-byte cap; delivering the original .docx instead."
                 ));
             }
             Err(e) => {
@@ -205,8 +222,19 @@ mod tests {
 
     use crate::tools::testdata::*;
 
+    /// The default delivers the author's own file.
+    ///
+    /// It used to convert DOCX to PDF unasked, on the theory that clients render .docx
+    /// inconsistently. The theory held; the conversion did not. `rdocx` has no notion of
+    /// `<w:sdt>` — Word's content controls, a standard OOXML element since 2007 — so everything
+    /// inside one is silently absent from the PDF. Measured on a customer corpus: 77% of one
+    /// memo's text lived inside five content controls, and 94 of its 99 documents carry them.
+    /// Losing three quarters of a document is worse than any rendering inconsistency, and the
+    /// loss is invisible — the PDF looks like a short document rather than a broken one.
+    ///
+    /// So conversion is opt-in now. Whoever asks for it accepts it.
     #[test]
-    fn get_source_file_converts_docx_to_pdf_by_default() {
+    fn a_docx_is_delivered_untouched_unless_pdf_is_asked_for() {
         let (_d, i) = docx_corpus();
         let out = get_source_file(
             &i,
@@ -217,11 +245,35 @@ mod tests {
             false,
         );
         let f = out.file.expect("file delivered");
+        assert_eq!(
+            f.mime, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "the author's own bytes, not a conversion"
+        );
+        assert_eq!(f.filename, "report.docx");
+        assert!(!f.bytes.starts_with(b"%PDF"));
+        assert!(
+            !out.text.contains("converted"),
+            "nothing was converted, so the note must not say so: {}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn get_source_file_converts_to_pdf_only_when_asked() {
+        let (_d, i) = docx_corpus();
+        let out = get_source_file(
+            &i,
+            None,
+            "report.docx",
+            None,
+            DEFAULT_SOURCE_MAX_BYTES,
+            true,
+        );
+        let f = out.file.expect("file delivered");
         assert_eq!(f.mime, "application/pdf");
         assert!(f.filename.ends_with(".pdf"));
         assert!(f.bytes.starts_with(b"%PDF"));
         assert!(out.text.contains("converted"));
-        assert!(out.text.contains("raw: true"));
     }
     /// The defect this closes, reported from a customer corpus whose document-management system
     /// exports docx under the old extension: the delivered bytes were a Word package and the mime
@@ -236,7 +288,14 @@ mod tests {
         crate::index::store::index_dir(d.path(), true).unwrap();
         let i = DocIndex::open_or_create(d.path()).unwrap();
 
-        let out = get_source_file(&i, None, "export.doc", None, DEFAULT_SOURCE_MAX_BYTES, true);
+        let out = get_source_file(
+            &i,
+            None,
+            "export.doc",
+            None,
+            DEFAULT_SOURCE_MAX_BYTES,
+            false,
+        );
         let f = out.file.expect("file delivered");
         assert_eq!(f.filename, "export.doc", "the name is untouched");
         assert_eq!(
@@ -246,25 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn get_source_file_raw_returns_original_docx() {
-        let (_d, i) = docx_corpus();
-        let out = get_source_file(
-            &i,
-            None,
-            "report.docx",
-            None,
-            DEFAULT_SOURCE_MAX_BYTES,
-            true,
-        );
-        let f = out.file.expect("file delivered");
-        assert_eq!(f.filename, "report.docx");
-        assert_eq!(
-            f.mime,
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        );
-        assert!(out.text.contains("whole file"));
-    }
-    #[test]
     fn get_source_file_over_cap_conversion_falls_back_to_original_docx() {
         let (d, i) = docx_corpus();
         let docx = std::fs::read(d.path().join("report.docx")).unwrap();
@@ -272,7 +312,7 @@ mod tests {
         // Only meaningful when the converted PDF is heavier than the source docx.
         if pdf.len() as u64 > docx.len() as u64 {
             let max = docx.len() as u64; // PDF over cap, original docx fits (==)
-            let out = get_source_file(&i, None, "report.docx", None, max, false);
+            let out = get_source_file(&i, None, "report.docx", None, max, true);
             let f = out.file.expect("original docx delivered as fallback");
             assert_eq!(f.filename, "report.docx");
             assert_eq!(
