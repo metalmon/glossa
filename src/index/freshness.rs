@@ -1,0 +1,329 @@
+//! The freshness SERVICE: keeping an index current, for a host that does not want to write the
+//! loop itself.
+//!
+//! This is the library half of what `kb mcp` does in its maintenance loop, and it lives here rather
+//! than on the server for a reason an embedding host put plainly: deciding WHEN to run a pass — and,
+//! once a watcher exists, deciding which roots are watched and which are polled — is this library's
+//! job, not the job of every product that embeds it. A host that re-derives that logic gets its own
+//! blind spots and has to keep them in step with ours forever.
+//!
+//! **Two entry points, because two kinds of host need different things.**
+//!
+//! - [`Freshness::pass`] runs ONE pass and returns its outcome. For a host that already owns a loop
+//!   and needs to interleave other work with it — `kb mcp` runs `generalize` after each pass, in
+//!   the same sequence, so the derived layer reads an index the pass has finished with rather than
+//!   one being rewritten.
+//! - [`Freshness::run`] is the loop: pass, derive the next interval from what that pass cost, sleep,
+//!   repeat until the stop flag is raised. For a host that just wants its corpus kept current.
+//!
+//! `run` is deliberately BLOCKING rather than async. `tokio` is an optional dependency pulled only
+//! by the `server` feature, so the library half has no runtime at all, and a host that embeds glossa
+//! should not have one imposed on it. Put `run` on a thread; a host that already has an async
+//! runtime wraps it the way `kb mcp` does.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::index::freshen::{Freshener, Outcome, ReaderSwap};
+use crate::root::Root;
+
+/// Keeps an index current for a set of corpus roots.
+pub struct Freshness {
+    freshener: Arc<Freshener>,
+    /// Share of wall time the service may spend asking "did anything change", as a percentage.
+    duty_pct: u32,
+    /// Set to pin a fixed period and ignore `duty_pct` entirely.
+    fixed_interval: Option<Duration>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Freshness {
+    /// A service over `roots`, with state (index, manifest, dirsig, locks) under `state_base`.
+    ///
+    /// The pass is built the way a BACKGROUND pass should be, which differs from one somebody is
+    /// waiting on in three ways: discovery runs to convergence (the 3 s budget exists to bound
+    /// SERVING latency, and here it would only stop discovery short of the corpus), the index lock
+    /// is not waited for (a serving call waits because it has one chance; a loop has a next tick),
+    /// and the pass carries a stop flag so shutdown unwinds it instead of waiting it out.
+    pub fn new(roots: Vec<Root>, state_base: &Path) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        Self {
+            freshener: Arc::new(
+                Freshener::new(roots, state_base)
+                    .until_converged()
+                    .with_lock_timeout(Duration::ZERO)
+                    .with_cancel(stop.clone()),
+            ),
+            duty_pct: 2,
+            fixed_interval: None,
+            stop,
+        }
+    }
+
+    /// Share of wall time to spend on freshness, as a percentage. Default 2.
+    ///
+    /// A fixed PERIOD cannot be right for both a 200-document folder and a 62,313-directory share,
+    /// and choosing one means choosing it wrong for one of them. What is constant across both is
+    /// this share, so it is what the caller sets.
+    pub fn with_duty_pct(mut self, pct: u32) -> Self {
+        self.duty_pct = pct.clamp(1, 50);
+        self
+    }
+
+    /// Pin a fixed period instead of deriving one, for a host that knows its own answer.
+    pub fn with_interval(mut self, every: Duration) -> Self {
+        self.fixed_interval = Some(every);
+        self
+    }
+
+    /// The reader to swap after a pass that moved documents.
+    ///
+    /// Omit it when every read opens the index afresh — then the next read is current by
+    /// construction and there is nothing to swap. Supply it when a long-lived reader is served, or
+    /// that reader will never see the commit: a pass commits through its own `Index`, and tantivy's
+    /// auto-reload rides a filesystem watcher that is dead on the network folders this targets.
+    pub fn with_reader(self, reader: Arc<dyn ReaderSwap + Send + Sync>) -> FreshnessWithReader {
+        FreshnessWithReader {
+            inner: self,
+            reader,
+        }
+    }
+
+    /// Run ONE pass and report what happened.
+    ///
+    /// For a host with its own loop. Blocks for the length of the pass, which on a large corpus is
+    /// seconds to minutes — it walks directories and reindexes what moved.
+    pub fn pass(&self) -> Outcome {
+        self.freshener.freshen(None)
+    }
+
+    /// Keep the index current until `stop` is raised: pass, wait, repeat.
+    ///
+    /// The wait is derived from what the last pass COST, so the share of wall time spent stays at
+    /// `with_duty_pct` regardless of corpus size, clamped to a 60 s floor and a 1 h ceiling (neither
+    /// end extrapolates: a millisecond-cheap corpus would otherwise be swept continuously, and one
+    /// whose pass takes many minutes would drift past any useful lag).
+    ///
+    /// Only a pass that RAN counts toward the next interval. A contended or skipped tick measures
+    /// nothing and would otherwise collapse the interval to the floor.
+    ///
+    /// Raising `stop` both ends the loop and unwinds a pass already in flight, at one of the three
+    /// points where a pass can stop having written nothing.
+    pub fn run(&self, stop: &AtomicBool) {
+        run_loop(
+            stop,
+            || self.pass(),
+            |cost| self.next_interval(cost),
+            |d, s| self.sleep_interruptibly(d, s),
+        );
+    }
+
+    /// The stop flag this service hands to its passes. Share it with whatever decides the process
+    /// is shutting down, so a `SIGTERM` unwinds a pass instead of waiting it out.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    /// How long to wait after a pass that took `last_pass`.
+    ///
+    /// `pass * (100/duty - 1)` makes `pass / (pass + interval)` equal the duty exactly, which is the
+    /// correct reading of "share of wall time" — not the sloppier `pass / interval`.
+    pub fn next_interval(&self, last_pass: Duration) -> Duration {
+        const FLOOR: Duration = Duration::from_secs(60);
+        const CEILING: Duration = Duration::from_secs(3600);
+        if let Some(fixed) = self.fixed_interval {
+            return fixed;
+        }
+        let factor = 100 / self.duty_pct - 1;
+        last_pass.saturating_mul(factor).clamp(FLOOR, CEILING)
+    }
+
+    /// Sleep in slices so a raised stop flag is noticed promptly rather than at the end of an hour.
+    /// Returns false when the caller asked to stop.
+    fn sleep_interruptibly(&self, total: Duration, stop: &AtomicBool) -> bool {
+        const SLICE: Duration = Duration::from_millis(250);
+        let mut left = total;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if left.is_zero() {
+                return true;
+            }
+            let nap = left.min(SLICE);
+            std::thread::sleep(nap);
+            left -= nap;
+        }
+    }
+}
+
+/// The loop both faces share, so "only a pass that RAN re-times the interval" cannot drift apart
+/// between them.
+fn run_loop(
+    stop: &AtomicBool,
+    mut pass: impl FnMut() -> Outcome,
+    mut interval: impl FnMut(Duration) -> Duration,
+    sleep: impl Fn(Duration, &AtomicBool) -> bool,
+) {
+    let mut wait = Duration::ZERO; // the first pass is immediate
+    loop {
+        if !sleep(wait, stop) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let outcome = pass();
+        if matches!(outcome, Outcome::Ran(_)) {
+            wait = interval(started.elapsed());
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+}
+
+/// A [`Freshness`] that swaps a served reader after a pass that moved documents.
+///
+/// A separate type rather than an `Option` field so the obligation is visible: the swap is the one
+/// thing a caller cannot add later without the index silently never updating, and a type that
+/// carries the reader cannot be constructed without one.
+pub struct FreshnessWithReader {
+    inner: Freshness,
+    reader: Arc<dyn ReaderSwap + Send + Sync>,
+}
+
+impl FreshnessWithReader {
+    /// As [`Freshness::pass`], and swaps the reader when the corpus changed.
+    pub fn pass(&self) -> Outcome {
+        self.inner.freshener.freshen(Some(self.reader.as_ref()))
+    }
+
+    /// As [`Freshness::run`].
+    pub fn run(&self, stop: &AtomicBool) {
+        run_loop(
+            stop,
+            || self.pass(),
+            |cost| self.inner.next_interval(cost),
+            |d, s| self.inner.sleep_interruptibly(d, s),
+        );
+    }
+
+    /// As [`Freshness::stop_flag`].
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.inner.stop_flag()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svc(dir: &Path) -> Freshness {
+        Freshness::new(
+            vec![Root {
+                label: String::new(),
+                path: dir.to_path_buf(),
+            }],
+            dir,
+        )
+    }
+
+    /// The share of wall time is what stays fixed, across three orders of magnitude of pass cost.
+    /// A period could not: the same number cannot serve a 200-document folder and a
+    /// 62,313-directory share.
+    #[test]
+    fn the_duty_share_holds_whatever_a_pass_costs() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = svc(dir.path());
+        for secs in [2u64, 10, 60] {
+            let pass = Duration::from_secs(secs);
+            let got = s.next_interval(pass);
+            let duty = pass.as_secs_f64() / (pass.as_secs_f64() + got.as_secs_f64());
+            assert!(
+                (duty - 0.02).abs() < 0.001,
+                "pass {secs}s -> interval {got:?}, duty {duty}"
+            );
+        }
+    }
+
+    /// Both ends are clamped, because neither extrapolates. The floor matters twice over: it also
+    /// keeps the derived interval clear of the process-wide `min_rescan_ms` window, which `freshen`
+    /// re-checks internally and which would otherwise swallow passes with nothing in the log.
+    #[test]
+    fn both_ends_are_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = svc(dir.path());
+        assert_eq!(
+            s.next_interval(Duration::from_millis(5)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            s.next_interval(Duration::from_secs(600)),
+            Duration::from_secs(3600)
+        );
+        // Against the DEFAULT window (2000 ms, `store::min_rescan_ms`), written as a literal
+        // rather than read from the getter. The getter reads `GLOSSA_MIN_RESCAN_MS`, which other
+        // tests in this binary deliberately set to ten minutes -- reading it here made this
+        // assertion depend on which sibling happened to be running, and it failed in CI for exactly
+        // that reason. An assertion about OUR floor must not be a function of process-global state.
+        const DEFAULT_WINDOW_MS: u64 = 2000;
+        assert!(
+            s.next_interval(Duration::from_millis(5))
+                > Duration::from_millis(DEFAULT_WINDOW_MS * 2),
+            "the floor must clear the default min-rescan window by a wide margin"
+        );
+    }
+
+    /// A pinned period overrides the derivation outright — a host that knows its own answer is not
+    /// second-guessed, and is not silently clamped into our floor either.
+    #[test]
+    fn a_pinned_interval_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = svc(dir.path()).with_interval(Duration::from_secs(5));
+        assert_eq!(
+            s.next_interval(Duration::from_secs(60)),
+            Duration::from_secs(5)
+        );
+    }
+
+    /// `run` returns promptly on a raised flag rather than sitting out the interval. Asserted
+    /// against the FLOOR (60 s): a loop that slept the whole interval would hang this test, which
+    /// is the failure worth catching -- a shutdown that waits an hour is indistinguishable from one
+    /// that hung.
+    #[test]
+    fn run_stops_promptly_when_the_flag_is_raised() {
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), b"# A\nalpha\n").unwrap();
+        let s = svc(corpus.path());
+        let stop = s.stop_flag();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Long enough for the first (immediate) pass to finish on a one-file corpus, so the
+                // loop is in its sleep when the flag goes up.
+                std::thread::sleep(Duration::from_millis(400));
+                stop.store(true, Ordering::Relaxed);
+            });
+            s.run(&stop);
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "run must notice the flag inside its sleep, not after the interval: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The service indexes: one pass over a corpus with a file in it finds that file. Proves the
+    /// background-shaped `Freshener` this builds is actually wired, not merely constructed.
+    #[test]
+    fn one_pass_indexes_the_corpus() {
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), b"# A\nalpha\n").unwrap();
+        let s = svc(corpus.path());
+        match s.pass() {
+            Outcome::Ran(stats) => assert_eq!(stats.added, 1, "the one document is indexed"),
+            other => panic!("expected a pass that indexes, got {other:?}"),
+        }
+    }
+}
