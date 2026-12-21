@@ -141,6 +141,23 @@ mod sdt_tests {
         );
     }
 
+    /// Everything `extract_file` finds, lowercased with every non-alphanumeric character removed.
+    ///
+    /// Collapsed to one run rather than kept as words because a layout engine re-wraps and
+    /// HYPHENATES: the first version of this test compared word sets and failed on Windows only,
+    /// reporting `fixture` and `neutral` missing -- both seven letters, both split across a line
+    /// break under different font metrics. That is re-wrapping, not loss, and a fidelity test that
+    /// cannot tell them apart measures the font stack instead of the converter.
+    fn flattened(path: &std::path::Path) -> String {
+        let mut text = String::new();
+        crate::extract::extract_file(path, &mut |c| text.push_str(&c.text))
+            .unwrap_or_else(|e| panic!("extracting {}: {e:#}", path.display()));
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    }
+
     /// Collect every word `extract_file` finds in a document, lowercased.
     fn words_of(path: &std::path::Path) -> std::collections::BTreeSet<String> {
         let mut text = String::new();
@@ -185,8 +202,12 @@ mod sdt_tests {
         let tmp = tempfile::tempdir().unwrap();
         let pdf_path = tmp.path().join("converted.pdf");
         std::fs::write(&pdf_path, &pdf).unwrap();
-        let rendered = words_of(&pdf_path);
+        let rendered = flattened(&pdf_path);
 
+        // Substring, not word membership: a word broken across a line survives in the flattened
+        // run, so this still fails when text is genuinely GONE and no longer fails when it is
+        // merely re-wrapped. It also separates the two: if a word is still reported missing after
+        // this, the converter dropped it rather than hyphenated it.
         let kept = source.iter().filter(|w| rendered.contains(*w)).count();
         let share = kept as f64 / source.len() as f64;
         let lost: Vec<&str> = source
