@@ -4329,6 +4329,41 @@ mod incremental_tests {
         );
     }
 
+    /// `index_dir_at` answered a held lock with `IndexStats::default()` -- a success
+    /// indistinguishable from "ran, found nothing".
+    ///
+    /// Its single-file sibling already says "index busy" after waiting, so the surface knows how to
+    /// report contention; the whole-corpus path just did not. The caller then reports
+    /// "indexed: 0 added, 0 removed, 0 unchanged" to someone who ASKED for a pass. Rare while a
+    /// per-call pass holds the lock for ~3 s at most; routine the moment anything holds it for
+    /// seconds, which is what the background-freshness design introduces -- hence a prerequisite of
+    /// that work rather than a follow-up.
+    #[test]
+    fn index_dir_at_reports_contention_instead_of_an_empty_success() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("doc.md"), "body").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+
+        // A peer owns the lock for the whole call.
+        let _peer = crate::index::lock::try_index_lock(state.path()).expect("lock is free");
+        let stats = index_dir_at(&roots, state.path(), false).unwrap();
+        // Ordered so a broken SETUP is distinguishable from a missing flag: if the peer guard did
+        // not actually block `index_dir_at`, the pass ran and indexed `doc.md`, and this fires first.
+        assert_eq!(
+            stats.added, 0,
+            "setup: the peer lock must stop the pass from running at all"
+        );
+        assert!(
+            stats.contended,
+            "a pass that never ran must say so, not report an empty success"
+        );
+    }
+
     #[test]
     fn scan_delta_at_transient_stat_preserves_doc_and_marks_stat_failed() {
         use crate::root::Root;
