@@ -2662,10 +2662,18 @@ pub fn index_dir_at_locked(
         && delta.empty_mount_roots.is_empty()
         && delta.stat_failed.is_empty()
     {
-        write_dirsig(
-            state_base,
-            &dir_mtime_map_at(roots, state_base).unwrap_or_default(),
-        );
+        // A FAILED map read must leave the dirsig alone, not replace it with an empty one. An
+        // empty map settles as "no directories exist", so the next pass diffs every directory as
+        // `added` and does a full re-walk plus a full re-extraction -- on the measured
+        // 62,313-directory tree, the whole corpus, from one transient I/O error. No data is lost;
+        // the cost is a complete reindex nobody asked for and nothing reported.
+        match dir_mtime_map_at(roots, state_base) {
+            Ok(cur) => write_dirsig(state_base, &cur),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "could not read the directory map; leaving the dirsig as it was (the next pass re-diffs)"
+            ),
+        }
         return Ok(IndexStats {
             added: 0,
             removed: 0,
@@ -2862,7 +2870,16 @@ pub fn index_dir_at_locked(
     next.save(state_base)?;
     // Advance dirsig, holding back any dir whose file changed mid-pass so a full index can't poison
     // the dir-mtime gate either (mirrors reindex_dirs_locked).
-    let cur = dir_mtime_map_at(roots, state_base).unwrap_or_default();
+    // Same rule as the fast path above: no map, no dirsig write. The alternative -- an empty map
+    // through `unwrap_or_default` -- wipes the stored dirsig and costs a full re-walk of the corpus
+    // on the next pass.
+    let Ok(cur) = dir_mtime_map_at(roots, state_base) else {
+        tracing::warn!(
+            "could not read the directory map after indexing; leaving the dirsig as it was (the              next pass re-diffs)"
+        );
+        stats.empty_mount_holds = delta.empty_mount_roots.len();
+        return Ok(stats);
+    };
     let stored = read_dirsig(state_base).unwrap_or_default();
     let mut unsettled = unsettled_dirs_at(&idx.roots, &indexed, &delta.abs_paths);
     unsettled.extend(unsettled_extra); // transient read + transient stat dirs hold back their dirsig
