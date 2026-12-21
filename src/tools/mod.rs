@@ -519,10 +519,15 @@ fn prepend_note(note: Option<String>, body: String) -> String {
 
 #[cfg(test)]
 pub(crate) mod testdata {
+    // Only needed by the graph-gated fixtures below (`ChainSpec` via `spine_spec`, etc.) —
+    // gated with them to avoid an unused-import error in a feature-off build.
+    #[cfg(feature = "graph")]
     use super::*;
     use crate::index::store::DocIndex;
     use crate::model::Chunk;
 
+    // Only needed by the graph-gated fixtures below.
+    #[cfg(feature = "graph")]
     use crate::graph::ontology::Ontology;
     use crate::graph::store::{Edge, GraphStore, Node, Provenance};
     use std::path::PathBuf;
@@ -612,11 +617,17 @@ pub(crate) mod testdata {
         }
         (d, g)
     }
+    // Only called from glossary.rs's tests, which are entirely gated with the graph feature —
+    // gated with them to avoid dead code in a feature-off build.
+    #[cfg(feature = "graph")]
     pub(crate) fn spine_spec() -> ChainSpec {
         ChainSpec {
             spine_rels: vec!["CAUSED_BY".into(), "RESOLVED_BY".into()],
         }
     }
+    // Only consumed by `two_component_reasoning_graph` below and by graph_nav.rs's (entirely
+    // gated) tests; gated with them to avoid dead code in a feature-off build.
+    #[cfg(feature = "graph")]
     pub(crate) const REASONING_ONT: &str = r#"
 [entities.Symptom]
 props = ["name"]
@@ -641,6 +652,9 @@ strict = false
 spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
 closure = [["CAUSED_BY", "RESOLVED_BY", "RESOLVED_BY"]]
 "#;
+    // Only called from graph_nav.rs's tests, which are entirely gated with the graph feature —
+    // gated with them to avoid dead code in a feature-off build.
+    #[cfg(feature = "graph")]
     pub(crate) fn two_component_reasoning_graph() -> (tempfile::TempDir, GraphStore) {
         let d = tempfile::tempdir().unwrap();
         let g = GraphStore::open(d.path()).unwrap();
@@ -666,6 +680,9 @@ closure = [["CAUSED_BY", "RESOLVED_BY", "RESOLVED_BY"]]
     }
     /// Add `n` distinct filler nodes so the corpus is large enough that a df=2 mention clears the
     /// `reach` salience/IDF gate (mirrors `traverse::tests::fillers`).
+    // Only called from graph_nav.rs's tests, which are entirely gated with the graph feature —
+    // gated with them to avoid dead code in a feature-off build.
+    #[cfg(feature = "graph")]
     pub(crate) fn reach_dnode(g: &GraphStore, id: &str, label: &str, doc: &str) {
         g.put_node(&Node {
             id: id.into(),
@@ -683,6 +700,9 @@ closure = [["CAUSED_BY", "RESOLVED_BY", "RESOLVED_BY"]]
         })
         .unwrap();
     }
+    // Only called from graph_nav.rs's tests, which are entirely gated with the graph feature —
+    // gated with them to avoid dead code in a feature-off build.
+    #[cfg(feature = "graph")]
     pub(crate) fn reach_fillers(g: &GraphStore, n: usize) {
         for i in 0..n {
             reach_dnode(
@@ -693,6 +713,10 @@ closure = [["CAUSED_BY", "RESOLVED_BY", "RESOLVED_BY"]]
             );
         }
     }
+    // GRAPH_ONT / graph_prov / graph_fixture are only called from glossary.rs's tests, which
+    // are entirely gated with the graph feature — gated with them to avoid dead code in a
+    // feature-off build.
+    #[cfg(feature = "graph")]
     pub(crate) const GRAPH_ONT: &str = r#"
 [entities.Organization]
 props = ["name"]
@@ -704,6 +728,7 @@ to = ["Document"]
 [validation]
 strict = true
 "#;
+    #[cfg(feature = "graph")]
     pub(crate) fn graph_prov() -> Provenance {
         Provenance {
             source_path: "contract.docx".into(),
@@ -714,6 +739,7 @@ strict = true
             created_at: 0,
         }
     }
+    #[cfg(feature = "graph")]
     pub(crate) fn graph_fixture() -> (tempfile::TempDir, GraphStore) {
         let dir = tempfile::tempdir().unwrap();
         let g = GraphStore::open(dir.path()).unwrap();
@@ -794,6 +820,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    #[cfg(feature = "graph")]
     fn resolve_node_ref_prefers_explicit_node_id() {
         use crate::index::store::index_dir;
         let dir = tempfile::tempdir().unwrap();
@@ -811,6 +838,7 @@ mod tests {
         assert!(resolve_node_ref(&idx, &g, None, None, None, None).is_err());
     }
     #[test]
+    #[cfg(feature = "graph")]
     fn resolve_node_ref_fuzzy_resolves_name_and_reports_it() {
         use crate::index::store::index_dir;
         let dir = tempfile::tempdir().unwrap();

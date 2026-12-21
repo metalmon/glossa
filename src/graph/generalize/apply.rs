@@ -280,7 +280,10 @@ pub fn generalize(g: &GraphStore, opts: &Opts) -> anyhow::Result<Report> {
     Ok(report)
 }
 
-#[cfg(test)]
+// References `GraphStore` throughout — gated with it, not with `#[cfg(test)]` alone, per the
+// `graph` cargo feature (`[features]` in `Cargo.toml`): the feature-off build swaps in a stub
+// that answers emptily, which this suite's assertions do not expect.
+#[cfg(all(test, feature = "graph"))]
 mod tests {
     use super::*;
     use crate::graph::ontology::Ontology;

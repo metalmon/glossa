@@ -124,6 +124,11 @@ pub(crate) fn bridge_mode(gdir: &Path) -> BridgeMode {
 /// `GLOSSA_PPR_SIM_WEIGHT`/`GLOSSA_PPR_SPINE_WEIGHT` silently has no effect while the graph is
 /// unchanged. Mixing both weights' bits into the content signature makes a different pair a cache miss
 /// (rebuild), exactly like a graph edit does.
+// Only `store.rs`'s content-signature path calls this; that path (and `cache_sig_differs_by_
+// either_weight`, its only test) doesn't exist without the real store — see `[features] graph` in
+// `Cargo.toml`. Without this, a feature-off build has zero callers and clippy's `-D warnings`
+// turns that into a hard CI failure (`tests.yml`'s `--no-default-features` row), not a cosmetic one.
+#[cfg(feature = "graph")]
 pub(crate) fn cache_sig(content_sig: u64, w_sim: f32, w_spine: f32) -> u64 {
     content_sig
         ^ (w_sim.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -364,7 +369,10 @@ fn push_estimate(
     Some((p, seed_idx, pops))
 }
 
-#[cfg(test)]
+// References `GraphStore` throughout — gated with it, not with `#[cfg(test)]` alone, per the
+// `graph` cargo feature (`[features]` in `Cargo.toml`): the feature-off build swaps in a stub
+// that answers emptily, which this suite's assertions do not expect.
+#[cfg(all(test, feature = "graph"))]
 mod tests {
     use super::*;
     use crate::graph::store::{Edge, GraphStore, Node, Provenance};

@@ -398,7 +398,9 @@ fn render_reach_result(
     }
 }
 
-#[cfg(test)]
+// Every test here builds a real graph (nodes/edges via `GraphStore`) and asserts on its
+// content, so the whole suite is gated with the graph feature rather than test-by-test.
+#[cfg(all(test, feature = "graph"))]
 mod tests {
     use super::*;
     use crate::index::store::DocIndex;

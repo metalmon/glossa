@@ -3,6 +3,10 @@
 //! The fixture is built directly against `GraphStore` (bypassing the ontology-validated `upsert`
 //! via `put_node`/`put_edge`, like the store's own `upsert_tests`), since we only need a couple of
 //! nodes with a validity row — no document indexing required for `graph ls`/`graph node`.
+//!
+//! Gated with the graph feature: builds real graph content through `GraphStore` and asserts
+//! on it.
+#![cfg(feature = "graph")]
 
 use assert_cmd::Command;
 use glossa::graph::store::{Edge, GraphStore, Node, NodeValidity, Provenance};

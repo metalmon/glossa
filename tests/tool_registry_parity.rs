@@ -35,7 +35,12 @@ fn all_glossa_surfaces_expose_at_least_the_registry_tools() {
             verify_available: true,
             no_source_file: false,
             no_image: false,
-            features: FeatureSet::default(),
+            features: FeatureSet {
+                // Parity fixture: it must track THIS build. Hardcoding `true` makes a graph-less
+                // build demand graph tools from surfaces that correctly never had them.
+                graph: cfg!(feature = "graph"),
+                ..FeatureSet::default()
+            },
         };
         resolve_tools(&ctx)
             .iter()

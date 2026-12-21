@@ -18,7 +18,8 @@
 //!   [`GraphHandle::idx`] load; a swap never disrupts an in-flight query (RCU: the old
 //!   `Arc<DocIndex>` stays alive until its last reader drops).
 //!
-//! `csr` is a convenience snapshot pre-warmed at build time; `graph.csr()` remains the authoritative
+//! `csr` is a convenience snapshot pre-warmed at build time (and `None` in a build without the
+//! `graph` feature, which has no CSR to warm); `graph.csr()` remains the authoritative
 //! (self-invalidating) accessor that `compose_ppr` uses on the hot path.
 
 use crate::graph::csr::CsrTransition;
@@ -38,8 +39,11 @@ pub struct GraphHandle {
     /// depend on a single long-lived reader auto-reloading — see the module docs.
     idx: ArcSwap<DocIndex>,
     /// The out-of-core CSR transition, pre-warmed at build time so the first request doesn't pay the
-    /// build. Authoritative (self-invalidating) accessor is `graph.csr()`.
-    pub csr: Arc<CsrTransition>,
+    /// build. Authoritative (self-invalidating) accessor is `graph.csr()`. `None` in a graph-less
+    /// build (`--no-default-features`), where there is nothing to pre-warm: the stub store's `csr()`
+    /// errs by design, and a handle is the SHARED retrieval snapshot behind `search`/`read`/`grep`/…,
+    /// so pre-warming must not be allowed to fail the whole snapshot. See the module docs.
+    pub csr: Option<Arc<CsrTransition>>,
 }
 
 impl GraphHandle {
@@ -49,7 +53,15 @@ impl GraphHandle {
     pub fn open_at(roots: &[crate::root::Root], state_base: &Path) -> anyhow::Result<GraphHandle> {
         let idx = DocIndex::open_or_create_at(roots, state_base)?;
         let graph = GraphStore::open(state_base)?;
-        let csr = graph.csr()?;
+        // Pre-warm only where there is a CSR to warm. The stub store's `csr()` errs by design, and
+        // this handle is the shared snapshot every retrieval tool reads, so a `?` here would turn an
+        // ABSENT graph into a BROKEN `search`/`read`. No consumer reads the field (the hot path uses
+        // `graph.csr()`), so `None` costs a graph-less build nothing.
+        let csr = if cfg!(feature = "graph") {
+            Some(graph.csr()?)
+        } else {
+            None
+        };
         Ok(GraphHandle {
             graph,
             idx: ArcSwap::from_pointee(idx),
@@ -103,6 +115,8 @@ mod tests {
             path: corpus.path().into(),
         }];
         let h = GraphHandle::open_at(&roots, state.path()).unwrap();
+        // Only the real store creates `graph.sqlite`; the stub never touches disk.
+        #[cfg(feature = "graph")]
         assert!(state.path().join(".glossa").join("graph.sqlite").exists());
         assert!(!corpus.path().join(".glossa").exists());
         assert!(h.graph.all_nodes().is_ok());

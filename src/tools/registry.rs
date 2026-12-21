@@ -74,12 +74,14 @@ pub enum Shape {
 pub struct FeatureSet {
     pub notebook: bool,
     pub constraint: bool,
+    pub graph: bool,
 }
 impl FeatureSet {
     fn has(&self, name: &str) -> bool {
         match name {
             "notebook" => self.notebook,
             "constraint" => self.constraint,
+            "graph" => self.graph,
             _ => false,
         }
     }
@@ -269,7 +271,7 @@ pub struct ResolvedTool {
 
 fn gate_ok(g: &Gate, ctx: &ToolContext) -> bool {
     match g {
-        Gate::Graph => ctx.graph_on,
+        Gate::Graph => ctx.graph_on && ctx.features.has("graph"),
         Gate::Verify => ctx.verify_available,
         Gate::SourceFile => !ctx.no_source_file,
         Gate::Feature(f) => ctx.features.has(f),
@@ -426,7 +428,10 @@ mod tests {
             verify_available: true,
             no_source_file: false,
             no_image: false,
-            features: FeatureSet::default(),
+            features: FeatureSet {
+                graph: true,
+                ..FeatureSet::default()
+            },
         }
     }
 
@@ -453,6 +458,26 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn a_build_without_the_graph_advertises_no_graph_tools_even_with_the_flag_on() {
+        let mut ctx = reader_ctx(); // graph_on: true already
+        ctx.features.graph = false;
+        for t in ["sql", "get_ontology"] {
+            assert!(
+                !available_names(&ctx).contains(t),
+                "{t} must be absent when the build has no graph"
+            );
+        }
+        // Review Focus 5: with the feature present the surface is exactly as before.
+        ctx.features.graph = true;
+        for t in ["sql", "get_ontology"] {
+            assert!(
+                available_names(&ctx).contains(t),
+                "{t} must come back for a graph-capable build"
+            );
+        }
     }
 
     #[test]
@@ -577,6 +602,7 @@ mod tests {
                                 features: FeatureSet {
                                     notebook: true,
                                     constraint: true,
+                                    graph: true,
                                 },
                             };
                             // available_names ⊇ resolve_tools names (resolve = schema-bearing subset)

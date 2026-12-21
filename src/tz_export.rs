@@ -437,17 +437,22 @@ type = \"boolean\"\n";
 
         // (a2) a NO-ARG tool (index → Parameters<Empty>) must also carry `properties` — LM Studio
         // rejects a tool schema without it. Guarded at the source (Empty's schema) AND here.
-        let index_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(config_dir.join("tools").join("index.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            index_json
-                .get("properties")
-                .map(|p| p.is_object())
-                .unwrap_or(false),
-            "index.json (no-arg tool) missing object 'properties'"
-        );
+        // `index` carries `Gate::Graph`, so a graph-less build never dumps it; (a) above already
+        // covers the with-args shape in every build.
+        #[cfg(feature = "graph")]
+        {
+            let index_json: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(config_dir.join("tools").join("index.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                index_json
+                    .get("properties")
+                    .map(|p| p.is_object())
+                    .unwrap_or(false),
+                "index.json (no-arg tool) missing object 'properties'"
+            );
+        }
 
         // (b) GENERATED-TOOLS region contains [tools.search] + correct parameters path
         let toml_out = std::fs::read_to_string(config_dir.join("tensorzero.toml")).unwrap();
@@ -470,7 +475,9 @@ type = \"boolean\"\n";
             "surrounding text [metrics.em] missing"
         );
 
-        // (d) tool-list region contains "related"
+        // (d) tool-list region contains "related" — a `Gate::Graph` tool, so only in a build that
+        // has one. (b) above already proves the region is generated at all.
+        #[cfg(feature = "graph")]
         assert!(
             toml_out.contains("\"related\""),
             "tool list missing 'related'"
@@ -496,6 +503,9 @@ type = \"boolean\"\n";
 
         // (f) the enrich list is generated from the Editor profile — it carries an editor-only
         // write tool (graph_upsert, absent from the Reader/answer_hotpot list) and keeps its markers.
+        // `graph_upsert` is `Gate::Graph`; the markers below are asserted in every build, and (g)
+        // proves the enrich list is a real Editor-profile list via the ungated runtime `done` tool.
+        #[cfg(feature = "graph")]
         assert!(
             toml_out.contains("\"graph_upsert\""),
             "enrich list missing editor-only 'graph_upsert'"
@@ -589,7 +599,13 @@ type = \"boolean\"\n";
                 verify_available: true,
                 no_source_file: false,
                 no_image: false,
-                features: FeatureSet::default(),
+                features: FeatureSet {
+                    // Parity fixture: it must track THIS build, not a hardcoded one — otherwise a
+                    // graph-less build compares its (graph-free) TZ dump against a graph-bearing
+                    // registry resolution and fails on tools it correctly never had.
+                    graph: cfg!(feature = "graph"),
+                    ..FeatureSet::default()
+                },
             };
             resolve_tools(&ctx)
                 .iter()

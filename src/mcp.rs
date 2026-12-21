@@ -221,6 +221,7 @@ impl GlossaServer {
                 features: FeatureSet {
                     notebook: cfg!(feature = "notebook"),
                     constraint: cfg!(feature = "constraint"),
+                    graph: cfg!(feature = "graph"),
                 },
             };
             (ctx, nli_dylib_missing)
@@ -1413,6 +1414,17 @@ impl GlossaServer {
         // No chunks ⇒ chunk-free mode: check the text's terms against the KB vocabulary
         // (did-you-mean for unknown/misspelled query terms) rather than grounding an answer.
         if paths.is_empty() {
+            // A build with no graph has no vocabulary to check against, and `check_question`
+            // would then report EVERY content term as unknown — an inverted answer, which is
+            // worse than an error: the caller reads "none of your terms are in the knowledge
+            // base" when the truth is "this build cannot tell". Say the truth instead.
+            if !cfg!(feature = "graph") {
+                let json = serde_json::json!({
+                    "terms": [],
+                    "unavailable": "this build has no knowledge graph, so question terms cannot be                                     checked against a vocabulary; pass chunk_paths to ground an                                     answer instead, which needs no graph",
+                });
+                return Ok(CallToolResult::success(vec![Content::json(json)?]));
+            }
             let h = self.handle().map_err(internal)?;
             let report = crate::gate::question::check_question(&h.graph, &a.text)
                 .map_err(|e| McpError::internal_error(format!("verify: {e}"), None))?;
@@ -2634,6 +2646,8 @@ mod tests {
         );
         // handle() builds under state_base only
         let _h = srv.handle().unwrap();
+        // Only the real store writes `graph.sqlite`; the stub never touches disk (by design).
+        #[cfg(feature = "graph")]
         assert!(state.path().join(".glossa").join("graph.sqlite").exists());
         assert!(!corpus.path().join(".glossa").exists());
         assert_eq!(srv.state_dir(), state.path());
@@ -2991,6 +3005,10 @@ mod tests {
     }
 
     #[test]
+    // `sql` is a `Gate::Graph` tool: a graph-less build correctly never advertises it, so there is
+    // no live description to compare against. The drift this guards is a source-literal drift that
+    // the default build (and CI's default row) catches.
+    #[cfg(feature = "graph")]
     fn sql_tool_description_matches_registry_desc_sql() {
         // The rmcp #[tool(description = "…")] attribute requires a literal, so the `sql` tool's
         // description is duplicated by hand between here and registry::DESC_SQL — this test is
@@ -3976,6 +3994,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn run_generalize_populates_node_meta() {
         use crate::graph::store::{Node, Provenance};
         let dir = tempfile::tempdir().unwrap();
@@ -4059,6 +4078,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn run_generalize_skips_when_lock_held() {
         use crate::graph::store::{Node, Provenance};
         use fs4::FileExt;
@@ -4152,21 +4172,29 @@ mod tests {
         .enabled_tools();
         #[cfg(feature = "notebook")]
         assert!(editor.contains(&"note".to_string()));
+        // Every PRESENCE assertion below is for a `Gate::Graph` tool, so it is gated per-assertion
+        // (not whole-test): a graph-less build correctly advertises none of them, while the ABSENCE
+        // assertions — the profile boundary this test is really about — must still hold there.
+        #[cfg(feature = "graph")]
         assert!(editor.contains(&"index".to_string()) && editor.contains(&"resolve".to_string()));
+        #[cfg(feature = "graph")]
         assert!(
             editor.contains(&"graph_generalize".to_string()),
             "editor exposes the non-destructive generalize tool"
         );
+        #[cfg(feature = "graph")]
         assert!(
             editor.contains(&"graph_stats".to_string()),
             "editor exposes graph stats"
         );
+        #[cfg(feature = "graph")]
         assert!(editor.contains(&"sql".to_string()), "editor exposes sql");
+        #[cfg(feature = "graph")]
         assert!(
             editor.contains(&"graph_doctor".to_string()),
             "editor exposes the report-only graph_doctor tool"
         );
-        #[cfg(feature = "constraint")]
+        #[cfg(all(feature = "constraint", feature = "graph"))]
         assert!(
             editor.contains(&"graph_build".to_string()),
             "editor exposes graph_build with constraint feature"
@@ -4181,6 +4209,7 @@ mod tests {
             "reader cannot graph_stats"
         );
         // sql (formerly graph_query) is read-only and moved INTO the reader set.
+        #[cfg(feature = "graph")]
         assert!(reader.contains(&"sql".to_string()), "reader can run sql");
         // Low-level / rarely-reached read tools are withheld from Reader to cut tool-choice clutter.
         assert!(
@@ -4197,6 +4226,9 @@ mod tests {
         let full =
             GlossaServer::new_for_test(root.clone(), Profile::Full, false, ServerFlags::default())
                 .enabled_tools();
+        // Ungated: Full allows every Reader tool, in any build.
+        assert!(full.contains(&"search".to_string()));
+        #[cfg(feature = "graph")]
         assert!(full.contains(&"purge".to_string()));
         #[cfg(feature = "notebook")]
         assert!(full.contains(&"note".to_string()) && full.contains(&"del".to_string()));
@@ -4207,6 +4239,7 @@ mod tests {
             !reader.contains(&"resolve".to_string()),
             "reader does not get resolve"
         );
+        #[cfg(feature = "graph")]
         for prof in [&editor, &full] {
             assert!(
                 prof.contains(&"resolve".to_string()),
@@ -4339,6 +4372,7 @@ mod tests {
     // CLI parity (`kb index --force` also re-runs generalize): a forced MCP `index` must leave the
     // derived layer populated, not stale until the debounced maintenance loop happens to catch up.
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn index_tool_force_true_runs_generalize() {
         use crate::graph::store::{Node, Provenance};
         let dir = tempfile::tempdir().unwrap();
@@ -4448,6 +4482,9 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
+        // `reach` is a `Gate::Graph` tool — present only in a graph-capable build. The point of the
+        // test (the OLD `path` name is gone for good) holds in every build, so gate per-assertion.
+        #[cfg(feature = "graph")]
         assert!(names.contains(&"reach".to_string()), "reach tool present");
         assert!(!names.contains(&"path".to_string()), "path tool removed");
     }
@@ -4489,6 +4526,7 @@ mod tests {
             features: FeatureSet {
                 notebook: cfg!(feature = "notebook"),
                 constraint: cfg!(feature = "constraint"),
+                graph: cfg!(feature = "graph"),
             },
         };
         let expected: std::collections::BTreeSet<String> = available_names(&ctx)
@@ -4500,13 +4538,17 @@ mod tests {
             "MCP advertised set must equal the catalog's resolution"
         );
 
-        // (b)+(c) description + CORE-schema parity for every schema-bearing catalog tool.
+        // (b)+(c) description + CORE-schema parity for every schema-bearing catalog tool that THIS
+        // build actually resolves. A tool gated out of the build (e.g. every `Gate::Graph` tool
+        // under `--no-default-features`) is correctly absent from `tool_specs()`, so demanding a
+        // spec for it would fail on the capability being absent rather than on real drift — and (a)
+        // above already proves the two SETS are equal.
         let specs: std::collections::HashMap<String, rmcp::model::Tool> = srv
             .tool_specs()
             .into_iter()
             .map(|t| (t.name.to_string(), t))
             .collect();
-        for m in catalog() {
+        for m in catalog().into_iter().filter(|m| expected.contains(m.name)) {
             if let (Some(schema), Some(desc)) = (m.schema.as_ref(), m.desc) {
                 let spec = specs
                     .get(m.name)
@@ -4569,6 +4611,9 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
+        // `index` carries `Gate::Graph` in the catalog, so it is absent from a graph-less build's
+        // advertised set; the OLD `reindex` name must be gone in every build.
+        #[cfg(feature = "graph")]
         assert!(names.contains(&"index".to_string()), "index tool present");
         assert!(
             !names.contains(&"reindex".to_string()),
@@ -4756,6 +4801,8 @@ mod tests {
     /// The same ontology `tests/graph_doctor_it.rs` uses — proven to parse, so `self.ontology()`
     /// cannot silently fall back to the default (which would classify nothing as grounding-required
     /// and quietly empty the relink plan this test is about).
+    // Only the graph-gated `graph_doctor_*` tests below use these fixtures.
+    #[cfg(feature = "graph")]
     const RELINK_ONT: &str = r#"
 [entities.Symptom]
 props = ["name"]
@@ -4790,6 +4837,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     /// Seeded through `put_node`/`put_edge` rather than `upsert`: a MENTIONS edge to a target that
     /// has no node is exactly the shape doctor/relink exist to repair, and `upsert`'s edge
     /// validation would reject it (the same bypass `graph::doctor`'s own tests use).
+    #[cfg(feature = "graph")]
     fn seed_relink_graph(base: &std::path::Path) {
         use crate::graph::store::{Edge, Node, Provenance};
         std::fs::create_dir_all(base.join(".glossa")).unwrap();
@@ -4835,6 +4883,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
         }
     }
 
+    #[cfg(feature = "graph")]
     fn relink_args(relink: bool) -> DoctorArgs {
         DoctorArgs {
             prune_incomplete: None,
@@ -4845,6 +4894,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
         }
     }
 
+    #[cfg(feature = "graph")]
     fn text_of(r: &CallToolResult) -> String {
         r.content
             .iter()
@@ -4854,6 +4904,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_relink_applies_the_plan_and_reports_the_counts() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());
@@ -4886,6 +4937,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_refuses_relink_combined_with_any_prune() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());
@@ -4921,6 +4973,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_relink_backs_up_the_graph_first() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());
@@ -4950,6 +5003,7 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
     }
 
     #[tokio::test]
+    #[cfg(feature = "graph")]
     async fn graph_doctor_relink_leaves_ambiguous_and_orphans_untouched() {
         let dir = tempfile::tempdir().unwrap();
         seed_relink_graph(dir.path());

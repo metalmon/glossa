@@ -41,7 +41,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 rust-stemmers = "1.2"
-rusqlite = { version = "0.40", features = ["bundled", "hooks", "functions"] }
+rusqlite = { version = "0.40", features = ["bundled", "hooks", "functions"], optional = true }
 toml = "1.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 rmcp = { version = "3.1", features = ["server", "transport-io", "transport-streamable-http-server", "macros"], optional = true }
@@ -102,8 +102,18 @@ sd-notify = "0.4"
 [features]
 # `notebook` (the .glossa/notes annotation subsystem) is dependency-free and ships in the
 # standard release binary by default (no need for `--features constraint` to pull it in).
-default = ["notebook", "server"]
+default = ["notebook", "server", "graph"]
 notebook = []
+# The reasoning graph's STORE: `graph::store` backed by `rusqlite`/bundled SQLite, so a host that
+# embeds glossa as a library and never opens the graph can build without it and pay nothing for
+# it (no compiled SQLite, no `graph.sqlite` read or written). OFF, `graph::store` is replaced by
+# `graph/store_stub.rs` — the same public types and 53 methods, each answering the emptiest value
+# its return type allows (`csr()`/`ppr_transition()` return `Err`: see its module doc). The other
+# 26 `src/graph/` submodules (~22k lines: ontology, temporal, traverse, compose, ppr, csr, ...)
+# have no `rusqlite` dependency and stay real in both builds — see
+# `docs/superpowers/specs/2026-12-21-graph-cargo-feature-design.md`. Every RELEASED row keeps this
+# feature on; it exists for a host that builds glossa itself with `--no-default-features`.
+graph = ["dep:rusqlite"]
 # The MCP/HTTP server half of the crate: the `mcp` module and its CLI plumbing (conn_cap,
 # http_metrics, logreload, sdnotify, service, service_cli, session_idle, tz_export) plus every
 # dependency only they use — rmcp, tokio, axum, tower*, futures. ON by default, because the

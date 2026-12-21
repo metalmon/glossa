@@ -12,6 +12,10 @@
 //!    the stamped `file_sig` was `None` and staleness could never fire.
 //! 2. The "re-grounding clears stale" invariant: re-`graph_upsert`-ing a drifted node's
 //!    `MENTIONS` re-stamps `file_sig` against the now-current file, clearing the stale flag.
+//!
+//! Gated with the graph feature: builds real graph content through `GraphStore` and asserts
+//! on it.
+#![cfg(feature = "graph")]
 
 use glossa::graph::doctor;
 use glossa::graph::ontology::Ontology;

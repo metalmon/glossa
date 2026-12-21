@@ -30,7 +30,11 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
 /// --state-dir <state>` — a real write-generating command whose materialize path was moved to
 /// `state_base` in Task 8, so the guarantee is also proven at the CLI-command surface a user
 /// actually invokes, not just at the internal API surface.
+// `kb ontology` is itself gated by the `graph` feature (`main.rs`), so this CLI-surface proxy can
+// only run in a graph-capable build. The library-level tests below are NOT gated, so a graph-less
+// build still proves the read-only-corpus guarantee.
 #[test]
+#[cfg(feature = "graph")]
 fn kb_ontology_init_command_never_writes_into_corpus_root() {
     let corpus = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -114,6 +118,8 @@ fn full_cycle_never_writes_into_corpus_roots() {
     let after = snapshot(corpus.path());
     assert_eq!(before, after, "no corpus file created or modified");
     assert!(!corpus.path().join(".glossa").exists());
+    // Only the real store writes `graph.sqlite`; the stub never touches disk (by design).
+    #[cfg(feature = "graph")]
     assert!(state.path().join(".glossa").join("graph.sqlite").exists());
     assert!(
         state.path().join(".glossa").join("traces").is_dir(),
@@ -208,5 +214,7 @@ fn two_root_index_leaves_both_corpus_roots_unchanged() {
     );
     assert!(!docs.path().join(".glossa").exists());
     assert!(!specs.path().join(".glossa").exists());
+    // Only the real store writes `graph.sqlite`; the stub never touches disk (by design).
+    #[cfg(feature = "graph")]
     assert!(state.path().join(".glossa").join("graph.sqlite").exists());
 }

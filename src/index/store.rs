@@ -3827,6 +3827,7 @@ mod incremental_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn index_dir_builds_structural_graph() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# Intro\nhello\n## Body\nworld\n").unwrap();
@@ -3838,6 +3839,7 @@ mod incremental_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn index_dir_still_builds_chunks_and_graph_after_refactor() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3933,6 +3935,7 @@ mod incremental_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn index_dir_builds_sequential_and_hierarchy_edges() {
         use crate::graph::build::section_id;
         let dir = tempfile::tempdir().unwrap();
@@ -3965,6 +3968,7 @@ mod incremental_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn index_dir_builds_cross_document_references() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3986,6 +3990,9 @@ mod incremental_tests {
     }
 
     #[test]
+    // Gated with the graph: a graph-less index marks every reference link unresolved (accepted
+    // design consequence, not a bug) — see graph-cargo-feature design doc, "Accepted consequences".
+    #[cfg(feature = "graph")]
     fn index_dir_persists_and_resolves_unresolved_links() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nsee [b](b.md)\n").unwrap(); // b.md missing
@@ -4034,6 +4041,7 @@ mod incremental_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn reindex_preserves_agent_graph_drops_auto() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nalphaword\n").unwrap();
@@ -4865,6 +4873,7 @@ mod incremental_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn index_one_file_resolves_reference_with_fresh_provenance_sig() {
         // The by_canon/link_reference block is the risky part of index_one_file_locked: it re-stamps
         // this file's REFERENCES edge(s) with a FileSig for provenance. That signature must be the
@@ -5096,6 +5105,7 @@ mod incremental_tests {
     /// the injected read fault (`read_fault::arm_read`) reproduces the failure deterministically —
     /// no real network/flaky-fs needed.
     #[test]
+    #[cfg(feature = "graph")]
     fn index_file_into_preserves_prior_doc_when_read_fails() {
         // Two headings so a.md produces at least one auto-structural NODE (Document/Section) AND
         // one auto-structural EDGE (the sequential link between the two sections) — the graph
@@ -8135,6 +8145,7 @@ mod store_root_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn two_root_references_never_cross_roots() {
         use crate::root::Root;
         let a = tempfile::tempdir().unwrap();
@@ -8655,6 +8666,9 @@ mod store_root_tests {
     /// node it is, is the claim worth pinning, and a Section node's label is its heading path
     /// (`crate::graph::build::build_section`), so the labels say whether the hierarchy is the
     /// document's own.
+    // Only called from the three graph-hierarchy tests below; gated with them to avoid dead code
+    // in a feature-off build.
+    #[cfg(feature = "graph")]
     fn index_one_pdf(bytes: &[u8]) -> (Vec<crate::graph::store::Edge>, Vec<(String, String)>) {
         use crate::root::Root;
         let corpus = tempfile::tempdir().unwrap();
@@ -8689,6 +8703,7 @@ mod store_root_tests {
     /// edges across a 2349-chunk corpus, because PDFs carried no `location` structure for
     /// `nearest_ancestor` to walk. A document that brought its own bookmark tree now gets one.
     #[test]
+    #[cfg(feature = "graph")]
     fn an_outlined_pdf_gets_a_section_hierarchy_in_the_graph() {
         use crate::extract::pdf_outline::fixture::{pdf_with_outline, Mark};
         // "A" on page 1, "A.1" on page 2, so the depth-1 location is itself emitted and can be
@@ -8715,6 +8730,7 @@ mod store_root_tests {
     }
 
     #[test]
+    #[cfg(feature = "graph")]
     fn a_pdf_without_an_outline_gets_no_hierarchy() {
         let (edges, parents) = index_one_pdf(&blank_pdf_bytes(3));
 
@@ -8731,6 +8747,7 @@ mod store_root_tests {
     /// never wrong — and the alternative (synthesising a node per prefix) is unavailable, because
     /// Section ids are ordinals.
     #[test]
+    #[cfg(feature = "graph")]
     fn a_chapter_sharing_its_page_with_its_first_subsection_attaches_higher() {
         use crate::extract::pdf_outline::fixture::{pdf_with_outline, Mark};
         let bytes = pdf_with_outline(2, &[Mark::at("A", 0).with(vec![Mark::at("A.1", 0)])], &[]);
@@ -8747,6 +8764,8 @@ mod store_root_tests {
         );
     }
 
+    // Only called from a_pdf_without_an_outline_gets_no_hierarchy; gated with it.
+    #[cfg(feature = "graph")]
     fn blank_pdf_bytes(page_count: usize) -> Vec<u8> {
         crate::extract::pdf_outline::fixture::pdf_with_outline(page_count, &[], &[])
     }

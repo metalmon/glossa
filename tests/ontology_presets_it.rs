@@ -1,4 +1,6 @@
 use assert_cmd::Command;
+// Only the `kb ontology` tests below combine predicates, and those are graph-gated.
+#[cfg(feature = "graph")]
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use std::fs;
@@ -53,7 +55,12 @@ fn index_ontology_keeps_existing_file() {
     assert!(onto.contains("# mine")); // untouched
 }
 
+// The four tests below drive the `kb ontology` SUBCOMMAND, which is itself gated by the `graph`
+// feature (`main.rs`: `#[cfg(feature = "graph")] Cmd::Ontology`), so a graph-less `kb` rejects it
+// as an unknown subcommand. The two `kb index --ontology` tests above stay ungated: that flag
+// exists in every build.
 #[test]
+#[cfg(feature = "graph")]
 fn ontology_list_show_init_suggest() {
     // list
     Command::cargo_bin("kb")
@@ -112,6 +119,7 @@ fn ontology_list_show_init_suggest() {
 }
 
 #[test]
+#[cfg(feature = "graph")]
 fn ontology_init_refuses_existing_without_force() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join(".glossa")).unwrap();
@@ -161,6 +169,7 @@ fn ontology_init_refuses_existing_without_force() {
 }
 
 #[test]
+#[cfg(feature = "graph")]
 fn ontology_list_family_filter() {
     // --family narrows to that family only
     Command::cargo_bin("kb")
@@ -172,6 +181,7 @@ fn ontology_list_family_filter() {
 }
 
 #[test]
+#[cfg(feature = "graph")]
 fn ontology_suggest_empty_and_show_unknown() {
     // a query that overlaps nothing → explicit "no match" line, still exits 0
     Command::cargo_bin("kb")
