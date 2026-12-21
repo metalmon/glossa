@@ -288,11 +288,13 @@ enum Cmd {
         dry_run: bool,
     },
     /// Inspect the knowledge graph.
+    #[cfg(feature = "graph")]
     Graph {
         #[command(subcommand)]
         action: GraphAction,
     },
     /// Browse and apply baked ontology presets.
+    #[cfg(feature = "graph")]
     Ontology {
         #[command(subcommand)]
         action: OntologyAction,
@@ -628,6 +630,7 @@ enum McpAction {
     },
 }
 
+#[cfg(feature = "graph")]
 #[derive(Subcommand)]
 enum GraphAction {
     /// Print node/edge counts.
@@ -837,6 +840,7 @@ enum GraphAction {
     },
 }
 
+#[cfg(feature = "graph")]
 #[derive(Subcommand)]
 enum OntologyAction {
     /// List the preset catalog (grouped by tier, then family).
@@ -868,6 +872,7 @@ enum OntologyAction {
 /// accepts unchanged. Used as the `graph node` status reference when neither `--as-of` nor
 /// `--now` is given (system time). Thin delegate — the actual (hand-rolled, no date crate) logic
 /// lives in `graph::temporal` so the lib crate's `read` renderer can share it.
+#[cfg(feature = "graph")]
 fn epoch_to_rfc3339(secs: i64) -> String {
     glossa::graph::temporal::epoch_to_rfc3339(secs)
 }
@@ -2667,6 +2672,7 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
         },
+        #[cfg(feature = "graph")]
         Cmd::Graph { action } => match action {
             GraphAction::Stats { path } => {
                 let rr = resolve_inputs(path, &root_flags, state_dir.clone())?;
@@ -3320,6 +3326,7 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
         },
+        #[cfg(feature = "graph")]
         Cmd::Ontology { action } => {
             use glossa::ontology_templates as ot;
             match action {
