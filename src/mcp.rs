@@ -1315,7 +1315,10 @@ impl GlossaServer {
         // `recovery::graph_pointer_for_empty_search` for the measurements that drew those lines
         // (zero results is a `grep` phenomenon, non-emptiness alone is near-worthless, and the
         // `edges_labeled` probe owns the latency tail). `raw` is a display call and stays verbatim.
-        if hits.is_empty() && self.graph_on && !a.raw.unwrap_or(false) {
+        // `cfg!` as well as the flag: a build without the graph would otherwise parse the ontology
+        // and query an empty stub on EVERY search that found nothing, for an answer that cannot
+        // exist.
+        if hits.is_empty() && self.graph_on && cfg!(feature = "graph") && !a.raw.unwrap_or(false) {
             let spec = crate::tools::ChainSpec::from_ontology(&self.ontology());
             if let Some(pointer) = crate::tools::recovery::graph_pointer_for_empty_search(
                 &h.idx(),
