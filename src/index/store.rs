@@ -3240,8 +3240,8 @@ fn scan_scoped_delta_at(
     added: &[String],
     removed: &[String],
     deadline: Option<std::time::Instant>,
-,
-    cancel: CancelCheck<'_>) -> anyhow::Result<Delta> {
+    cancel: CancelCheck<'_>,
+) -> anyhow::Result<Delta> {
     if changed.is_empty() && added.is_empty() && removed.is_empty() {
         return scan_delta_at(roots, state_base, manifest);
     }
@@ -3576,8 +3576,8 @@ pub fn reindex_dirs_at_locked(
     // `read_retries()` for CLI-equivalent (unbounded) callers, `read_retries().min(1)` for the
     // latency-bounded freshen path — the retry split (D1): full retries would multiply the wall
     // cost a slow network read already threatens the deadline with.
-    max_retries: u32,,
-    cancel: CancelCheck<'_>
+    max_retries: u32,
+    cancel: CancelCheck<'_>,
 ) -> anyhow::Result<IndexStats> {
     let idx = DocIndex::open_or_create_at(roots, state_base)?;
     let graph = crate::graph::store::GraphStore::open(state_base)?;
@@ -3952,9 +3952,11 @@ pub fn freshen_blocking_at_with_budget(
     // `Fresh` and `Contended` both flatten to all-zero statistics here, which is exactly the
     // conflation `freshen_blocking_reporting_at` exists to undo. Callers that must decide whether
     // to retry use that function instead of this one.
-    freshen_blocking_reporting_at(roots, state_base, timeout, discovery_budget, None).map(|o| match o {
-        PassOutcome::Ran(s) => s,
-        PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
+    freshen_blocking_reporting_at(roots, state_base, timeout, discovery_budget, None).map(|o| {
+        match o {
+            PassOutcome::Ran(s) => s,
+            PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
+        }
     })
 }
 
