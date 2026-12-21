@@ -569,11 +569,23 @@ impl GlossaServer {
                     self.index_warm.store(true, Ordering::Relaxed);
                 }
                 crate::index::freshen::Outcome::Contended => {
+                    tracing::info!("freshen pass contended: a peer holds the index lock");
                     *self.last_pass_failure.lock() =
                         Some("another process holds the index lock".to_string());
                 }
                 crate::index::freshen::Outcome::Failed(e) => {
-                    *self.last_pass_failure.lock() = Some(e.clone());
+                    // The DETAIL goes to the log; the client gets a CATEGORY. An `anyhow` chain
+                    // carries absolute host paths -- the tantivy meta-file errors in CI show the
+                    // whole verbatim-prefixed path -- and this surface deliberately exposes none:
+                    // doc keys are relative, and `fd`'s own description says of absolute paths "we
+                    // have none to offer". Nothing is lost by withholding it, because a caller
+                    // cannot act on a mount error and the operator, who can, reads the log. Flagged
+                    // as an information disclosure on review; the shorter sentence is also the more
+                    // useful one for a model.
+                    tracing::warn!(error = %e, "freshen pass failed");
+                    *self.last_pass_failure.lock() = Some(
+                        "the freshness pass is failing; the server log has the reason".to_string(),
+                    );
                 }
                 // The window gated this call; it says nothing about whether a pass has ever run, so
                 // it must not touch either piece of state.
@@ -871,7 +883,7 @@ fn first_pass_notice(tool: &str, warm: bool, last_failure: Option<&str>) -> Opti
         None => "note: the index is still being built — no freshness pass has completed yet, so an                  empty or short result does not mean the corpus lacks these terms"
             .to_string(),
         Some(reason) => format!(
-            "note: the index is NOT being built — freshness passes are failing and none has              completed, so results are incomplete for a reason that will not clear on its own.              Last reason: {reason}"
+            "note: the index is NOT being built — freshness passes are failing and none has              completed, so results are incomplete for a reason that will not clear on its own:              {reason}"
         ),
     })
 }
@@ -4205,8 +4217,21 @@ mod tests {
         assert!(n.contains("NOT being built"), "{n}");
         assert!(
             n.contains("another process holds the index lock"),
-            "the reason must reach the caller: {n}"
+            "the category must reach the caller: {n}"
         );
+        // Only CATEGORIES may be sent. An `anyhow` chain carries absolute host paths and stays in
+        // the log (see `freshen_now`'s `Failed` arm); this pins that the two strings this surface
+        // can actually produce carry no host detail, so a later edit cannot quietly widen them.
+        for reason in [
+            "another process holds the index lock",
+            "the freshness pass is failing; the server log has the reason",
+        ] {
+            let sent = first_pass_notice("search", false, Some(reason)).expect("notices");
+            assert!(
+                !sent.contains(":\\") && !sent.contains("/home/") && !sent.contains("/Users/"),
+                "no host path may reach a client: {sent}"
+            );
+        }
         assert!(
             !n.contains("still being built"),
             "must not also claim patience: {n}"
