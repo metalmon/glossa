@@ -437,7 +437,10 @@ mod tests {
         }];
         let h = crate::graph::handle::GraphHandle::open_at(&roots, dir.path())
             .expect("an absent graph store must not break the shared retrieval snapshot");
-        assert!(h.csr.is_none(), "nothing to pre-warm in a graph-less build");
+        // The `expect` above IS the assertion that matters: `open_at` pre-warms the CSR, the stub's
+        // `csr()` errs by design, and a `?` there would turn an absent graph into a broken
+        // `search`/`read`. This test used to check a `csr: None` field as a proxy; the field is
+        // gone (nothing read it), so the behaviour is checked directly instead.
         assert!(
             !h.idx().search("alpha", 10).unwrap().is_empty(),
             "the handle still serves real lexical results"
