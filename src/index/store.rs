@@ -1768,6 +1768,12 @@ pub fn dir_mtime_map_at(
     state_base: &Path,
 ) -> anyhow::Result<BTreeMap<String, u128>> {
     let mut map: BTreeMap<String, u128> = BTreeMap::new();
+    // The indexing path had nine `warn!` and no `info!` at all, so a healthy pass wrote nothing and
+    // an operator could not tell "running" from "stuck" — reported by an embedded host whose
+    // subscriber produced an empty file during a long, correct run. This walk is the long pole
+    // (measured: 3.7-8.7 s for 5,462 directories), so it says when it starts and what it found.
+    let t0 = std::time::Instant::now();
+    tracing::info!(roots = roots.len(), "scanning directories for changes");
     for r in roots {
         let root = abs_root(&r.path);
         let prefix = if r.label.is_empty() {
@@ -1783,6 +1789,11 @@ pub fn dir_mtime_map_at(
         // Notes are our own tree; the corpus whitelist does not apply to them.
         collect_dir_mtimes(&notes_root, false, "n", None, &mut map);
     }
+    tracing::info!(
+        dirs = map.len(),
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        "directory scan done"
+    );
     Ok(map)
 }
 
@@ -2853,6 +2864,16 @@ pub fn index_dir_at_locked(
     );
     write_dirsig(state_base, &settled_dirsig(&cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
+    // The pass's own result line. Without it a correct run is indistinguishable from a wedged one:
+    // the nine `warn!` on this path all describe trouble, and silence meant either "fine" or
+    // "stopped", with no way to tell. `held` is the count the deadline left for the next pass.
+    tracing::info!(
+        added = stats.added,
+        removed = stats.removed,
+        unchanged = stats.unchanged,
+        held = delta.deadline_held_dirs.len(),
+        "index pass done"
+    );
     Ok(stats)
 }
 
