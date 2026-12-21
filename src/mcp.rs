@@ -76,6 +76,13 @@ pub struct GlossaServer {
     /// Set true once the FIRST freshen completes; surfaced as `glossa_index_warm` and consumed by
     /// ops docs (queries may return empty until then).
     index_warm: Arc<AtomicBool>,
+    /// Why the last freshen pass did not complete, when it did not — `Contended` or `Failed`.
+    ///
+    /// Exists because `index_warm` alone cannot tell "no pass has completed YET" from "passes keep
+    /// failing", and those need opposite words: the first clears itself, the second does not, and
+    /// telling a caller to be patient about a broken mount is the same inverted answer this gate is
+    /// here to prevent. Cleared by a pass that runs.
+    last_pass_failure: Arc<Mutex<Option<String>>>,
     /// Epoch-ms of the last `freshen_now` stat-walk attempt (Task 10, D2 min-rescan interval) —
     /// distinct from `last_change` (which only advances when a freshen actually indexed
     /// something). Gates re-running the dir-mtime stat-walk on every read-tool call: within
@@ -295,6 +302,7 @@ impl GlossaServer {
             permanent_skips_total: Arc::new(AtomicU64::new(0)),
             empty_mount_holds: Arc::new(AtomicU64::new(0)),
             index_warm: Arc::new(AtomicBool::new(false)),
+            last_pass_failure: Arc::new(Mutex::new(None)),
             freshener,
             no_image: flags.no_image,
             graph_on: !flags.no_graph,
@@ -549,10 +557,29 @@ impl GlossaServer {
             if outcome.corpus_changed() {
                 self.mark_dirty();
             }
+            // A pass that COMPLETED warms the index; one that was contended or failed did not look
+            // at the corpus at all. This used to be unconditional, with a comment calling an
+            // *attempted* freshen good enough — which reported a built index on a corpus that had
+            // never been indexed, because `Contended` and `Failed` reached this line too. The flag
+            // is read by `first_pass_notice` to decide whether a read tool's empty answer is a
+            // claim about the corpus or an admission that nothing has been looked at yet.
+            match &outcome {
+                crate::index::freshen::Outcome::Ran(_) => {
+                    *self.last_pass_failure.lock() = None;
+                    self.index_warm.store(true, Ordering::Relaxed);
+                }
+                crate::index::freshen::Outcome::Contended => {
+                    *self.last_pass_failure.lock() =
+                        Some("another process holds the index lock".to_string());
+                }
+                crate::index::freshen::Outcome::Failed(e) => {
+                    *self.last_pass_failure.lock() = Some(e.clone());
+                }
+                // The window gated this call; it says nothing about whether a pass has ever run, so
+                // it must not touch either piece of state.
+                crate::index::freshen::Outcome::Skipped => {}
+            }
         }
-        // An attempted freshen means the index is openable/served — unconditional is fine (first
-        // successful pass warms it; later passes are a no-op store of the same value).
-        self.index_warm.store(true, Ordering::Relaxed);
     }
 
     /// Set once the first freshen completes — see `index_warm`'s field doc.
@@ -802,6 +829,51 @@ pub(crate) use crate::tools::args::{
 
 fn internal(e: anyhow::Error) -> McpError {
     McpError::internal_error(e.to_string(), None)
+}
+
+/// The ten index-backed READ tools, by MCP name — the ones whose "nothing found" is a claim about
+/// the corpus and therefore a lie while the first index is still being built.
+///
+/// `glob` and `fd` are in the list for a reason worth stating, because it reads the other way: they
+/// answer from the INDEX, not from the filesystem (`tools::glob` calls `glob::glob_docs(idx, ..)`,
+/// `tools::fd` walks `idx.iter_chunks` plus the manifest), so their "(no documents match)" and
+/// "(nothing matched)" are the same inverted answer as an empty `search`. The two WRITE tools
+/// (`graph_upsert`, `graph_delete`) are deliberately absent: a write that resolves nothing says so
+/// about its own target, not about the corpus.
+const FIRST_PASS_GATED_TOOLS: [&str; 10] = [
+    "search",
+    "read",
+    "get_source_file",
+    "glossary",
+    "related",
+    "neighbors",
+    "reach",
+    "grep",
+    "glob",
+    "fd",
+];
+
+/// What to append to a read tool's reply while no freshness pass has completed, if anything.
+///
+/// Pure so it is unit-testable without a server, the same reason `maintenance_due` is — the wiring
+/// at `call_tool` is then two lines that cannot hold a decision of their own.
+///
+/// Two states, not one, and the difference is the whole point. "No pass has completed" is a
+/// transient truth that clears itself. "Passes keep failing" does not clear, and saying "still
+/// building" forever would be the same inverted answer in a new costume: a caller would read
+/// patience where it should read a broken mount or a peer holding the lock. So a failure is
+/// reported AS a failure, with its reason.
+fn first_pass_notice(tool: &str, warm: bool, last_failure: Option<&str>) -> Option<String> {
+    if warm || !FIRST_PASS_GATED_TOOLS.contains(&tool) {
+        return None;
+    }
+    Some(match last_failure {
+        None => "note: the index is still being built — no freshness pass has completed yet, so an                  empty or short result does not mean the corpus lacks these terms"
+            .to_string(),
+        Some(reason) => format!(
+            "note: the index is NOT being built — freshness passes are failing and none has              completed, so results are incomplete for a reason that will not clear on its own.              Last reason: {reason}"
+        ),
+    })
 }
 
 /// Run a tool-dispatch future under a panic barrier. A panic (from either transport, which both
@@ -2285,7 +2357,23 @@ impl ServerHandler for GlossaServer {
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
         let name = request.name.clone(); // capture BEFORE `request` moves into ToolCallContext
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        run_with_panic_barrier(&name, self.tool_router.call(tcc)).await
+        let mut res = run_with_panic_barrier(&name, self.tool_router.call(tcc)).await;
+        // The first-pass notice rides here, at the ONE dispatch point, rather than in each of the
+        // ten read handlers: this is where the tool's NAME is known, and it is already where the
+        // panic barrier puts a cross-cutting concern. Appended as its own content block so no
+        // existing reply text changes — notably not the `grep`/`glob` renderings, which are
+        // deliberately byte-compatible with the shell tools a person pipes `kb grep` into.
+        if let Ok(out) = res.as_mut() {
+            let note = first_pass_notice(
+                &name,
+                self.index_warm.load(Ordering::Relaxed),
+                self.last_pass_failure.lock().as_deref(),
+            );
+            if let Some(note) = note {
+                out.content.push(Content::text(note));
+            }
+        }
+        res
     }
 
     fn get_info(&self) -> ServerInfo {
@@ -4054,6 +4142,75 @@ mod tests {
         assert!(m.contains("glossa_index_chunks"), "metrics: {m}");
         assert!(m.contains("glossa_graph_nodes"), "metrics: {m}");
         assert!(m.contains("glossa_graph_dirty"), "metrics: {m}");
+    }
+
+    /// The notice fires for every index-backed READ tool while no pass has completed, and for
+    /// nothing else. `glob` and `fd` are the ones worth pinning: they read the index, so their
+    /// "(no documents match)" is the same inverted answer as an empty `search`, which is easy to
+    /// forget because their names suggest a filesystem walk.
+    #[test]
+    fn every_read_tool_says_the_index_is_still_building() {
+        for tool in FIRST_PASS_GATED_TOOLS {
+            let n = first_pass_notice(tool, false, None)
+                .unwrap_or_else(|| panic!("{tool} must carry the notice while un-warm"));
+            assert!(n.contains("still being built"), "{tool}: {n}");
+        }
+    }
+
+    /// A write tool resolving nothing says that about its own target, not about the corpus, so it
+    /// must not carry a corpus-wide caveat. Nor must anything else outside the ten.
+    #[test]
+    fn write_and_unlisted_tools_carry_no_notice() {
+        for tool in [
+            "graph_upsert",
+            "graph_delete",
+            "note",
+            "del",
+            "index",
+            "verify",
+        ] {
+            assert_eq!(
+                first_pass_notice(tool, false, None),
+                None,
+                "{tool} is not a read tool whose emptiness is a claim about the corpus"
+            );
+        }
+    }
+
+    /// Once a pass has completed the notice stops, for every tool — otherwise the gate would be a
+    /// permanent hedge rather than a statement about a known state.
+    #[test]
+    fn a_warm_index_carries_no_notice() {
+        for tool in FIRST_PASS_GATED_TOOLS {
+            assert_eq!(first_pass_notice(tool, true, None), None, "{tool}");
+            assert_eq!(
+                first_pass_notice(tool, true, Some("stale reason")),
+                None,
+                "{tool}: a completed pass clears the reason too"
+            );
+        }
+    }
+
+    /// Passes that keep FAILING must not be reported as patience. "Still being built" clears itself;
+    /// a broken mount or a peer holding the lock does not, and telling a caller to wait for it is
+    /// the same inverted answer in a new costume.
+    #[test]
+    fn failing_passes_are_reported_as_failing_not_as_building() {
+        let n = first_pass_notice(
+            "search",
+            false,
+            Some("another process holds the index lock"),
+        )
+        .expect("un-warm with a failure still notices");
+        assert!(n.contains("NOT being built"), "{n}");
+        assert!(
+            n.contains("another process holds the index lock"),
+            "the reason must reach the caller: {n}"
+        );
+        assert!(
+            !n.contains("still being built"),
+            "must not also claim patience: {n}"
+        );
     }
 
     #[test]
