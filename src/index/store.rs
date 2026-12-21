@@ -3508,6 +3508,7 @@ pub fn reindex_dirs_locked(
         notes_touched,
         None, // kb index-equivalent: unbounded walk
         read_retries(),
+        None,
     )
 }
 
@@ -7438,6 +7439,7 @@ mod tests {
             &[],
             &[],
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -7826,6 +7828,7 @@ mod tests {
             false,
             deadline,
             1,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -7868,6 +7871,7 @@ mod tests {
             false,
             None,
             3,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -7961,6 +7965,7 @@ mod tests {
             false,
             deadline,
             1,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -7999,6 +8004,7 @@ mod tests {
             false,
             None,
             1,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -8091,6 +8097,7 @@ mod tests {
             false,
             deadline,
             1,
+            None,
         )
         .unwrap();
         deadline_fault::clear();
@@ -8383,6 +8390,7 @@ mod store_root_tests {
             false,
             None,
             read_retries(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -8936,6 +8944,7 @@ mod store_root_tests {
             false,
             None,
             read_retries(),
+            None,
         )
         .unwrap();
         assert_eq!(
