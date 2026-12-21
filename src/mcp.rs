@@ -2375,7 +2375,9 @@ impl ServerHandler for GlossaServer {
         // panic barrier puts a cross-cutting concern. Appended as its own content block so no
         // existing reply text changes — notably not the `grep`/`glob` renderings, which are
         // deliberately byte-compatible with the shell tools a person pipes `kb grep` into.
-        if let Ok(out) = res.as_mut() {
+        // `CallToolResponse` is an enum, not a struct: only a COMPLETE result is an answer about the
+        // corpus, so an `InputRequired` carries no notice.
+        if let Ok(rmcp::model::CallToolResponse::Complete(out)) = res.as_mut() {
             let note = first_pass_notice(
                 &name,
                 self.index_warm.load(Ordering::Relaxed),
