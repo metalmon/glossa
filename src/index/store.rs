@@ -1401,6 +1401,16 @@ pub struct IndexStats {
     /// not a cumulative count — reflects this pass's snapshot so callers (`GlossaServer::freshen_now`)
     /// can overwrite rather than accumulate.
     pub empty_mount_holds: usize,
+    /// Corpus roots this pass walked with NO type whitelist, because the root carries an ignore
+    /// file of its own (`walk::state_ignore` steps aside for those -- see its comment for why).
+    ///
+    /// A gauge for a fact that is otherwise invisible and easy to read backwards: two folders with
+    /// identical content are indexed by different rules depending on whether a dotfile sits in the
+    /// root, and nothing said which happened. A project working copy always carries `.gitignore`,
+    /// so it gets everything its own file does not exclude -- including types with no extractor,
+    /// read as plain text. That is a deliberate decision (your rules win), but an operator seeing
+    /// a surprising document count deserves to know which rule was in force.
+    pub unfiltered_roots: usize,
     /// True when the pass did not run at all because a peer held `index.lock`.
     ///
     /// Without it, `index_dir_at`'s skip-on-contention returns `IndexStats::default()`, which is a
@@ -1693,6 +1703,8 @@ impl DocIndex {
 /// lets callers (CLI commands, the MCP server) decide whether any real indexing work is needed.
 #[derive(Debug, Default)]
 pub struct Delta {
+    /// Roots walked with no type whitelist — see `IndexStats::unfiltered_roots`.
+    pub unfiltered_roots: usize,
     pub changed: Vec<String>,
     pub removed: Vec<String>,
     /// Notebook notes (path relative to `.glossa/notes`) that are new or modified.
@@ -1987,6 +1999,13 @@ pub fn scan_delta_at(
         // `scan_dir_delta_into`) must be given the same matcher or they disagree about which files
         // exist, which is the failure the `configure_ignore` doc comment describes.
         let state = crate::walk::state_ignore(&root_abs, state_base);
+        if state.is_none() {
+            d.unfiltered_roots += 1;
+            tracing::info!(
+                root = %r.label,
+                "no type whitelist for this root: it carries its own .ignore/.gitignore, so every                  type that file does not exclude is indexed -- including ones with no extractor"
+            );
+        }
         crate::walk::walk_files(&root_abs, None, true, state.as_ref(), &mut |path| {
             let key = doc_key(&r.label, &root_abs, path);
             let sig = match file_sig(path) {
@@ -2964,6 +2983,7 @@ pub fn index_dir_at_locked(
             "could not read the directory map after indexing; leaving the dirsig as it was (the              next pass re-diffs)"
         );
         stats.empty_mount_holds = delta.empty_mount_roots.len();
+        stats.unfiltered_roots = delta.unfiltered_roots;
         return Ok(stats);
     };
     let stored = read_dirsig(state_base).unwrap_or_default();
@@ -2978,6 +2998,7 @@ pub fn index_dir_at_locked(
     );
     write_dirsig(state_base, &settled_dirsig(&cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
+    stats.unfiltered_roots = delta.unfiltered_roots;
     // The pass's own result line. Without it a correct run is indistinguishable from a wedged one:
     // the nine `warn!` on this path all describe trouble, and silence meant either "fine" or
     // "stopped", with no way to tell. `held` is the count the deadline left for the next pass.
@@ -3804,6 +3825,7 @@ pub fn reindex_dirs_at_locked(
     );
     write_dirsig(state_base, &settled_dirsig(cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
+    stats.unfiltered_roots = delta.unfiltered_roots;
     Ok(stats)
 }
 
@@ -4483,6 +4505,46 @@ mod incremental_tests {
     /// per-call pass holds the lock for ~3 s at most; routine the moment anything holds it for
     /// seconds, which is what the background-freshness design introduces -- hence a prerequisite of
     /// that work rather than a follow-up.
+    /// A root with its own ignore file is walked with NO type whitelist, and the pass says so.
+    ///
+    /// The fact is invisible otherwise and reads backwards: two folders with identical content are
+    /// indexed by different rules depending on whether a dotfile sits in the root. A project
+    /// working copy always carries `.gitignore`, so it gets every type its own file does not
+    /// exclude -- including ones with no extractor, read as plain text, which is exactly the cost
+    /// the whitelist exists to avoid. The decision is deliberate; the silence was not.
+    #[test]
+    fn a_root_with_its_own_ignore_file_is_reported_as_unfiltered() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("doc.md"), "body").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+
+        // Seeded whitelist, no ignore file of the corpus's own: filtered.
+        crate::default_ignore::seed_if_absent(a.path(), state.path());
+        let filtered = index_dir_at(&roots, state.path(), true).unwrap();
+        assert_eq!(
+            filtered.unfiltered_roots, 0,
+            "a root governed by the seeded whitelist is not unfiltered"
+        );
+
+        // The same corpus, now carrying its own `.gitignore`: `state_ignore` steps aside entirely.
+        std::fs::write(
+            a.path().join(".gitignore"),
+            "ignored.tmp
+",
+        )
+        .unwrap();
+        let unfiltered = index_dir_at(&roots, state.path(), true).unwrap();
+        assert_eq!(
+            unfiltered.unfiltered_roots, 1,
+            "a root with its own ignore file is walked with no type whitelist, and must say so"
+        );
+    }
+
     #[test]
     fn index_dir_at_reports_contention_instead_of_an_empty_success() {
         use crate::root::Root;
