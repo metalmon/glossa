@@ -1401,6 +1401,14 @@ pub struct IndexStats {
     /// not a cumulative count — reflects this pass's snapshot so callers (`GlossaServer::freshen_now`)
     /// can overwrite rather than accumulate.
     pub empty_mount_holds: usize,
+    /// True when the pass did not run at all because a peer held `index.lock`.
+    ///
+    /// Without it, `index_dir_at`'s skip-on-contention returns `IndexStats::default()`, which is a
+    /// success indistinguishable from "ran, found nothing" — and the MCP `index` tool renders that
+    /// to someone who ASKED for a pass as "indexed: 0 added, 0 removed, 0 unchanged". Every other
+    /// field here is a count of work done; this one says whether any was attempted, so a caller can
+    /// tell "nothing to do" from "did not look".
+    pub contended: bool,
 }
 
 pub fn file_sig(path: &Path) -> anyhow::Result<FileSig> {
@@ -2444,7 +2452,15 @@ pub fn index_dir_at(
         Some(guard) => guard,
         None => {
             eprintln!("index_dir: another process is indexing, skipping");
-            return Ok(IndexStats::default());
+            // `contended` is the whole difference between this and an empty success. Without it a
+            // caller cannot tell "ran, found nothing" from "never looked", and the MCP `index` tool
+            // rendered the latter as "indexed: 0 added, 0 removed, 0 unchanged" to someone who had
+            // just ASKED for a pass. The single-file form of the same tool already says "index
+            // busy"; this path only lacked the means.
+            return Ok(IndexStats {
+                contended: true,
+                ..Default::default()
+            });
         }
     };
     index_dir_at_locked(roots, state_base, force)
@@ -4346,6 +4362,41 @@ mod incremental_tests {
         );
     }
 
+    /// `index_dir_at` answered a held lock with `IndexStats::default()` -- a success
+    /// indistinguishable from "ran, found nothing".
+    ///
+    /// Its single-file sibling already says "index busy" after waiting, so the surface knows how to
+    /// report contention; the whole-corpus path just did not. The caller then reports
+    /// "indexed: 0 added, 0 removed, 0 unchanged" to someone who ASKED for a pass. Rare while a
+    /// per-call pass holds the lock for ~3 s at most; routine the moment anything holds it for
+    /// seconds, which is what the background-freshness design introduces -- hence a prerequisite of
+    /// that work rather than a follow-up.
+    #[test]
+    fn index_dir_at_reports_contention_instead_of_an_empty_success() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("doc.md"), "body").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+
+        // A peer owns the lock for the whole call.
+        let _peer = crate::index::lock::try_index_lock(state.path()).expect("lock is free");
+        let stats = index_dir_at(&roots, state.path(), false).unwrap();
+        // Ordered so a broken SETUP is distinguishable from a missing flag: if the peer guard did
+        // not actually block `index_dir_at`, the pass ran and indexed `doc.md`, and this fires first.
+        assert_eq!(
+            stats.added, 0,
+            "setup: the peer lock must stop the pass from running at all"
+        );
+        assert!(
+            stats.contended,
+            "a pass that never ran must say so, not report an empty success"
+        );
+    }
+
     #[test]
     fn scan_delta_at_transient_stat_preserves_doc_and_marks_stat_failed() {
         use crate::root::Root;
@@ -4914,12 +4965,17 @@ mod incremental_tests {
         let held = crate::index::lock::try_index_lock(dir.path());
         assert!(held.is_some(), "the test itself holds the index lock");
 
-        // Under contention index_dir must SKIP: no work reported, nothing written.
+        // Under contention index_dir must SKIP: no work reported, nothing written -- and it must
+        // SAY so. The assertion used to be `stats == IndexStats::default()`, which was a proxy for
+        // this comment's "no work reported"; it is exactly the wrong proxy now, because telling a
+        // contended pass apart from an empty-but-successful one is the point of `contended`.
         let stats = index_dir(dir.path(), false).unwrap();
-        assert_eq!(
-            stats,
-            IndexStats::default(),
-            "contended index_dir returns default stats"
+        assert_eq!(stats.added, 0, "contended index_dir reports no work");
+        assert_eq!(stats.removed, 0, "contended index_dir reports no work");
+        assert_eq!(stats.unchanged, 0, "contended index_dir reports no work");
+        assert!(
+            stats.contended,
+            "and it says why nothing was done, rather than looking like an empty success"
         );
         let idx = DocIndex::open_or_create(dir.path()).unwrap();
         assert!(

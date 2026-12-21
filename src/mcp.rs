@@ -1750,6 +1750,15 @@ impl GlossaServer {
         .await
         .map_err(|e| internal(anyhow::anyhow!("index task failed to run: {e}")))?
         .map_err(internal)?;
+        // A pass that never ran has nothing to report and nothing to mark: saying
+        // "indexed: 0 added" to a caller who asked for a pass is an inverted answer, and
+        // `mark_dirty` would stamp a change time for a change that did not happen. The single-file
+        // form of this tool already answers contention this way.
+        if s.contended {
+            return Ok(CallToolResult::success(vec![Content::text(
+                "index busy: another process is indexing this corpus — nothing was done. Retry in a                  few seconds.",
+            )]));
+        }
         self.mark_dirty();
         let mut generalize_note = "";
         if forced {
