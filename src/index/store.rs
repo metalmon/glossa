@@ -1434,6 +1434,40 @@ pub fn file_sig(path: &Path) -> anyhow::Result<FileSig> {
 /// injection mechanism reused by the network-read-resilience test suite — no other seam is
 /// introduced anywhere else.
 #[cfg(test)]
+/// Returned when a pass unwound because its caller asked it to stop.
+///
+/// A distinct type rather than a string so the boundary can tell it from a real failure: an
+/// unwinding pass must NOT be reported as "passes are failing", which is a diagnosis an operator
+/// acts on and a flag that does not clear itself. Carried through `anyhow` and recognised by
+/// `downcast_ref`, so no signature has to change its error type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the pass was cancelled before it wrote anything")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Did this error come from a cancellation rather than a failure?
+pub fn is_cancelled(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Cancelled>().is_some()
+}
+
+/// A caller's "stop now" signal, checked at the three points a pass can unwind safely.
+///
+/// A closure rather than an `&AtomicBool` for one reason: a test can hand over one that trips on
+/// the Nth call, which makes each of the three check points reachable deterministically. Production
+/// passes a closure over an atomic.
+pub type CancelCheck<'a> = Option<&'a (dyn Fn() -> bool + Sync)>;
+
+/// True when the caller has asked the pass to stop.
+fn cancelled(c: CancelCheck<'_>) -> bool {
+    c.is_some_and(|f| f())
+}
+
 pub(crate) mod read_fault {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -1775,6 +1809,22 @@ pub fn dir_mtime_map_at(
     roots: &[crate::root::Root],
     state_base: &Path,
 ) -> anyhow::Result<BTreeMap<String, u128>> {
+    dir_mtime_map_at_cancellable(roots, state_base, None)
+}
+
+/// [`dir_mtime_map_at`] that can be asked to stop part-way.
+///
+/// A separate entry point rather than a parameter on the original, because the original has
+/// eighteen call sites and all but one of them can never be cancelled — churning them all to pass
+/// `None` would be noise. Returns `Err(Cancelled)`, never a TRUNCATED map: a partial map is not a
+/// smaller version of a complete one, it is a map in which every unvisited directory reads as
+/// DELETED (`diff_corpus_dirs` puts every key missing from the new map into `removed`), so handing
+/// one to a caller would turn a shutdown into a mass deletion.
+pub fn dir_mtime_map_at_cancellable(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    cancel: CancelCheck<'_>,
+) -> anyhow::Result<BTreeMap<String, u128>> {
     let mut map: BTreeMap<String, u128> = BTreeMap::new();
     // The indexing path had nine `warn!` and no `info!` at all, so a healthy pass wrote nothing and
     // an operator could not tell "running" from "stuck" — reported by an embedded host whose
@@ -1790,12 +1840,16 @@ pub fn dir_mtime_map_at(
             format!("c:{}", r.label)
         };
         let state = crate::walk::state_ignore(&root, state_base);
-        collect_dir_mtimes(&root, true, &prefix, state.as_ref(), &mut map);
+        if !collect_dir_mtimes(&root, true, &prefix, state.as_ref(), &mut map, cancel) {
+            return Err(Cancelled.into());
+        }
     }
     let notes_root = state_base.join(".glossa").join("notes");
     if notes_root.is_dir() {
         // Notes are our own tree; the corpus whitelist does not apply to them.
-        collect_dir_mtimes(&notes_root, false, "n", None, &mut map);
+        if !collect_dir_mtimes(&notes_root, false, "n", None, &mut map, cancel) {
+            return Err(Cancelled.into());
+        }
     }
     tracing::info!(
         dirs = map.len(),
@@ -1826,13 +1880,17 @@ pub fn dir_mtime_signature(dir: &Path) -> anyhow::Result<u64> {
 /// which mirrors how `scan_notes_delta` walks notes with `respect_ignore=false`). Records each
 /// directory entry's path (relative to `base`, prefixed with `key_prefix` to keep corpus and notes
 /// trees distinct in the combined map) and its mtime in nanoseconds.
+/// Returns `false` when the walk stopped early because `cancel` said so — the caller MUST then
+/// discard `map` rather than use it, for the reason in [`dir_mtime_map_at_cancellable`]'s doc.
+#[must_use]
 fn collect_dir_mtimes(
     base: &Path,
     respect_ignore: bool,
     key_prefix: &str,
     state: Option<&ignore::gitignore::Gitignore>,
     map: &mut BTreeMap<String, u128>,
-) {
+    cancel: CancelCheck<'_>,
+) -> bool {
     let mut wb = WalkBuilder::new(base);
     crate::walk::configure_ignore(&mut wb, respect_ignore);
     // Same matcher as the full walk: a directory this one still descends while the full walk
@@ -1847,6 +1905,11 @@ fn collect_dir_mtimes(
             )
     });
     for result in wb.build() {
+        // Checked per ENTRY, which is the only place the ~69 s worst case can be interrupted. The
+        // caller discards the half-built map, so stopping here writes nothing anywhere.
+        if cancelled(cancel) {
+            return false;
+        }
         let entry = match result {
             Ok(e) => e,
             Err(_) => continue,
@@ -1868,6 +1931,7 @@ fn collect_dir_mtimes(
         let key = format!("{key_prefix}:{rel}");
         map.insert(key, nanos);
     }
+    true
 }
 
 /// True iff a `/`-prefix of `rel` is an indexed corpus document in this pass. `files` contains only
@@ -3176,7 +3240,8 @@ fn scan_scoped_delta_at(
     added: &[String],
     removed: &[String],
     deadline: Option<std::time::Instant>,
-) -> anyhow::Result<Delta> {
+,
+    cancel: CancelCheck<'_>) -> anyhow::Result<Delta> {
     if changed.is_empty() && added.is_empty() && removed.is_empty() {
         return scan_delta_at(roots, state_base, manifest);
     }
@@ -3195,6 +3260,14 @@ fn scan_scoped_delta_at(
         Option<ignore::gitignore::Gitignore>,
     > = std::collections::HashMap::new();
     for key in changed.iter().chain(added.iter()) {
+        // Cancellation UNWINDS; the deadline below BREAKS. The difference is not cosmetic: a break
+        // leaves the unscanned dirs in `deadline_held_dirs`, which the pass then holds back and
+        // settles the rest — correct, and the machinery was built for it. An unwind writes nothing
+        // at all, which is what a caller asking us to stop wants and what a half-finished pass
+        // cannot otherwise promise.
+        if cancelled(cancel) {
+            return Err(Cancelled.into());
+        }
         if let Some(dl) = deadline {
             if std::time::Instant::now() >= dl {
                 break; // wall budget spent — serve-stale: leave the rest for the next freshen
@@ -3503,7 +3576,8 @@ pub fn reindex_dirs_at_locked(
     // `read_retries()` for CLI-equivalent (unbounded) callers, `read_retries().min(1)` for the
     // latency-bounded freshen path — the retry split (D1): full retries would multiply the wall
     // cost a slow network read already threatens the deadline with.
-    max_retries: u32,
+    max_retries: u32,,
+    cancel: CancelCheck<'_>
 ) -> anyhow::Result<IndexStats> {
     let idx = DocIndex::open_or_create_at(roots, state_base)?;
     let graph = crate::graph::store::GraphStore::open(state_base)?;
@@ -3522,7 +3596,7 @@ pub fn reindex_dirs_at_locked(
     // see `scan_scoped_delta_at`); the rest of this function mirrors `index_dir_at_locked`'s indexing
     // loop exactly regardless of which walk produced `delta`.
     let mut delta = scan_scoped_delta_at(
-        roots, state_base, &manifest, changed, added, removed, deadline,
+        roots, state_base, &manifest, changed, added, removed, deadline, cancel,
     )?;
     let mut next = Manifest::default();
     next.files = std::mem::take(&mut delta.next.files);
@@ -3543,6 +3617,14 @@ pub fn reindex_dirs_at_locked(
     }
     let backoff = read_retry_backoff_ms();
     for doc_key_str in &delta.changed {
+        // Per document, and strictly BEFORE `writer.commit()` below. After the commit the pass has
+        // begun its write sequence (commit, manifest, dirsig) and must finish it: abandoning
+        // between those steps leaves a document recorded as indexed while its directory settles at
+        // a fresh mtime, i.e. invisible until something else moves it. This is the last place an
+        // unwind is free.
+        if cancelled(cancel) {
+            return Err(Cancelled.into());
+        }
         let Some(&sig) = next.files.get(doc_key_str) else {
             continue;
         };
@@ -3801,8 +3883,11 @@ pub fn freshen_blocking_reporting_at(
     state_base: &Path,
     timeout: std::time::Duration,
     discovery_budget: Option<std::time::Duration>,
+    cancel: CancelCheck<'_>,
 ) -> anyhow::Result<PassOutcome> {
-    let cur = dir_mtime_map_at(roots, state_base)?;
+    // The FIRST map, and the only one inside a freshen pass. It runs before the lock is taken, so
+    // a cancellation here costs nothing but the walk itself.
+    let cur = dir_mtime_map_at_cancellable(roots, state_base, cancel)?;
     if read_dirsig(state_base).as_ref() == Some(&cur) {
         return Ok(PassOutcome::Fresh);
     }
@@ -3832,6 +3917,7 @@ pub fn freshen_blocking_reporting_at(
                 notes_touched,
                 Some(deadline),
                 read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
+                cancel,
             )
             .map(PassOutcome::Ran);
         }
@@ -3866,7 +3952,7 @@ pub fn freshen_blocking_at_with_budget(
     // `Fresh` and `Contended` both flatten to all-zero statistics here, which is exactly the
     // conflation `freshen_blocking_reporting_at` exists to undo. Callers that must decide whether
     // to retry use that function instead of this one.
-    freshen_blocking_reporting_at(roots, state_base, timeout, discovery_budget).map(|o| match o {
+    freshen_blocking_reporting_at(roots, state_base, timeout, discovery_budget, None).map(|o| match o {
         PassOutcome::Ran(s) => s,
         PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
     })
@@ -4394,6 +4480,100 @@ mod incremental_tests {
         assert!(
             stats.contended,
             "a pass that never ran must say so, not report an empty success"
+        );
+    }
+
+    /// A stop signal that trips on the `n`-th question. Lets one test reach EVERY check point in a
+    /// pass without counting how many there are — which would be a brittle thing to assert and a
+    /// brittle thing to maintain.
+    fn trip_on(n: u32) -> impl Fn() -> bool + Sync {
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        move || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= n
+    }
+
+    /// Whatever point a pass is stopped at, it must write NOTHING and must be distinguishable from
+    /// a failure.
+    ///
+    /// Asserted as an invariant over every check point rather than at one chosen depth, because the
+    /// three points differ in what they would corrupt and the document-level reasoning is only as
+    /// good as its weakest one: stopping the map walk would otherwise hand `diff_corpus_dirs` a
+    /// truncated map, in which every unvisited directory reads as DELETED; stopping the extraction
+    /// loop after the commit would leave a document recorded as indexed while its directory settles
+    /// at a fresh mtime. Both are silent, and neither shows up in "did it return an error".
+    #[test]
+    fn a_cancelled_pass_writes_nothing_wherever_it_is_stopped() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("one.md"), "alpha").unwrap();
+        std::fs::create_dir_all(a.path().join("sub")).unwrap();
+        std::fs::write(a.path().join("sub").join("two.md"), "beta").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        let before = read_dirsig(state.path()).expect("seeded dirsig");
+
+        // Something for a pass to actually do, so the extraction loop is reachable.
+        std::fs::write(a.path().join("three.md"), "gamma").unwrap();
+
+        let mut reached_a_check = false;
+        for n in 1..=12u32 {
+            let check = trip_on(n);
+            let out = freshen_blocking_reporting_at(
+                &roots,
+                state.path(),
+                std::time::Duration::from_secs(5),
+                Some(std::time::Duration::from_secs(60)),
+                Some(&check as &(dyn Fn() -> bool + Sync)),
+            );
+            match out {
+                Err(e) => {
+                    reached_a_check = true;
+                    assert!(
+                        is_cancelled(&e),
+                        "n={n}: a stop must read as cancellation, not as a failure: {e:#}"
+                    );
+                    assert_eq!(
+                        read_dirsig(state.path()).as_ref(),
+                        Some(&before),
+                        "n={n}: a cancelled pass must leave the dirsig exactly as it found it"
+                    );
+                }
+                // Past the last check point the pass simply finishes; nothing more to prove.
+                Ok(_) => break,
+            }
+        }
+        assert!(
+            reached_a_check,
+            "the signal never reached a check point — the plumbing, not the corpus, is wrong"
+        );
+    }
+
+    /// And a pass with no signal is unaffected: `None` means "cannot be stopped", which is what
+    /// every face passes where nobody is waiting to shut down.
+    #[test]
+    fn a_pass_without_a_cancel_signal_runs_to_completion() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            Some(std::time::Duration::from_secs(60)),
+            None,
+        )
+        .expect("an uncancellable pass does not unwind");
+        assert!(
+            matches!(out, PassOutcome::Ran(ref s) if s.added == 1),
+            "got {out:?}"
         );
     }
 

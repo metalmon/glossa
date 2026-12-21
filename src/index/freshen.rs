@@ -14,7 +14,8 @@
 //! into gauges in here — metrics belong to whichever face has them, and the embedder has none.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::index::store::IndexStats;
@@ -44,6 +45,13 @@ pub enum Outcome {
     /// The pass failed. Freshness is best-effort everywhere it is used, so the caller decides
     /// whether that is fatal; it never is for serving.
     Failed(String),
+    /// The pass unwound because its caller asked it to stop, having written NOTHING.
+    ///
+    /// Distinct from [`Outcome::Failed`] on purpose, and the distinction is user-visible: a failure
+    /// is a diagnosis an operator acts on and a state that does not clear itself, so reporting a
+    /// clean shutdown as one would arm the wrong alarm and leave it armed. Costs the work done so
+    /// far and nothing else.
+    Cancelled,
 }
 
 impl Outcome {
@@ -144,6 +152,10 @@ pub struct Freshener {
     /// call grabs three seconds of directories and hands the rest back. One index, two jobs, and a
     /// process-wide environment variable cannot express both — hence a field.
     discovery_budget: Option<Duration>,
+    /// Asked between directory keys, per document, and per directory entry of the map walk — the
+    /// three points a pass can unwind having written nothing. `None` means a pass that cannot be
+    /// stopped, which is right for every face where nobody is waiting to shut down.
+    cancel: Option<Arc<AtomicBool>>,
     last_ms: AtomicU64,
 }
 
@@ -154,6 +166,7 @@ impl Freshener {
             state_base: state_base.to_path_buf(),
             lock_timeout: Duration::from_secs(3),
             discovery_budget: None,
+            cancel: None,
             last_ms: AtomicU64::new(0),
         }
     }
@@ -168,6 +181,13 @@ impl Freshener {
     /// [`Freshener::until_converged`] — for first collection; leave it alone for serving.
     pub fn with_discovery_budget(mut self, t: Duration) -> Self {
         self.discovery_budget = Some(t);
+        self
+    }
+
+    /// Give the pass a stop signal, checked at the three points it can unwind having written
+    /// nothing. Without one, a pass runs to completion and a shutdown waits it out.
+    pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
         self
     }
 
@@ -226,17 +246,23 @@ impl Freshener {
         self.last_ms
             .store(crate::trace::now_ms(), Ordering::Relaxed);
 
+        // The closure form is what makes each check point reachable from a test (one that trips on
+        // the Nth call); production hands it an atomic.
+        let flag = self.cancel.clone();
+        let check = flag.map(|f| move || f.load(Ordering::Relaxed));
         let outcome = match crate::index::store::freshen_blocking_reporting_at(
             &self.roots,
             &self.state_base,
             self.lock_timeout,
             self.discovery_budget,
+            check.as_ref().map(|c| c as &(dyn Fn() -> bool + Sync)),
         ) {
             Ok(crate::index::store::PassOutcome::Ran(stats)) => Outcome::Ran(stats),
             // `Fresh` carries no statistics of its own and owes the caller nothing, so it reads as
             // a pass that ran and moved nothing — the shape every current caller already handles.
             Ok(crate::index::store::PassOutcome::Fresh) => Outcome::Ran(IndexStats::default()),
             Ok(crate::index::store::PassOutcome::Contended) => Outcome::Contended,
+            Err(e) if crate::index::store::is_cancelled(&e) => Outcome::Cancelled,
             Err(e) => Outcome::Failed(format!("{e:#}")),
         };
 
