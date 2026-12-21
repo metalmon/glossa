@@ -844,6 +844,7 @@ impl GlossaServer {
 
             if tokio::time::Instant::now() >= next_pass_at {
                 let started = std::time::Instant::now();
+                self.freshen_now().await;
                 next_pass_at = tokio::time::Instant::now() + Self::next_interval(started.elapsed());
             }
 
@@ -4316,6 +4317,54 @@ mod tests {
 
     /// The interval is the corpus's own cost times a constant, so the SHARE of wall time spent
     /// asking "did anything change" is what stays fixed — 2% — rather than a period someone picked.
+    /// The loop actually RUNS a pass.
+    ///
+    /// This exists because it did not, for one commit: removing the per-handler
+    /// `self.freshen_now().await` by text substitution also matched inside the loop's own, more
+    /// deeply indented call, and nothing caught it -- the code compiled, every other test passed,
+    /// and the handlers had just stopped freshening themselves. A loop whose body silently does
+    /// nothing is the worst shape this change can take, because the symptom is "search is fast and
+    /// wrong".
+    ///
+    /// Asserted through `index_warm`, which only a COMPLETED pass sets, so it cannot pass on a loop
+    /// that merely spins.
+    #[tokio::test]
+    async fn the_loop_runs_a_pass() {
+        let corpus = tempfile::tempdir().unwrap();
+        std::fs::write(
+            corpus.path().join("a.md"),
+            b"# A
+alpha
+",
+        )
+        .unwrap();
+        let srv = GlossaServer::new_for_test(
+            corpus.path().to_path_buf(),
+            Profile::Reader,
+            false,
+            ServerFlags::default(),
+        );
+        assert!(
+            !srv.index_warm.load(Ordering::Relaxed),
+            "precondition: nothing has indexed yet"
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(srv.clone().maintenance_loop(cancel.clone()));
+        // The first tick is immediate; the poll interval is 1 s, so this is a generous bound.
+        for _ in 0..100 {
+            if srv.index_warm.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        cancel.cancel();
+        let _ = task.await;
+        assert!(
+            srv.index_warm.load(Ordering::Relaxed),
+            "the loop must run a pass to completion — on a Reader profile too, which is the              instance that has nothing else to freshen it"
+        );
+    }
+
     #[test]
     fn the_interval_holds_the_duty_share_across_three_orders_of_magnitude() {
         // pass / (pass + interval) == 2%, i.e. interval == pass * 49.
