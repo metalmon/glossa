@@ -1428,12 +1428,6 @@ pub fn file_sig(path: &Path) -> anyhow::Result<FileSig> {
     })
 }
 
-/// Test-only fault-injection seam for the two read primitives `index_file_into` uses: `file_sig`
-/// (stat) and `extract_file`'s body read. Separate STAT/READ maps so arming one does not trip the
-/// other within a single `index_file_into` call (which stats then reads). This is the single
-/// injection mechanism reused by the network-read-resilience test suite — no other seam is
-/// introduced anywhere else.
-#[cfg(test)]
 /// Returned when a pass unwound because its caller asked it to stop.
 ///
 /// A distinct type rather than a string so the boundary can tell it from a real failure: an
@@ -1474,6 +1468,12 @@ fn cancelled(c: CancelCheck<'_>) -> bool {
     c.is_some_and(|f| f())
 }
 
+/// Test-only fault-injection seam for the two read primitives `index_file_into` uses: `file_sig`
+/// (stat) and `extract_file`'s body read. Separate STAT/READ maps so arming one does not trip the
+/// other within a single `index_file_into` call (which stats then reads). This is the single
+/// injection mechanism reused by the network-read-resilience test suite — no other seam is
+/// introduced anywhere else.
+#[cfg(test)]
 pub(crate) mod read_fault {
     use std::cell::RefCell;
     use std::collections::HashMap;
