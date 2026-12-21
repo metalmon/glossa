@@ -4194,6 +4194,26 @@ mod incremental_tests {
         use crate::root::Root;
         let a = tempfile::tempdir().unwrap();
         std::fs::write(a.path().join("seed.md"), "body").unwrap();
+    /// The dirsig a pass writes must be derived from the map the CALLER diffed against, not from a
+    /// second map read after the writes.
+    ///
+    /// `reindex_dirs_at_locked` took `_cur_map` and ignored it, re-reading `dir_mtime_map_at` at the
+    /// end instead. Nothing the pass itself writes can move a key in that map -- `collect_dir_mtimes`
+    /// excludes `.glossa` -- so the second read can differ from the first in exactly one way: a
+    /// directory changed EXTERNALLY while the pass was running. Settling at that newer value is a
+    /// correctness loss, because such a directory is not in `indexed` and so is never held
+    /// (`unsettled_dirs_at` and the mid-copy hold both key off the indexed file's mtime): it settles
+    /// at its new mtime with the new content unindexed, and stays invisible until something else
+    /// moves it. Using the pre-pass map is strictly conservative -- the directory then keeps a value
+    /// that no longer matches the disk, and the next pass re-diffs it.
+    ///
+    /// Asserted by handing the function a map whose value for a settled dir is deliberately not the
+    /// one on disk: with the pre-pass map honoured, that value is what lands in the dirsig.
+    #[test]
+    fn the_dirsig_comes_from_the_map_the_caller_diffed_against() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("doc.md"), "body").unwrap();
         let state = tempfile::tempdir().unwrap();
         let roots = [Root {
             label: String::new(),
@@ -4227,6 +4247,38 @@ mod incremental_tests {
             ),
             other => panic!("expected a pass that indexes `late.md`, got {other:?}"),
         }
+        // A map that differs from the disk by one sentinel value, standing in for "what the caller
+        // diffed against before anything moved".
+        let mut caller_map = dir_mtime_map_at(&roots, state.path()).unwrap();
+        let root_key = caller_map
+            .keys()
+            .find(|k| k.starts_with("c:"))
+            .expect("a corpus dir key")
+            .clone();
+        const SENTINEL: u128 = 424242;
+        caller_map.insert(root_key.clone(), SENTINEL);
+
+        let _lock = crate::index::lock::try_index_lock(state.path()).expect("lock is free");
+        reindex_dirs_at_locked(
+            &roots,
+            state.path(),
+            &caller_map,
+            &[],
+            &[],
+            &[],
+            false,
+            None,
+            0,
+        )
+        .unwrap();
+        drop(_lock);
+
+        let written = read_dirsig(state.path()).expect("a dirsig was written");
+        assert_eq!(
+            written.get(&root_key),
+            Some(&SENTINEL),
+            "the dirsig must carry the caller's map, not a map re-read after the writes"
+        );
     }
 
     #[test]
