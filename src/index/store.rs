@@ -1432,6 +1432,12 @@ pub fn file_sig(path: &Path) -> anyhow::Result<FileSig> {
 /// unwinding pass must NOT be reported as "passes are failing", which is a diagnosis an operator
 /// acts on and a flag that does not clear itself. Carried through `anyhow` and recognised by
 /// `downcast_ref`, so no signature has to change its error type.
+///
+/// **What "wrote nothing" covers, exactly:** the tantivy index, the manifest and the dirsig are
+/// untouched, so the corpus state a later pass diffs against is exactly what it was. The GRAPH is
+/// the exception -- auto nodes and edges are written per document under SQLite autocommit before
+/// the index commit -- and it self-heals on the next pass. See the cancellation check in the
+/// extraction loop for why that is not fixed here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
 
@@ -3583,8 +3589,18 @@ pub fn reindex_dirs_at_locked(
         // Per document, and strictly BEFORE `writer.commit()` below. After the commit the pass has
         // begun its write sequence (commit, manifest, dirsig) and must finish it: abandoning
         // between those steps leaves a document recorded as indexed while its directory settles at
-        // a fresh mtime, i.e. invisible until something else moves it. This is the last place an
-        // unwind is free.
+        // a fresh mtime, i.e. invisible until something else moves it.
+        //
+        // "Free" with ONE exception, named because a review flagged it and because the claim
+        // "writes nothing" is otherwise too strong: `index_file_into` deletes and rebuilds a
+        // document's auto nodes and edges in SQLite under autocommit, per document, before the
+        // tantivy commit. So an unwind here leaves the graph rows of every document processed so
+        // far rebuilt, and the in-flight one possibly deleted without its replacement. It
+        // SELF-HEALS -- the manifest rolls back with the index, so the next pass re-extracts those
+        // documents and rebuilds their rows -- but in the window between a shutdown and the next
+        // pass, `related`/`neighbors` can answer with less than the index holds. Making the graph
+        // part of the same unwind means holding one SQLite write transaction across the whole
+        // extraction, which is a different change with its own cost; it is not smuggled in here.
         if cancelled(cancel) {
             return Err(Cancelled.into());
         }
@@ -4348,6 +4364,7 @@ mod incremental_tests {
         }];
         index_dir_at(&roots, state.path(), true).unwrap();
         let before = read_dirsig(state.path()).expect("seeded dirsig");
+        let seeded_files = Manifest::load(state.path()).files;
 
         // Something for a pass to actually do, so the extraction loop is reachable.
         std::fs::write(a.path().join("three.md"), "gamma").unwrap();
@@ -4373,6 +4390,15 @@ mod incremental_tests {
                         read_dirsig(state.path()).as_ref(),
                         Some(&before),
                         "n={n}: a cancelled pass must leave the dirsig exactly as it found it"
+                    );
+                    // The dirsig alone is not the whole claim: the manifest is what a later pass
+                    // diffs file signatures against, so a cancelled pass that advanced it would
+                    // make the unwritten document look indexed. Flagged on review as the place the
+                    // claim needed pinning rather than asserting.
+                    assert_eq!(
+                        Manifest::load(state.path()).files,
+                        seeded_files,
+                        "n={n}: a cancelled pass must not advance the manifest either"
                     );
                 }
                 // Past the last check point the pass simply finishes; nothing more to prove.
