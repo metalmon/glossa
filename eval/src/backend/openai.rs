@@ -518,7 +518,9 @@ pub(crate) fn reader_tool_context(
         no_source_file: true,
         no_image,
         features: FeatureSet {
-            graph: true,
+            // Not a hardcoded `true`: `cfg!` here would ask about EVAL's features, not glossa's,
+            // and a constant would be right only until someone builds glossa without the graph.
+            graph: glossa::HAS_GRAPH,
             ..FeatureSet::default()
         },
     }

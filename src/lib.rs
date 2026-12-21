@@ -82,6 +82,14 @@ pub mod tls;
 /// could not tell them apart, so a DirectML build could silently replace a CUDA one and downgrade
 /// GPU inference with nothing in the output to show it. Runtime EP selection still belongs to
 /// `kbx nli check`; this reports what was COMPILED IN.
+/// Whether THIS build of glossa carries the reasoning graph.
+///
+/// A downstream crate cannot answer this with `cfg!(feature = "graph")` — that asks about its own
+/// features, not ours — so it has to be exported. Without it a dependent hardcodes `true` and is
+/// right only until someone sets `default-features = false` on glossa, at which point the constant
+/// becomes a silent lie about the tool surface it builds.
+pub const HAS_GRAPH: bool = cfg!(feature = "graph");
+
 pub fn version() -> &'static str {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     V.get_or_init(|| format!("{} (nli engine: {})", env!("CARGO_PKG_VERSION"), engine()))
