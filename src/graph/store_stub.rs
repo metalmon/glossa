@@ -418,16 +418,26 @@ mod tests {
         assert!(g.ppr_transition().is_err());
     }
 
-    /// Review Focus 2: `GraphHandle::open_at` pre-warms the CSR via `graph.csr()?`, so in this
-    /// build it fails loudly instead of handing back a handle that would answer emptily.
+    /// `csr()` failing loudly must NOT propagate into `GraphHandle::open_at`: the handle is the
+    /// shared snapshot behind `search`/`read`/`grep`/…, so a `?` on the CSR pre-warm turned an
+    /// absent graph into a broken server (`-32603 "this build has no graph store"` from tools the
+    /// build still advertised). The handle opens here, and its lexical half actually works.
     #[test]
-    fn graph_handle_open_at_errs_without_a_graph_store() {
+    fn graph_handle_open_at_works_without_a_graph_store() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), b"# A\nalpha lexical body\n").unwrap();
+        crate::index::store::index_dir(dir.path(), false).unwrap();
         let roots = [crate::root::Root {
             label: String::new(),
             path: dir.path().into(),
         }];
-        assert!(crate::graph::handle::GraphHandle::open_at(&roots, dir.path()).is_err());
+        let h = crate::graph::handle::GraphHandle::open_at(&roots, dir.path())
+            .expect("an absent graph store must not break the shared retrieval snapshot");
+        assert!(h.csr.is_none(), "nothing to pre-warm in a graph-less build");
+        assert!(
+            !h.idx().search("alpha", 10).unwrap().is_empty(),
+            "the handle still serves real lexical results"
+        );
     }
 
     /// Review Focus 3: indexing itself does not depend on the graph — `index_dir`'s document-index

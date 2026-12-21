@@ -3583,7 +3583,14 @@ mod kb_docs_cli_drift_tests {
         );
     }
 
+    // The docs describe the DEFAULT build, whose CLI is a strict superset of every other one: with
+    // `graph` off, `kb graph …` / `kb ontology …` and their whole subtrees (`prune`, `heal`, `show`,
+    // …) are gone from `Cli::command()`, so every CORRECT doc line naming one reads as drift. The
+    // guard only means something where the surface is complete, and CI runs it over the same docs
+    // in the default and all-features rows — a doc naming a nonexistent NON-graph subcommand is
+    // caught there identically.
     #[test]
+    #[cfg(feature = "graph")]
     fn docs_do_not_claim_a_kb_flag_or_subcommand_that_does_not_exist() {
         let (flags, subs) = collect_command_tree(Cli::command());
         assert!(

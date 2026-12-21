@@ -437,17 +437,22 @@ type = \"boolean\"\n";
 
         // (a2) a NO-ARG tool (index → Parameters<Empty>) must also carry `properties` — LM Studio
         // rejects a tool schema without it. Guarded at the source (Empty's schema) AND here.
-        let index_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(config_dir.join("tools").join("index.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            index_json
-                .get("properties")
-                .map(|p| p.is_object())
-                .unwrap_or(false),
-            "index.json (no-arg tool) missing object 'properties'"
-        );
+        // `index` carries `Gate::Graph`, so a graph-less build never dumps it; (a) above already
+        // covers the with-args shape in every build.
+        #[cfg(feature = "graph")]
+        {
+            let index_json: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(config_dir.join("tools").join("index.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                index_json
+                    .get("properties")
+                    .map(|p| p.is_object())
+                    .unwrap_or(false),
+                "index.json (no-arg tool) missing object 'properties'"
+            );
+        }
 
         // (b) GENERATED-TOOLS region contains [tools.search] + correct parameters path
         let toml_out = std::fs::read_to_string(config_dir.join("tensorzero.toml")).unwrap();
