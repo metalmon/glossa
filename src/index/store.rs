@@ -3404,10 +3404,12 @@ fn hold_back_empty_mount_roots(
     }
 }
 
-/// Back-compat delegate: single empty-label root, `state_base = dir`. The dir-key diff params
-/// (`cur_map`/`changed`/`added`/`removed`/`notes_touched`) that drove the old scoped depth-1
-/// per-dir rescan are no longer consulted by `reindex_dirs_at_locked` (see its doc) — kept only so
-/// existing callers (the freshen entry points, and their tests) keep compiling unchanged.
+/// Back-compat delegate: single empty-label root, `state_base = dir`.
+///
+/// `cur_map` IS consulted: `reindex_dirs_at_locked` settles its dirsig from it (see its doc), so
+/// pass the map you diffed `changed`/`added`/`removed` against — an empty one would be written as
+/// the dirsig and cost a full re-walk next pass. `changed`/`added`/`removed` drive the scoped
+/// rescan; `notes_touched` is the one slot still kept only so existing callers keep compiling.
 pub fn reindex_dirs_locked(
     dir: &Path,
     cur_map: &BTreeMap<String, u128>,
@@ -3447,13 +3449,15 @@ pub fn reindex_dirs_locked(
 /// defeat the point of the dir-mtime gate; the scoped rescan keeps the freshen pass sublinear in the
 /// common case (a handful of dirs touched) while still converging to full correctness (see
 /// `scan_scoped_delta_at`'s doc for the exact fallback rules).
-// Scoped-freshen signature mirrors `reindex_dirs_locked` (incl. the reserved `_cur_map` /
-// `_notes_touched` slots); bundling into a params struct is churn for no readability gain.
+// Scoped-freshen signature mirrors `reindex_dirs_locked` (incl. the reserved `_notes_touched`
+// slot); bundling into a params struct is churn for no readability gain. `cur_map` is NOT reserved
+// any more -- it is the map this pass settles its dirsig from, so a caller that passes a map
+// unrelated to what it diffed against will persist that map as the dirsig.
 #[allow(clippy::too_many_arguments)]
 pub fn reindex_dirs_at_locked(
     roots: &[crate::root::Root],
     state_base: &Path,
-    _cur_map: &BTreeMap<String, u128>,
+    cur_map: &BTreeMap<String, u128>,
     changed: &[String],
     added: &[String],
     removed: &[String],
@@ -3631,7 +3635,16 @@ pub fn reindex_dirs_at_locked(
     // Advance dirsig, but hold back any dir whose file changed under us (still being written): the
     // lock is held, so the on-disk dirsig is still the value we diffed against (`stored`).
     let stored = read_dirsig(state_base).unwrap_or_default();
-    let cur = dir_mtime_map_at(roots, state_base).unwrap_or_default();
+    // The map the CALLER diffed against, not a second one read after the writes. Nothing this pass
+    // writes can move a key in it (`collect_dir_mtimes` excludes `.glossa`), so a fresh read could
+    // differ in exactly one way: a directory changed EXTERNALLY while the pass ran. Settling at
+    // that newer value loses the change -- such a directory is not in `indexed`, so neither
+    // `unsettled_dirs_at` nor the mid-copy hold below can hold it, and it would settle at its new
+    // mtime with the new content unindexed. Using the pre-pass map is strictly conservative: the
+    // directory keeps a value that no longer matches the disk, and the next pass re-diffs it.
+    // It also removes the `unwrap_or_default()` that used to sit here, where a failed read became
+    // an EMPTY map and wiped the dirsig -- a full re-walk of every directory on the next pass.
+    let cur = cur_map;
     let mut unsettled = unsettled_dirs_at(&idx.roots, &indexed, &delta.abs_paths);
     unsettled.extend(unsettled_extra); // spec R-B3: reverted-sig / transient-stat dirs must re-scan
                                        // Also hold back a dir whose file we just indexed was written within the last few seconds: it
@@ -3649,11 +3662,11 @@ pub fn reindex_dirs_at_locked(
     hold_back_empty_mount_roots(
         &idx.roots,
         &delta.empty_mount_roots,
-        &cur,
+        cur,
         &stored,
         &mut unsettled,
     );
-    write_dirsig(state_base, &settled_dirsig(&cur, &stored, &unsettled));
+    write_dirsig(state_base, &settled_dirsig(cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     Ok(stats)
 }
@@ -4227,6 +4240,93 @@ mod incremental_tests {
             ),
             other => panic!("expected a pass that indexes `late.md`, got {other:?}"),
         }
+    }
+
+    /// The dirsig a pass writes must be derived from the map the CALLER diffed against, not from a
+    /// second map read after the writes.
+    ///
+    /// `reindex_dirs_at_locked` took `_cur_map` and ignored it, re-reading `dir_mtime_map_at` at the
+    /// end instead. Nothing the pass itself writes can move a key in that map -- `collect_dir_mtimes`
+    /// excludes `.glossa` -- so the second read can differ from the first in exactly one way: a
+    /// directory changed EXTERNALLY while the pass was running. Settling at that newer value is a
+    /// correctness loss, because such a directory is not in `indexed` and so is never held
+    /// (`unsettled_dirs_at` and the mid-copy hold both key off the indexed file's mtime): it settles
+    /// at its new mtime with the new content unindexed, and stays invisible until something else
+    /// moves it. Using the pre-pass map is strictly conservative -- the directory then keeps a value
+    /// that no longer matches the disk, and the next pass re-diffs it.
+    ///
+    /// Asserted by handing the function a map whose value for a settled dir is deliberately not the
+    /// one on disk: with the pre-pass map honoured, that value is what lands in the dirsig.
+    #[test]
+    fn the_dirsig_comes_from_the_map_the_caller_diffed_against() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("doc.md"), "body").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+
+        // The ADD moves the directory mtime, which is what makes the raw write harmful.
+        std::fs::write(a.path().join("late.md"), "late body").unwrap();
+        let abs = abs_root(a.path()).join("late.md");
+        read_fault::arm_stat(&abs, 1, std::io::ErrorKind::TimedOut, None);
+        let stats = index_dir_at(&roots, state.path(), false).unwrap();
+        read_fault::clear();
+        assert_eq!(
+            stats.added, 0,
+            "precondition: the stat failure means this pass indexed nothing"
+        );
+
+        // With the dir held back, the next pass must still see `late.md`.
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            Some(std::time::Duration::from_secs(60)),
+        )
+        .unwrap();
+        match out {
+            PassOutcome::Ran(s) => assert_eq!(
+                s.added, 1,
+                "the file the stat failure skipped must be indexed by the next pass"
+            ),
+            other => panic!("expected a pass that indexes `late.md`, got {other:?}"),
+        }
+        // A map that differs from the disk by one sentinel value, standing in for "what the caller
+        // diffed against before anything moved".
+        let mut caller_map = dir_mtime_map_at(&roots, state.path()).unwrap();
+        let root_key = caller_map
+            .keys()
+            .find(|k| k.starts_with("c:"))
+            .expect("a corpus dir key")
+            .clone();
+        const SENTINEL: u128 = 424242;
+        caller_map.insert(root_key.clone(), SENTINEL);
+
+        let _lock = crate::index::lock::try_index_lock(state.path()).expect("lock is free");
+        reindex_dirs_at_locked(
+            &roots,
+            state.path(),
+            &caller_map,
+            &[],
+            &[],
+            &[],
+            false,
+            None,
+            0,
+        )
+        .unwrap();
+        drop(_lock);
+
+        let written = read_dirsig(state.path()).expect("a dirsig was written");
+        assert_eq!(
+            written.get(&root_key),
+            Some(&SENTINEL),
+            "the dirsig must carry the caller's map, not a map re-read after the writes"
+        );
     }
 
     #[test]
