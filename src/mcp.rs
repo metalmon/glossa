@@ -76,6 +76,10 @@ pub struct GlossaServer {
     /// Set true once the FIRST freshen completes; surfaced as `glossa_index_warm` and consumed by
     /// ops docs (queries may return empty until then).
     index_warm: Arc<AtomicBool>,
+    /// Raised when the process is shutting down, so an in-flight pass unwinds instead of being
+    /// waited out or killed. Lives on the server rather than in the loop because the `Freshener`
+    /// that reads it is built with the server, and because SIGHUP's pass gets the same courtesy.
+    stop: Arc<AtomicBool>,
     /// Why the last freshen pass did not complete, when it did not — `Contended` or `Failed`.
     ///
     /// Exists because `index_warm` alone cannot tell "no pass has completed YET" from "passes keep
@@ -285,10 +289,25 @@ impl GlossaServer {
             crate::trace::TraceLog::disabled()
         };
         // Built before the literal moves `roots`/`state_base` into their fields.
-        let freshener = Arc::new(crate::index::freshen::Freshener::new(
-            roots.clone(),
-            &state_base,
-        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        // Three deliberate departures from the serving defaults, now that nobody waits on a pass:
+        // - `until_converged`: the 3 s discovery budget exists to bound SERVING latency. Here it
+        //   would only stop discovery short of the corpus, so a new file would surface after
+        //   however many ticks discovery needs to reach its directory rather than after one.
+        // - a lock timeout of zero: a serving call waits 3 s because it has one chance; the loop has
+        //   a next tick, so waiting buys nothing and costs 3 s per tick against a peer that holds
+        //   the lock for minutes. A contended tick is then one failed `try_lock`.
+        // - the stop flag, so shutdown unwinds an in-flight pass instead of waiting it out.
+        // SIGHUP shares all three, because it shares this `Freshener`. For the zero wait that is a
+        // visible change -- "forcing a freshen" now answers "busy" at once instead of after 3 s --
+        // and it is the better answer: against a peer holding the lock for minutes the wait failed
+        // too, and the operator can press again.
+        let freshener = Arc::new(
+            crate::index::freshen::Freshener::new(roots.clone(), &state_base)
+                .until_converged()
+                .with_lock_timeout(std::time::Duration::ZERO)
+                .with_cancel(stop.clone()),
+        );
         Self {
             roots,
             state_base,
@@ -302,6 +321,7 @@ impl GlossaServer {
             permanent_skips_total: Arc::new(AtomicU64::new(0)),
             empty_mount_holds: Arc::new(AtomicU64::new(0)),
             index_warm: Arc::new(AtomicBool::new(false)),
+            stop: stop.clone(),
             last_pass_failure: Arc::new(Mutex::new(None)),
             freshener,
             no_image: flags.no_image,
@@ -795,10 +815,44 @@ impl GlossaServer {
     pub async fn maintenance_loop(self, cancel: tokio_util::sync::CancellationToken) {
         const DEBOUNCE_MS: u64 = 5_000;
         const POLL_MS: u64 = 1_000;
+        // Freshness runs on EVERY profile; the heavy `generalize` only on an indexer. That split is
+        // what `main.rs` used to express by not spawning this loop at all for a Reader -- which
+        // would have left a Reader permanently stale once the per-call pass went away, since the
+        // per-call pass was the ONLY thing keeping one current. The gate belongs here, over the
+        // half it actually describes.
+        let generalize_here = self.profile != Profile::Reader;
+        // First pass immediately: the startup `freshen_now` spawns this replaces were exactly that
+        // tick, and waiting an interval before the first one would serve an empty index for minutes.
+        let mut next_pass_at = tokio::time::Instant::now();
+        // The token cannot interrupt `freshen_now().await` -- `select!` only chooses between
+        // branches, and the pass is inside one. So translate the token into the flag the pass
+        // itself checks: shutdown then unwinds the pass, `freshen_now` returns, and the loop's own
+        // `select!` sees the token on its next turn and breaks.
+        {
+            let stop = self.stop.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                stop.store(true, Ordering::Relaxed);
+            });
+        }
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_millis(POLL_MS)) => {}
+            }
+
+            if tokio::time::Instant::now() >= next_pass_at {
+                let started = std::time::Instant::now();
+                next_pass_at = tokio::time::Instant::now() + Self::next_interval(started.elapsed());
+            }
+
+            // `generalize` AFTER the pass, in the same sequential loop, so it reads an index the
+            // pass has finished with rather than one being rewritten -- and so the debounce below
+            // is correct by construction, because the `last_change` stamp it waits on comes from
+            // the pass above rather than from a race with it.
+            if !generalize_here {
+                continue;
             }
             if !Self::maintenance_due(
                 self.dirty.load(Ordering::Relaxed),
@@ -813,6 +867,28 @@ impl GlossaServer {
             let me = self.clone();
             let _ = tokio::task::spawn_blocking(move || me.run_generalize()).await;
         }
+    }
+
+    /// How long to wait before the next freshness pass, from what the last one COST.
+    ///
+    /// A fixed period cannot be right for both a 200-document folder and a 62,313-directory share,
+    /// and picking one means picking it wrong for one of them. What is constant across both is the
+    /// share of wall time worth spending to ask "did anything change", so that share is the knob:
+    /// `pass x (100/duty - 1)` makes `pass / (pass + interval)` equal the duty exactly.
+    ///
+    /// Floor and ceiling because neither end extrapolates: a millisecond-cheap corpus would
+    /// otherwise be swept continuously, and a corpus whose pass takes many minutes would drift past
+    /// any useful lag. The floor also keeps the derived interval clear of the process-wide
+    /// `min_rescan_ms` (2 s), whose window `freshen` re-checks internally and which would otherwise
+    /// silently swallow passes.
+    ///
+    /// Pure so it is unit-testable without a clock, the same reason `maintenance_due` is.
+    fn next_interval(last_pass: Duration) -> Duration {
+        const DUTY_PCT: u32 = 2;
+        const FLOOR: Duration = Duration::from_secs(60);
+        const CEILING: Duration = Duration::from_secs(3600);
+        let factor = u32::from(100 / DUTY_PCT - 1);
+        last_pass.saturating_mul(factor).clamp(FLOOR, CEILING)
     }
 
     /// Test convenience: the pre-split single-root shape — one co-located root that is both the sole
@@ -1389,7 +1465,6 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let h = self.handle().map_err(internal)?;
         let key = format!("search:{a:?}");
         let glossa_dir = self.state_base.join(".glossa");
@@ -1441,7 +1516,6 @@ impl GlossaServer {
         description = "Read material by reference. Usually a document chunk: pass the copy-ready `path#n` token exactly as a search/grep/read result showed it (or `path` plus chunk number `n` separately; for PDFs `n` is the page). It returns the chunk's WHOLE text — for a large chunk that is a lot, and a table in its middle is easy to under-read; when you only need a value or its table, `grep` that value with `context` and read just the window instead. If a PDF table page is hard to read as text, call read again with `page_image: true` to return a 200 DPI JPEG instead (requires the server started with --vision). Returns the full text plus prev/next chunk references, also `path#n`; if `n` is out of range the reply states the valid range. That same `path#n` token is what a node's `source_path` takes to ground it — an ungrounded query-side node should OMIT `source_path` entirely. You may ALSO pass a graph NODE id (e.g. a Resolution id like `res:4506ffa9` from a `glossary` line) as `path` on its own — it returns that node plus every evidence chunk it and its 1-hop chain MENTION, each labelled with where it came from. The `#n` after a document path is a page number (PDF) or a heading from a search/grep result; a node handle goes in `path` by itself rather than appended after a `#`. If you do append a node handle to a document path, read still resolves it to that node's grounded chunk."
     )]
     async fn read(&self, Parameters(a): Parameters<ReadArgs>) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         self.lazy_reindex_if_changed(&a.path);
         let h = self.handle().map_err(internal)?;
         let page_image = !self.no_image && a.page_image.unwrap_or(false);
@@ -1542,7 +1616,6 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<SourceFileArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         self.lazy_reindex_if_changed(&a.path);
         let h = self.handle().map_err(internal)?;
         let max = a
@@ -1567,7 +1640,6 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<GlossaryArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let h = self.handle().map_err(internal)?;
         let spec = crate::tools::ChainSpec::from_ontology(&self.ontology());
         let stale = crate::tools::StaleChecker::new(self.roots.clone());
@@ -1602,7 +1674,6 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<RelatedArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let h = self.handle().map_err(internal)?;
         let stale = crate::tools::StaleChecker::new(self.roots.clone());
         let key = format!("related:{a:?}");
@@ -1629,7 +1700,6 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<NeighborsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let h = self.handle().map_err(internal)?;
         let direction = a.direction.as_deref().unwrap_or("both");
         let stale = crate::tools::StaleChecker::new(self.roots.clone());
@@ -1660,7 +1730,6 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<ReachArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let h = self.handle().map_err(internal)?;
         let ont = self.ontology();
         let key = format!("reach:{a:?}");
@@ -1928,7 +1997,6 @@ impl GlossaServer {
         Parameters(a): Parameters<GraphUpsertArgs>,
     ) -> Result<CallToolResult, McpError> {
         crate::audit::security_event("write", "tool_invoke", "invoked", "-", "graph_upsert");
-        self.freshen_now().await;
         let idx = crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
             .map_err(internal)?;
         let g = GraphStore::open(&self.state_base).map_err(internal)?;
@@ -1963,7 +2031,6 @@ impl GlossaServer {
         Parameters(a): Parameters<GraphDeleteArgs>,
     ) -> Result<CallToolResult, McpError> {
         crate::audit::security_event("write", "tool_invoke", "invoked", "-", "graph_delete");
-        self.freshen_now().await;
         let idx = crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
             .map_err(internal)?;
         let g = GraphStore::open(&self.state_base).map_err(internal)?;
@@ -2197,7 +2264,6 @@ impl GlossaServer {
         description = "Find an exact string in the text — a code, identifier, parameter name, or a value (e.g. `maxTsdr`, `M6`, `250`). ripgrep regex supported; smart-case. Use it whenever you know a precise token to locate (beats keyword `search`; for fuzzy/conceptual lookup use `search`). TO READ A TABLE, grep one of its values with `context` set to ~20-40: the reply then carries that many lines around each hit — a focused window onto the table — so you get the whole column in one call without reading the entire chunk. Returns a `path#n` heading per chunk, then that chunk's lines — `: line` for a match, `- line` for a context line; the heading is the citation to copy, and runs of blank context lines collapse to one. Reach for `read(path#n)` only when you actually need a whole chunk, not to locate a value; that same `path#n` token is what a node's `source_path` takes to ground it. `.` STOPS AT THE END OF A LINE, so `A.*B` matches only within one line — a chunk is a whole page or section, so two things you want are usually on different lines: pass `multiline: true` to match across them. Other flags mirror ripgrep: -i/-F/-w, -o only-matching, -n line-number, -c count, -m max-count, -U multiline."
     )]
     async fn grep(&self, Parameters(a): Parameters<GrepArgs>) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let idx = crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
             .map_err(internal)?;
         let opts = crate::grep::GrepOpts {
@@ -2235,7 +2301,6 @@ impl GlossaServer {
         description = "List knowledge-base documents whose path matches a ripgrep `-g` glob (e.g. `*` or `**/*` for all documents, or `*<name-fragment>*` to find a file by name). Returns one `path  (N chunks)` per line — use it to discover what documents exist or find a file by name, then `read(path, n)` or scope a `search`/`grep` to it. N is the document's last page/section number; every page 1..N is addressable (blank pages return empty text)."
     )]
     async fn glob(&self, Parameters(a): Parameters<GlobArgs>) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let idx = crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
             .map_err(internal)?;
         Ok(text_result(crate::tools::glob(
@@ -2253,7 +2318,6 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<crate::fdq::Flags>,
     ) -> Result<CallToolResult, McpError> {
-        self.freshen_now().await;
         let idx = crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
             .map_err(internal)?;
         Ok(text_result(crate::tools::fd(
@@ -4256,6 +4320,45 @@ mod tests {
         assert!(
             !n.contains("still being built"),
             "must not also claim patience: {n}"
+        );
+    }
+
+    /// The interval is the corpus's own cost times a constant, so the SHARE of wall time spent
+    /// asking "did anything change" is what stays fixed — 2% — rather than a period someone picked.
+    #[test]
+    fn the_interval_holds_the_duty_share_across_three_orders_of_magnitude() {
+        // pass / (pass + interval) == 2%, i.e. interval == pass * 49.
+        for secs in [2u64, 10, 60] {
+            let pass = Duration::from_secs(secs);
+            let interval = GlossaServer::next_interval(pass);
+            let duty = pass.as_secs_f64() / (pass.as_secs_f64() + interval.as_secs_f64());
+            assert!(
+                (duty - 0.02).abs() < 0.001,
+                "pass {secs}s -> interval {interval:?}, duty {duty}"
+            );
+        }
+    }
+
+    /// Neither end extrapolates, so both are clamped — and the floor exists for a second reason
+    /// beyond "do not sweep a tiny corpus continuously": it keeps the derived interval clear of the
+    /// process-wide `min_rescan_ms` (2 s), whose window `freshen` re-checks internally and which
+    /// would otherwise swallow passes with nothing in the log to say so.
+    #[test]
+    fn the_interval_is_clamped_at_both_ends() {
+        assert_eq!(
+            GlossaServer::next_interval(Duration::from_millis(5)),
+            Duration::from_secs(60),
+            "a corpus whose pass is milliseconds lands on the floor"
+        );
+        assert_eq!(
+            GlossaServer::next_interval(Duration::from_secs(600)),
+            Duration::from_secs(3600),
+            "a corpus whose pass is ten minutes lands on the ceiling"
+        );
+        assert!(
+            GlossaServer::next_interval(Duration::from_millis(5))
+                > Duration::from_millis(crate::index::store::min_rescan_ms() * 2),
+            "the floor must clear the process-wide min-rescan window by a wide margin"
         );
     }
 
