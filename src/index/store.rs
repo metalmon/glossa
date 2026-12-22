@@ -3075,9 +3075,17 @@ pub fn index_one_file_locked_at(
     // there is no same-named `.del` for a retry to collide with (contrast `DocIndex::write_chunks`,
     // which reopens the writer per attempt).
     with_writer_retry(|| writer.commit())?;
-    let mut m = Manifest::load(state_base);
-    m.files.insert(rel.to_string(), sig);
-    m.save(state_base)?;
+    // Reuse the manifest loaded above rather than parsing the whole file a SECOND time for the same
+    // insert. Nothing in between can have changed it on disk: every production writer holds
+    // `index.lock` (`reindex_note_locked`, both pass saves, this function, and `write_note`'s
+    // signature sync), and that lock conflicts within one process as well as across processes, so
+    // no second writer can interleave. `resolve_reference_links` above takes `&manifest.files`
+    // read-only and writes to the GRAPH, not here.
+    //
+    // Worth more than it looks on a large corpus: the manifest is ~191 bytes per document (measured
+    // 2026-12-22), so at 100k documents that second parse was ~19 MB of `serde_json` for nothing,
+    // on the path a single edited file takes.
+    manifest.save(state_base)?;
     Ok(Some(sig))
 }
 
