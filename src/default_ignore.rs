@@ -156,7 +156,8 @@ mod tests {
     /// The whitelist says WHICH TYPES to index; it said nothing about WHERE, and `!*/` told the
     /// walk to descend into every directory. On a tree that carries build output that is most of
     /// the work: `node_modules`, `target` and `dist` are walked, stat-ed and (for the types the
-    /// whitelist re-includes — `.js`, `.json`, `.ts`) extracted and indexed, so the corpus is
+    /// whitelist re-included AT THE TIME — `.js`, `.json`, `.ts`, since removed, see this module's
+    /// own header) extracted and indexed, so the corpus is
     /// dominated by generated files nobody asked about. Asserted through the WALK rather than by
     /// searching the file's text, because the property that matters is gitignore precedence —
     /// a later rule beating the earlier `!*/` — not the presence of a line.

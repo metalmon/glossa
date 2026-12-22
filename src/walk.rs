@@ -116,13 +116,29 @@ pub(crate) fn state_ignored(
 
 /// Enumerate indexable files under `root` (gitignore-aware, skipping `.glossa` and OS/editor junk),
 /// calling `visit` for each file path.
+///
+/// Returns **how many FILES the type whitelist excluded** — the number that turns "indexed, nothing
+/// to find" into "every file in that folder was filtered", which is the difference between a user
+/// who adds supported documents and one who concludes the product is broken. Zero when `state` is
+/// `None`, which is a different thing entirely and is counted separately as
+/// [`crate::index::store::IndexStats::unfiltered_roots`]: no filtering ATTEMPTED must never read as
+/// nothing filtered.
+///
+/// Counted here rather than by a second walk because the whitelist is applied by the closure below,
+/// which is ours — the `ignore` crate never sees it. Accurate rather than merely cheap because the
+/// whitelist re-includes directories (`!*/`), so `filter_entry` never prunes a subtree under it and
+/// every excluded file is offered individually; a whitelist written without that line would hide
+/// files behind a pruned directory and undercount.
+///
+/// Returning it through the existing `Result` keeps all nine call sites compiling untouched: every
+/// one of them is in statement position, and `usize` is not `#[must_use]`.
 pub fn walk_files(
     root: &Path,
     glob: Option<&str>,
     respect_ignore: bool,
     state: Option<&ignore::gitignore::Gitignore>,
     visit: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     let matcher = match glob {
         Some(g) => Some(crate::glob::compile_glob(g)?),
         None => None,
@@ -133,12 +149,25 @@ pub fn walk_files(
     // patterns keep the corpus as their root — see `state_ignore`. Directories are offered to it
     // too (`is_dir`), which is what lets `!*/` keep the walk descending under a `*` rule.
     let state = state.cloned();
+    // Shared with the closure `filter_entry` takes by value, so the count survives the walk.
+    // `Arc<AtomicUsize>` rather than `Rc<Cell<_>>`: `WalkBuilder::filter_entry` demands
+    // `Send + Sync + 'static` because the crate also drives parallel walks.
+    let filtered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let filtered_in = std::sync::Arc::clone(&filtered);
     wb.filter_entry(move |e| {
         if e.file_name() == ".glossa" || is_junk_file(e.file_name()) {
             return false;
         }
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        !state_ignored(state.as_ref(), e.path(), is_dir)
+        if state_ignored(state.as_ref(), e.path(), is_dir) {
+            // FILES only: a directory the whitelist excludes is not a document anyone expected to
+            // find, and counting both would mix two different numbers into one.
+            if !is_dir {
+                filtered_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return false;
+        }
+        true
     });
     // `WalkBuilder` does not promise an order: it hands back `read_dir` order, which is the
     // filesystem's. On ext4 that is a hash layout that depends on the order the files were
@@ -177,7 +206,7 @@ pub fn walk_files(
             eprintln!("skip {}: {}", path.display(), e);
         }
     }
-    Ok(())
+    Ok(filtered.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Collect all chunks under `root` into a Vec (thin wrapper over the streaming pipeline; for `read`
