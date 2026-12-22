@@ -83,15 +83,22 @@ mod tests {
 /// its 1,250 characters — 77% — lived inside five content controls, and 94 of that corpus's 99
 /// .docx files carry them.
 ///
-/// **0.18 renders them**, measured: wrapping the fixture's whole body in one content control loses
-/// the entire document under 0.1.2 (0 of 7 words) and converts intact under 0.18. This predicate
-/// and the warning it drives are kept anyway, and deliberately: that measurement covers ONE flat
-/// control, while the customer document had five NESTED ones. The changelog claims nested support;
-/// nobody here has measured it. Retiring the warning asserts more than has been shown, so it waits
-/// for a measurement of the nested shape.
+/// **0.18 renders them, flat AND nested — both measured, and the warning is retired.** Wrapping the
+/// fixture's whole body in one content control loses the entire document under 0.1.2 (0 of 7 words)
+/// and converts intact under 0.18; the FIVE-DEEP nested shape — the one the customer document
+/// actually had, and the one a changelog claim is not evidence for — keeps >=90% of its words
+/// through the same instrument. The second measurement is what this comment used to say it was
+/// waiting for, so the `as_pdf` note no longer carries a content-control warning: saying "that text
+/// is MISSING" would now be false, and an agent that reads it avoids conversion for no reason.
 ///
-/// A missing or unreadable `word/document.xml` answers `false`: this decides whether to add a
-/// warning, and a file we cannot open is a problem the conversion itself will report.
+/// The predicate stays, with no caller inside the crate, for two reasons. It is the precondition of
+/// both fidelity tests — they must prove the rewrite inserted what they claim before measuring what
+/// happened to it — and it is a reasonable thing for an embedding host to ask of a document. If
+/// `rdocx` ever regresses here, those two tests fail, which is why they assert word coverage rather
+/// than "it converted".
+///
+/// A missing or unreadable `word/document.xml` answers `false`: a file we cannot open is a problem
+/// the conversion itself will report.
 pub fn has_content_controls(bytes: &[u8]) -> bool {
     let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
         return false;
@@ -248,13 +255,17 @@ mod sdt_tests {
         );
     }
 
-    /// Rewrite `word/document.xml` inside a REAL docx, wrapping its whole body in one content
-    /// control, and leave every other part byte-identical.
+    /// Rewrite `word/document.xml` inside a REAL docx, wrapping its whole body in `depth` NESTED
+    /// content controls, and leave every other part byte-identical.
     ///
     /// Injecting into a known-good package rather than hand-building one is the whole point: a
     /// minimal docx assembled here might fail to convert for reasons unrelated to `<w:sdt>`, and
     /// then a negative result would prove nothing. This way exactly one thing differs.
-    fn wrap_body_in_a_content_control(docx: &[u8]) -> Vec<u8> {
+    ///
+    /// `depth` exists because one flat control and five nested ones are different claims, and the
+    /// customer document that started this had FIVE nested. A changelog saying "nested supported"
+    /// is a claim; this is the instrument that settles it.
+    fn wrap_body_in_content_controls(docx: &[u8], depth: usize) -> Vec<u8> {
         use std::io::Read;
         let mut src = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
         let mut out = Vec::new();
@@ -275,14 +286,13 @@ mod sdt_tests {
                     let (open, close) = ("<w:body>", "</w:body>");
                     let a = xml.find(open).expect("a body") + open.len();
                     let b = xml.rfind(close).expect("a body end");
-                    let wrapped = format!(
-                        "{}{}<w:sdt><w:sdtPr/><w:sdtContent>{}</w:sdtContent></w:sdt>{}",
-                        &xml[..a],
-                        "",
-                        &xml[a..b],
-                        &xml[b..]
-                    );
-                    bytes = wrapped.into_bytes();
+                    let mut inner = xml[a..b].to_string();
+                    for _ in 0..depth {
+                        inner = format!(
+                            "<w:sdt><w:sdtPr/><w:sdtContent>{inner}</w:sdtContent></w:sdt>"
+                        );
+                    }
+                    bytes = format!("{}{inner}{}", &xml[..a], &xml[b..]).into_bytes();
                 }
                 z.start_file(name, opts).unwrap();
                 use std::io::Write;
@@ -309,7 +319,7 @@ mod sdt_tests {
             return;
         }
         let plain = std::fs::read(path).unwrap();
-        let wrapped = wrap_body_in_a_content_control(&plain);
+        let wrapped = wrap_body_in_content_controls(&plain, 1);
         assert!(
             has_content_controls(&wrapped),
             "precondition: the rewrite actually inserted a content control"
@@ -332,6 +342,49 @@ mod sdt_tests {
         assert!(
             kept * 10 >= source.len() * 9,
             "content control kept {kept}/{} words ({:.0}%); missing e.g. {lost:?}",
+            source.len(),
+            kept as f64 / source.len() as f64 * 100.0
+        );
+    }
+
+    /// The measurement `has_content_controls`'s own doc comment says is owed, and the one that
+    /// decides whether the `as_pdf` warning can be retired.
+    ///
+    /// The flat case is measured and passes; the customer document that started this had FIVE
+    /// NESTED controls, which is a different claim. `rdocx`'s changelog says nested is supported —
+    /// a changelog is a claim, not a measurement, and the warning was deliberately kept pending
+    /// this. Five levels, same word-coverage instrument, same fixture, so the only thing that
+    /// differs from the flat run is the nesting.
+    #[test]
+    fn the_converted_pdf_keeps_text_inside_nested_content_controls() {
+        let path = std::path::Path::new("tests/fixtures/sample.docx");
+        if !path.exists() {
+            return;
+        }
+        let plain = std::fs::read(path).unwrap();
+        let wrapped = wrap_body_in_content_controls(&plain, 5);
+        assert!(
+            has_content_controls(&wrapped),
+            "precondition: the rewrite actually inserted content controls"
+        );
+
+        let source = words_of(path);
+        let pdf = docx_to_pdf(&wrapped).expect("the nested-wrapped document still converts");
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf_path = tmp.path().join("nested.pdf");
+        std::fs::write(&pdf_path, &pdf).unwrap();
+        let rendered = flattened(&pdf_path);
+
+        let kept = source.iter().filter(|w| rendered.contains(*w)).count();
+        let lost: Vec<&str> = source
+            .iter()
+            .filter(|w| !rendered.contains(*w))
+            .map(|s| s.as_str())
+            .take(12)
+            .collect();
+        assert!(
+            kept * 10 >= source.len() * 9,
+            "five nested content controls kept {kept}/{} words ({:.0}%); missing e.g. {lost:?}",
             source.len(),
             kept as f64 / source.len() as f64 * 100.0
         );

@@ -36,10 +36,13 @@ pub struct SourceFileOut {
 /// is rejected — it backs evidence in possibly several documents, not one file. `n` is the cited
 /// page (1-based, PDF), used for provenance and for the over-cap page slice.
 ///
-/// `as_pdf` asks for a DOCX to be converted. It is OFF by default, and that default is the point:
-/// the converter (`rdocx`) does not implement `<w:sdt>`, so every content control's text is absent
-/// from the PDF — 77% of a real memo, in the case that prompted this. The author's own file always
-/// opens correctly; a conversion that quietly drops three quarters of it does not.
+/// `as_pdf` asks for a DOCX to be converted. It is OFF by default, and the default outlived the
+/// reason it was introduced for: `rdocx` 0.1.2 did not implement `<w:sdt>`, so every content
+/// control's text was absent from the PDF — 77% of a real memo, in the case that prompted this.
+/// **0.18 renders them, flat and nested, both measured** (`convert::docx_pdf`), so that reason is
+/// gone and the warning with it. Off stays off for a plainer one: the author's own file is what
+/// the author wrote, every client opens it, and a conversion re-lays the document out with its own
+/// pagination rather than Word's. Whoever asks for that accepts it.
 ///
 /// Delivery: the whole file when it is `<= max_bytes`; otherwise, for a page-scoped PDF, the cited
 /// page extracted as its own PDF (text preserved, no rasterization); otherwise a structured error
@@ -103,30 +106,29 @@ pub fn get_source_file(
         .to_lowercase();
     let page_note = n.map(|p| format!(" (cited page {p})")).unwrap_or_default();
 
-    // DOCX is converted only when asked. Clients do render .docx inconsistently, which is why
-    // this existed — but the converter drops `<w:sdt>` content wholesale, and a document missing
-    // three quarters of its text is worse than one that renders imperfectly. A conversion error
-    // is non-fatal: fall back to the original bytes with a note.
+    // DOCX is converted only when asked. Clients do render .docx inconsistently, which is why this
+    // exists; opt-in because the original is the file its author wrote and conversion re-lays it
+    // out with its own pagination. (It was opt-in for a sharper reason once -- 0.1.2 dropped
+    // `<w:sdt>` content wholesale, three quarters of one real memo -- and 0.18 fixed that, flat and
+    // nested, both measured.) A conversion error is non-fatal: fall back to the original bytes with
+    // a note.
     let mut convert_note: Option<String> = None;
     if ext == "docx" && as_pdf {
-        // `bytes` is replaced by the PDF on success; the detector needs the DOCX it came from.
-        let original = bytes.clone();
         match crate::convert::docx_pdf::docx_to_pdf(&bytes) {
             Ok(pdf) if (pdf.len() as u64) <= max_bytes => {
                 let stem = name.strip_suffix(".docx").unwrap_or(&name).to_string();
                 let pages = crate::convert::docx_pdf::pdf_page_count(&pdf)
                     .map(|p| format!("{p} pages"))
                     .unwrap_or_else(|| "the full document".to_string());
-                // The warning is earned, not boilerplate: it fires only for a document that
-                // actually uses content controls, because a note that always appears is one
-                // nobody reads. Measured: 94 of 99 .docx in one customer corpus carry them.
-                let lost = if crate::convert::docx_pdf::has_content_controls(&original) {
-                    " WARNING: this document uses Word content controls (`<w:sdt>`), which the converter does not render — that text is MISSING from the PDF. Omit as_pdf to get the complete original."
-                } else {
-                    ""
-                };
+                // The content-control warning that used to hang off this note is GONE, because the
+                // thing it warned about was fixed: `rdocx` 0.1.2 dropped everything inside a
+                // `<w:sdt>` (measured: 0 of 7 words on a wrapped fixture, and 77% of one real
+                // memo), and 0.18 renders them -- flat AND five-deep nested, both measured against
+                // the same fixture with the same instrument. Keeping a note that says "that text is
+                // MISSING" would now be telling the caller something false, which is worse than
+                // saying nothing: an agent reads it and avoids `as_pdf` for no reason.
                 convert_note = Some(format!(
-                    "{real} was converted to PDF for delivery (you asked for PDF). Returned: {stem}.pdf, {pages}.{lost}"
+                    "{real} was converted to PDF for delivery (you asked for PDF). Returned: {stem}.pdf, {pages}."
                 ));
                 bytes = pdf;
                 name = format!("{stem}.pdf");
@@ -225,14 +227,16 @@ mod tests {
     /// The default delivers the author's own file.
     ///
     /// It used to convert DOCX to PDF unasked, on the theory that clients render .docx
-    /// inconsistently. The theory held; the conversion did not. `rdocx` has no notion of
+    /// inconsistently. The theory held; the conversion did not. `rdocx` 0.1.2 had no notion of
     /// `<w:sdt>` — Word's content controls, a standard OOXML element since 2007 — so everything
-    /// inside one is silently absent from the PDF. Measured on a customer corpus: 77% of one
+    /// inside one was silently absent from the PDF. Measured on a customer corpus: 77% of one
     /// memo's text lived inside five content controls, and 94 of its 99 documents carry them.
     /// Losing three quarters of a document is worse than any rendering inconsistency, and the
-    /// loss is invisible — the PDF looks like a short document rather than a broken one.
+    /// loss was invisible — the PDF looked like a short document rather than a broken one.
     ///
-    /// So conversion is opt-in now. Whoever asks for it accepts it.
+    /// That specific loss is FIXED (0.18 renders content controls, flat and nested, both measured),
+    /// but this test is about the DEFAULT, not about the converter: the author's own file is what
+    /// gets delivered unless somebody asks otherwise. Conversion stays opt-in.
     #[test]
     fn a_docx_is_delivered_untouched_unless_pdf_is_asked_for() {
         let (_d, i) = docx_corpus();
