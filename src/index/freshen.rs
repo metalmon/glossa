@@ -88,11 +88,18 @@ impl ReaderSwap for crate::graph::handle::GraphHandle {
 ///
 /// [`GraphHandle`](crate::graph::handle::GraphHandle) already is this, plus a graph; a host that
 /// never opens the graph should not have to carry one to get a swappable reader, and until now it
-/// had to write the seam itself. Which is worse than it sounds: the obvious seam —
-/// `index.reload()` on the handle you already hold — does not work, because a commit made through
-/// freshen's own `Index` reaches an open reader only through tantivy's filesystem watcher, and that
-/// watcher is dead on the network folders this engine targets. The index has to be REOPENED. Both
-/// handles do exactly that and nothing else.
+/// had to write the seam itself, and get it right: what fails on the network folders this engine
+/// targets is RELYING ON THE WATCHER. Tantivy's default `ReloadPolicy::OnCommitWithDelay` picks up
+/// another `Index`'s commit through a filesystem watch, and that watch does not work there, so a
+/// handle that just waits never updates.
+///
+/// Note what is NOT true, because an earlier version of this comment said it and cost two revisions
+/// of a design that believed it: **`index.reload()` on the handle you already hold DOES see the
+/// commit.** It is `self.reader.reload()`
+/// ([`DocIndex::reload`](crate::index::store::DocIndex::reload)), a direct re-read of the committed
+/// metas — the watcher is only what would otherwise call it. These handles REOPEN instead for two
+/// other reasons: the reopen goes through the transient-FS retry path, and it propagates its error
+/// instead of swallowing it. Both matter on a flaky share; neither is "reload cannot see it".
 ///
 /// Cheap to read and safe to share: serving takes an `Arc` snapshot, a swap never blocks a reader.
 pub struct IndexHandle {
