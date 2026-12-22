@@ -480,13 +480,30 @@ impl RankedHit {
 
 impl DocIndex {
     pub fn write_chunks(&self, chunks: &[Chunk]) -> anyhow::Result<()> {
+        self.write_chunks_and_delete(chunks, &[])
+    }
+
+    /// Write `chunks` and drop `also_delete`'s paths in ONE commit.
+    ///
+    /// A batch that both reindexes and removes needs this: `write_chunks` deletes only the paths its
+    /// own chunks name, so calling it and then [`DocIndex::delete_path`] would be two writers and
+    /// two commits for one logical unit. Both of those are wrappers over this.
+    pub fn write_chunks_and_delete(
+        &self,
+        chunks: &[Chunk],
+        also_delete: &[String],
+    ) -> anyhow::Result<()> {
         // Delete existing docs for every distinct path so re-calling is idempotent.
         let mut distinct_paths: Vec<String> = chunks
             .iter()
             .map(|c| c.doc_path.to_string_lossy().to_string())
+            .chain(also_delete.iter().cloned())
             .collect();
         distinct_paths.sort();
         distinct_paths.dedup();
+        if distinct_paths.is_empty() {
+            return Ok(());
+        }
         // The whole write (open writer → delete → add → commit) runs under a transient-IO retry:
         // on Windows a just-created index file is briefly locked (Defender scan, lingering reader)
         // and opening the writer can fail with "Access is denied (os error 5)". The transaction is
@@ -1630,6 +1647,67 @@ pub(crate) mod deadline_fault {
 /// idempotent `write_chunks` (delete-by-path → add → commit) plus a `manifest.notes` sig update.
 /// `None` if the note file is gone/unreadable — the manifest is left untouched (deletion changes the
 /// notes dir mtime and is handled by the freshen notes pass, which drops the chunk).
+/// Reindex a SET of notebook notes as one unit, assuming the caller already holds `index.lock`.
+///
+/// [`index_documents_locked_at`]'s contract against `manifest.notes`: one commit, one manifest save,
+/// absent is a DELETE, and a `rel` that escapes `.glossa/notes` or names a corpus DOCUMENT is
+/// refused — notes and documents share this index and its `path` field, so neither batch may reach
+/// into the other's namespace.
+///
+/// Removal is new here. [`reindex_note_locked`] returns `Ok(None)` for an absent note and never
+/// deletes, so a note deleted from disk stayed searchable until a full pass noticed.
+pub fn reindex_notes_locked_at(state_base: &Path, rels: &[String]) -> anyhow::Result<BatchOutcome> {
+    let mut out = BatchOutcome::default();
+    if rels.is_empty() {
+        return Ok(out);
+    }
+    let manifest_files = Manifest::load(state_base).files;
+    let notes_dir = state_base.join(".glossa").join("notes");
+
+    let mut chunks: Vec<crate::model::Chunk> = Vec::new();
+    let mut sigs: Vec<(String, FileSig)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for rel in rels {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        if manifest_files.contains_key(rel) || !key_stays_under_its_root(rel) {
+            out.refused.push(rel.clone());
+            continue;
+        }
+        let abs = notes_dir.join(rel);
+        match (std::fs::read_to_string(&abs), file_sig(&abs)) {
+            (Ok(body), Ok(sig)) => {
+                chunks.push(crate::model::Chunk::labelled(
+                    std::path::PathBuf::from(rel),
+                    "note".into(),
+                    "note".into(),
+                    body,
+                ));
+                sigs.push((rel.clone(), sig));
+                out.indexed.push(rel.clone());
+            }
+            _ => out.removed.push(rel.clone()),
+        }
+    }
+    if out.indexed.is_empty() && out.removed.is_empty() {
+        return Ok(out);
+    }
+
+    let idx = DocIndex::open_or_create(state_base)?;
+    idx.write_chunks_and_delete(&chunks, &out.removed)?;
+
+    let mut m = Manifest::load(state_base);
+    for (rel, sig) in &sigs {
+        m.notes.insert(rel.clone(), *sig);
+    }
+    for rel in &out.removed {
+        m.notes.remove(rel);
+    }
+    m.save(state_base)?;
+    Ok(out)
+}
+
 pub fn reindex_note_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<FileSig>> {
     let abs = dir.join(".glossa").join("notes").join(rel);
     let body = match std::fs::read_to_string(&abs) {
@@ -1718,24 +1796,7 @@ impl DocIndex {
     }
 
     pub fn delete_path(&self, path: &str) -> anyhow::Result<()> {
-        // Collects garbage on every attempt after the first, for the reason spelled out in
-        // `write_chunks`: this closure opens a NEW writer each attempt, so its stamper reloads the
-        // committed opstamp and a half-written commit's `.del` collides with the retry's own. (A
-        // reused writer would get a fresh opstamp per attempt and never collide — that is why the
-        // commit-only retries elsewhere skip the collect.)
-        let mut attempt = 0u32;
-        with_writer_retry(|| {
-            let mut writer = self.index.writer::<TantivyDocument>(50_000_000)?;
-            attempt += 1;
-            if attempt > 1 {
-                writer.garbage_collect_files().wait()?;
-            }
-            writer.delete_term(tantivy::Term::from_field_text(self.fields.path, path));
-            writer.commit()?;
-            Ok(())
-        })?;
-        self.reader.reload()?;
-        Ok(())
+        self.write_chunks_and_delete(&[], &[path.to_string()])
     }
 }
 
@@ -4386,6 +4447,106 @@ mod incremental_tests {
         assert!(
             outside.exists(),
             "the file outside the corpus was not touched"
+        );
+    }
+
+    /// Write a note under `.glossa/notes` and index it the single-note way.
+    fn seed_note(dir: &std::path::Path, rel: &str, body: &str) {
+        fs::create_dir_all(dir.join(".glossa").join("notes")).unwrap();
+        fs::write(dir.join(".glossa").join("notes").join(rel), body).unwrap();
+        reindex_note_locked(dir, rel).unwrap();
+    }
+
+    #[test]
+    fn a_note_batch_commits_once_and_records_every_signature() {
+        let _g = crate::index::manifest::MANIFEST_SAVES_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        fs::create_dir_all(dir.path().join(".glossa").join("notes")).unwrap();
+        for (rel, body) in [
+            ("n1.md", "note one about zeta\n"),
+            ("n2.md", "note two about zeta\n"),
+        ] {
+            fs::write(dir.path().join(".glossa").join("notes").join(rel), body).unwrap();
+        }
+
+        let before = saves();
+        let out = reindex_notes_locked_at(dir.path(), &["n1.md".to_string(), "n2.md".to_string()])
+            .unwrap();
+        assert_eq!(saves() - before, 1, "one manifest save for the whole set");
+
+        let mut indexed = out.indexed.clone();
+        indexed.sort();
+        assert_eq!(indexed, vec!["n1.md", "n2.md"], "both notes indexed");
+        let m = crate::index::manifest::Manifest::load(dir.path());
+        for rel in ["n1.md", "n2.md"] {
+            assert!(m.notes.contains_key(rel), "{rel} has a recorded signature");
+            assert!(searchable(dir.path(), "zeta", rel), "{rel} is searchable");
+        }
+    }
+
+    /// Removal is NEW behaviour: `reindex_note_locked` returns `Ok(None)` for an absent note and
+    /// never deletes, so a note deleted from disk stayed in the index until a full pass.
+    #[test]
+    fn an_absent_note_in_a_batch_is_removed_from_the_index_and_from_manifest_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        seed_note(dir.path(), "n1.md", "note one about zeta\n");
+        seed_note(dir.path(), "n2.md", "note two about zeta\n");
+        fs::remove_file(dir.path().join(".glossa").join("notes").join("n2.md")).unwrap();
+
+        let out = reindex_notes_locked_at(dir.path(), &["n1.md".to_string(), "n2.md".to_string()])
+            .unwrap();
+
+        assert_eq!(out.indexed, vec!["n1.md"], "the present note is reindexed");
+        assert_eq!(out.removed, vec!["n2.md"], "the absent one is removed");
+        assert!(
+            searchable(dir.path(), "zeta", "n1.md"),
+            "its neighbour survives"
+        );
+        assert!(
+            !searchable(dir.path(), "zeta", "n2.md"),
+            "the absent note is gone from the index"
+        );
+        assert!(
+            !crate::index::manifest::Manifest::load(dir.path())
+                .notes
+                .contains_key("n2.md"),
+            "and gone from manifest.notes"
+        );
+    }
+
+    /// The mirror of the document batch's guard: notes and documents share this index and its
+    /// `path` field, so neither batch may reach into the other's namespace.
+    #[test]
+    fn a_note_batch_refuses_a_rel_that_names_a_corpus_document() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        seed_note(dir.path(), "n1.md", "note one about zeta\n");
+
+        let out = reindex_notes_locked_at(
+            dir.path(),
+            &[
+                "a.md".to_string(),
+                "../escape.md".to_string(),
+                "n1.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let mut refused = out.refused.clone();
+        refused.sort();
+        assert_eq!(
+            refused,
+            vec!["../escape.md", "a.md"],
+            "the corpus document and the escaping path are refused: {out:?}"
+        );
+        assert_eq!(out.indexed, vec!["n1.md"], "the real note still runs");
+        assert!(
+            searchable(dir.path(), "alpha", "a.md"),
+            "the corpus document is untouched"
         );
     }
 
