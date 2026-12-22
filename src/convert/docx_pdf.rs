@@ -78,10 +78,17 @@ mod tests {
 
 /// Whether a DOCX contains structured document tags (`<w:sdt>`) — Word's content controls.
 ///
-/// This exists because `rdocx` does not implement them: the string `sdt` appears nowhere in
-/// `rdocx-0.1.2` or `rdocx-oxml-0.1.2`, so everything inside one is absent from a rendered PDF.
-/// Measured on a customer document: 960 of its 1,250 characters — 77% — lived inside five content
-/// controls, and 94 of that corpus's 99 .docx files carry them.
+/// It exists because `rdocx` 0.1.2 did not implement them — `sdt` appeared nowhere in it, so
+/// everything inside one was absent from a rendered PDF. Measured on a customer document: 960 of
+/// its 1,250 characters — 77% — lived inside five content controls, and 94 of that corpus's 99
+/// .docx files carry them.
+///
+/// **0.18 renders them**, measured: wrapping the fixture's whole body in one content control loses
+/// the entire document under 0.1.2 (0 of 7 words) and converts intact under 0.18. This predicate
+/// and the warning it drives are kept anyway, and deliberately: that measurement covers ONE flat
+/// control, while the customer document had five NESTED ones. The changelog claims nested support;
+/// nobody here has measured it. Retiring the warning asserts more than has been shown, so it waits
+/// for a measurement of the nested shape.
 ///
 /// A missing or unreadable `word/document.xml` answers `false`: this decides whether to add a
 /// warning, and a file we cannot open is a problem the conversion itself will report.
@@ -184,25 +191,23 @@ mod sdt_tests {
     /// changes whitespace, hyphenation and order -- but it may not lose vocabulary. The share is in
     /// the failure message, so a regression reports how much went missing rather than just that
     /// something did.
-    /// IGNORED, and the reason is the finding: it FAILS today, on a defect it found rather than on
-    /// a defect in itself. Measured on `sample.docx` (7 distinctive words):
+    /// The converted PDF carries the document's text.
     ///
-    /// ```text
-    /// PDF FLAT: sampleglossasampledocumentusedasaneutaaltestixtuae
-    /// ```
+    /// Nothing asserted fidelity before, and that is how a converter which drops everything inside
+    /// a content control shipped: the only conversion test checked that the bytes start with
+    /// `%PDF`, the mime type and the filename — all three of which a converter returning a blank
+    /// page passes.
     ///
-    /// `neutral` came out `neutaal` and `fixture` came out `ixtuae`: every `r` is replaced by `a`
-    /// and the leading `f` is gone. That is not lost text -- it is a CORRUPTED TEXT LAYER. `fi` is
-    /// drawn as a ligature and extracts as one character, and `r` resolves to the wrong glyph
-    /// through the embedded font's encoding. A person opening the PDF sees correct letters; every
-    /// consumer that extracts text -- search, copy-paste, another agent -- gets garbage. It is
-    /// platform-dependent because the substituted font differs, which is why Windows fails and
-    /// Linux passes.
+    /// It was `#[ignore]`d for a while because it FAILED, on a defect it found: under `rdocx`
+    /// 0.1.2 the rendered text layer came out `sampleglossasampledocumentusedasaneutaaltestixtuae`
+    /// — every `r` resolving to the wrong glyph and `fi` eaten by a ligature, so the page looked
+    /// right to a human and extracted as garbage. Platform-dependent through font substitution,
+    /// which is why Windows failed where Linux passed. Fixed by the upgrade to 0.18.
     ///
-    /// Enable this test when that is fixed. Do NOT relax the threshold to make it pass: on a
-    /// 7-word fixture every word is 14%, so a bar tuned to accept this would stop failing on real
-    /// loss as well. Tracked in the open-defects ledger.
-    #[ignore = "finds a real defect: the converted PDF's text layer is corrupted (r->a, fi ligature eats the f)"]
+    /// Measured as word COVERAGE, and the rendered PDF flattened to one run of alphanumerics
+    /// before comparing: a layout engine legitimately re-wraps and hyphenates, but it may not lose
+    /// vocabulary. The share and a sample of the missing words are in the failure message, so a
+    /// regression reports HOW MUCH went missing rather than only that something did.
     #[test]
     fn the_converted_pdf_keeps_the_document_s_words() {
         let docx = std::path::Path::new("tests/fixtures/sample.docx");
