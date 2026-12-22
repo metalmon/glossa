@@ -346,7 +346,16 @@ mod tests {
     /// corner.
     #[test]
     fn a_peer_commit_reaches_our_reader_even_though_our_pass_finds_nothing() {
-        // Every pass in this test must be owed, so the window cannot swallow the second one.
+        // `GLOSSA_MIN_RESCAN_MS` is process-global and the suite runs in parallel in ONE binary, so
+        // pinning it without this lock leaks the window into whatever else is mid-flight. Taken
+        // BEFORE the pin, and held for the whole test: without it this test set the window to 0
+        // under `a_first_pass_indexes_and_the_next_call_is_skipped_by_the_window`, which then saw
+        // `Ran` where it demands `Skipped` — and that test's own window reached back and made this
+        // one's second pass `Skipped`. Both failed in CI, in both directions, from one missing lock.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Every pass here must be owed, so the window cannot swallow the second one.
         let _w = pin_rescan_window("0");
 
         let corpus = tempfile::tempdir().unwrap();
