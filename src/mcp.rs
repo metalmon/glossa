@@ -978,10 +978,13 @@ fn first_pass_notice(tool: &str, warm: bool, last_failure: Option<&str>) -> Opti
         return None;
     }
     Some(match last_failure {
-        None => "note: the index is still being built — no freshness pass has completed yet, so an                  empty or short result does not mean the corpus lacks these terms"
+        None => "note: the index is still being built — no freshness pass has completed yet, \
+                   so an empty or short result does not mean the corpus lacks these terms"
             .to_string(),
         Some(reason) => format!(
-            "note: the index is NOT being built — freshness passes are failing and none has              completed, so results are incomplete for a reason that will not clear on its own:              {reason}"
+            "note: the index is NOT being built — freshness passes are failing and none has \
+             completed, so results are incomplete for a reason that will not clear on its \
+             own: {reason}"
         ),
     })
 }
@@ -1856,7 +1859,8 @@ impl GlossaServer {
         // form of this tool already answers contention this way.
         if s.contended {
             return Ok(CallToolResult::success(vec![Content::text(
-                "index busy: another process is indexing this corpus — nothing was done. Retry in a                  few seconds.",
+                "index busy: another process is indexing this corpus — nothing was done. \
+                 Retry in a few seconds.",
             )]));
         }
         self.mark_dirty();
@@ -4390,7 +4394,8 @@ alpha
         let _ = task.await;
         assert!(
             srv.index_warm.load(Ordering::Relaxed),
-            "the loop must run a pass to completion — on a Reader profile too, which is the              instance that has nothing else to freshen it"
+            "the loop must run a pass to completion — on a Reader profile too, which is \
+             the instance that has nothing else to freshen it"
         );
     }
 
@@ -4734,7 +4739,8 @@ alpha
         let _ = loop_task.await;
         assert!(
             text.contains("b.md"),
-            "the loop must make an externally added file searchable, with no tool call asking for              it: {text}"
+            "the loop must make an externally added file searchable, with no tool call \
+             asking for it: {text}"
         );
     }
 
