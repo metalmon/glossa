@@ -978,10 +978,13 @@ fn first_pass_notice(tool: &str, warm: bool, last_failure: Option<&str>) -> Opti
         return None;
     }
     Some(match last_failure {
-        None => "note: the index is still being built — no freshness pass has completed yet, so an                  empty or short result does not mean the corpus lacks these terms"
+        None => "note: the index is still being built — no freshness pass has completed yet, \
+                   so an empty or short result does not mean the corpus lacks these terms"
             .to_string(),
         Some(reason) => format!(
-            "note: the index is NOT being built — freshness passes are failing and none has              completed, so results are incomplete for a reason that will not clear on its own:              {reason}"
+            "note: the index is NOT being built — freshness passes are failing and none has \
+             completed, so results are incomplete for a reason that will not clear on its \
+             own: {reason}"
         ),
     })
 }
@@ -1597,15 +1600,24 @@ impl GlossaServer {
         // No chunks ⇒ chunk-free mode: check the text's terms against the KB vocabulary
         // (did-you-mean for unknown/misspelled query terms) rather than grounding an answer.
         if paths.is_empty() {
-            // A build with no graph has no vocabulary to check against, and `check_question`
-            // would then report EVERY content term as unknown — an inverted answer, which is
-            // worse than an error: the caller reads "none of your terms are in the knowledge
-            // base" when the truth is "this build cannot tell". Say the truth instead.
+            // A build with no graph has no vocabulary to check against, and reporting EVERY content
+            // term as unknown is an inverted answer — worse than an error, because the caller reads
+            // "none of your terms are in the knowledge base" when the truth is "this build cannot
+            // tell". The same hazard with the feature ON — a corpus that never ran `generalize` —
+            // now lives in `check_question` itself (ledger B5), which is where the vocabulary is
+            // actually known; this branch stays only because the stub store cannot be queried at
+            // all. Both answer in the SAME shape, so a caller has one field to read rather than two.
             if !cfg!(feature = "graph") {
-                let json = serde_json::json!({
-                    "terms": [],
-                    "unavailable": "this build has no knowledge graph, so question terms cannot be                                     checked against a vocabulary; pass chunk_paths to ground an                                     answer instead, which needs no graph",
-                });
+                let report = crate::gate::question::QuestionReport {
+                    terms: Vec::new(),
+                    unavailable: Some(
+                        "this build has no knowledge graph, so question terms cannot be checked \
+                         against a vocabulary; pass chunk_paths to ground an answer instead, which \
+                         needs no graph",
+                    ),
+                };
+                let json = serde_json::to_value(report)
+                    .map_err(|e| McpError::internal_error(format!("verify: {e}"), None))?;
                 return Ok(CallToolResult::success(vec![Content::json(json)?]));
             }
             let h = self.handle().map_err(internal)?;
@@ -1847,7 +1859,8 @@ impl GlossaServer {
         // form of this tool already answers contention this way.
         if s.contended {
             return Ok(CallToolResult::success(vec![Content::text(
-                "index busy: another process is indexing this corpus — nothing was done. Retry in a                  few seconds.",
+                "index busy: another process is indexing this corpus — nothing was done. \
+                 Retry in a few seconds.",
             )]));
         }
         self.mark_dirty();
@@ -4381,7 +4394,8 @@ alpha
         let _ = task.await;
         assert!(
             srv.index_warm.load(Ordering::Relaxed),
-            "the loop must run a pass to completion — on a Reader profile too, which is the              instance that has nothing else to freshen it"
+            "the loop must run a pass to completion — on a Reader profile too, which is \
+             the instance that has nothing else to freshen it"
         );
     }
 
@@ -4725,7 +4739,8 @@ alpha
         let _ = loop_task.await;
         assert!(
             text.contains("b.md"),
-            "the loop must make an externally added file searchable, with no tool call asking for              it: {text}"
+            "the loop must make an externally added file searchable, with no tool call \
+             asking for it: {text}"
         );
     }
 

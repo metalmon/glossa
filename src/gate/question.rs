@@ -60,6 +60,21 @@ pub struct TermCheck {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct QuestionReport {
     pub terms: Vec<TermCheck>,
+    /// `Some(reason)` when the check could not run at all, because there was no vocabulary to check
+    /// against. Without it an empty `terms` means two opposite things — "every content term is
+    /// known" and "there was nothing to compare them to" — and the caller renders the second as the
+    /// first: "none of your terms are unknown" about a knowledge base that knows nothing.
+    ///
+    /// `mcp.rs` already guarded the compile-time half of this (a build with the `graph` feature
+    /// off) and said why in a comment: an inverted answer is worse than an error. A corpus that
+    /// simply never ran `generalize` has exactly as empty a vocabulary with the feature ON, which
+    /// that guard cannot see. This field is the guard moved to where the vocabulary is actually
+    /// known, so no future call site can reintroduce it.
+    ///
+    /// Same shape as `DoctorReport::incomplete_disabled` for the same reason: a bare zero must not
+    /// be able to read as a clean result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<&'static str>,
 }
 
 /// Max "did you mean" candidates offered per ungrounded term.
@@ -123,13 +138,20 @@ pub fn classify_terms(text: &str, vocab_tokens: &[String]) -> QuestionReport {
             suggestions,
         });
     }
-    QuestionReport { terms }
+    QuestionReport {
+        terms,
+        unavailable: None,
+    }
 }
 
 /// Wiring: build the KB vocabulary (unique tokens of every node label + alias) from an already-open
 /// graph and classify `text`'s terms against it. Aliases are first-class — a jargon word registered
 /// as a node alias is grounded and stays silent. Reuses the caller's graph handle (no fresh open).
-/// Empty graph ⇒ every content term reported (nothing to ground against).
+///
+/// **Empty vocabulary ⇒ [`QuestionReport::unavailable`], not "every term is unknown".** This used
+/// to report every content term, which is the inverted answer ledger B5 is about: a corpus that
+/// never ran `generalize` has nothing to ground against, and saying "none of your terms are known"
+/// about it is false in the one direction a caller acts on.
 pub fn check_question(
     graph: &crate::graph::store::GraphStore,
     text: &str,
@@ -144,6 +166,21 @@ pub fn check_question(
                 }
             }
         }
+    }
+    // No vocabulary ⇒ say so, rather than classifying every content term as unknown. That answer is
+    // not merely unhelpful, it is INVERTED: the caller reads "none of your terms are in the
+    // knowledge base" when the truth is "this knowledge base has nothing to compare them to". A
+    // corpus reaches this state by never running `generalize`, which is the ordinary state of a
+    // freshly indexed one.
+    if vocab_tokens.is_empty() {
+        return Ok(QuestionReport {
+            terms: Vec::new(),
+            unavailable: Some(
+                "the knowledge graph has no vocabulary yet, so question terms cannot be checked \
+                 against it — run a generalize pass over this corpus first, or pass chunk_paths to \
+                 ground an answer instead, which needs no graph",
+            ),
+        });
     }
     Ok(classify_terms(text, &vocab_tokens))
 }
@@ -234,5 +271,45 @@ mod tests {
             !t.suggestions.contains(&"set".to_string()),
             "must NOT offer the short fragment 'set'"
         );
+    }
+
+    /// Ledger B5: a corpus that never ran `generalize` has an empty vocabulary, and reporting every
+    /// content term as unknown is an INVERTED answer — the caller reads "none of your terms are in
+    /// the knowledge base" when the truth is "there is nothing here to check them against".
+    ///
+    /// `mcp.rs` guards the compile-time half of this (the `graph` feature off) and its comment says
+    /// why: an inverted answer is worse than an error. That guard cannot see an empty graph with the
+    /// feature ON, which is the same thing to a caller.
+    #[test]
+    fn an_empty_vocabulary_says_it_cannot_check_rather_than_calling_every_term_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = crate::graph::store::GraphStore::open(dir.path()).expect("open an empty graph");
+        let report = check_question(&g, "turbine commissioning schedule").expect("check runs");
+
+        assert!(
+            report.unavailable.is_some(),
+            "an empty vocabulary must SAY it could not check: {report:?}"
+        );
+        assert!(
+            report.terms.is_empty(),
+            "and must not list terms as unknown, which is the inverted answer: {report:?}"
+        );
+    }
+
+    /// The other side of the same coin: a graph WITH a vocabulary still reports normally, so the
+    /// guard above cannot silence a real answer.
+    #[test]
+    fn a_populated_vocabulary_still_reports_unknown_terms() {
+        let report = classify_terms("turbine commissioning", &vocab(&["turbine"]));
+        assert!(
+            report.unavailable.is_none(),
+            "a real check is not 'unavailable'"
+        );
+        assert_eq!(
+            report.terms.len(),
+            1,
+            "the unknown term is still reported: {report:?}"
+        );
+        assert_eq!(report.terms[0].term, "commissioning");
     }
 }

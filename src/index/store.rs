@@ -3028,7 +3028,8 @@ pub fn index_dir_at_locked(
     // on the next pass.
     let Ok(cur) = dir_mtime_map_at(roots, state_base) else {
         tracing::warn!(
-            "could not read the directory map after indexing; leaving the dirsig as it was (the              next pass re-diffs)"
+            "could not read the directory map after indexing; leaving the dirsig as it was \
+             (the next pass re-diffs)"
         );
         stats.empty_mount_holds = delta.empty_mount_roots.len();
         stats.unfiltered_roots = delta.unfiltered_roots;
