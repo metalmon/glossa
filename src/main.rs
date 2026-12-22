@@ -2216,6 +2216,19 @@ fn main() -> anyhow::Result<()> {
             if !stats.errors.is_empty() {
                 pairs.push(("skipped", stats.errors.len().to_string()));
             }
+            // Why a pass can report `added: 0` over a folder that is full of files. Both follow the
+            // `skipped` convention — present only when non-zero — and they are two pairs rather
+            // than one because they are OPPOSITE diagnoses: `filtered` says the whitelist worked and
+            // excluded everything (put supported types in, or widen the list), while
+            // `unfiltered_roots` says no whitelist was in force at all, so a surprising number is
+            // too MANY and not too few. Collapsing them would report "nothing filtered" about a
+            // corpus where filtering was never attempted.
+            if stats.filtered_by_type > 0 {
+                pairs.push(("filtered", stats.filtered_by_type.to_string()));
+            }
+            if stats.unfiltered_roots > 0 {
+                pairs.push(("unfiltered_roots", stats.unfiltered_roots.to_string()));
+            }
             if force {
                 // Auto-run the generalization pass over the freshly rebuilt graph so derived edges
                 // (closure + SIMILAR), communities and centrality stay in sync. Non-destructive:

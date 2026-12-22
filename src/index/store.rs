@@ -1439,6 +1439,20 @@ pub struct IndexStats {
     /// read as plain text. That is a deliberate decision (your rules win), but an operator seeing
     /// a surprising document count deserves to know which rule was in force.
     pub unfiltered_roots: usize,
+    /// Files the type whitelist EXCLUDED this pass.
+    ///
+    /// The other half of the same invisible fact, and the one a user actually hits: a folder of
+    /// `.json` exports or configuration is added, the add succeeds, and the corpus simply contains
+    /// nothing from it. `added: 0` alone reads as "indexed, nothing to find" where the truth is
+    /// "every file in it was filtered" — the same inverted answer this engine keeps producing, and
+    /// the embedding host reported it from a real customer on 2026-12-21.
+    ///
+    /// Deliberately NOT folded into [`IndexStats::unfiltered_roots`], and the pairing is the point:
+    /// zero-filtered-with-a-whitelist and zero-filtered-because-there-was-none are opposite
+    /// diagnoses. Reporting them as one number would say "nothing was filtered" in a confident tone
+    /// about a corpus where filtering was never attempted — which is how the first version of this
+    /// gauge would have been wrong.
+    pub filtered_by_type: usize,
     /// True when the pass did not run at all because a peer held `index.lock`.
     ///
     /// Without it, `index_dir_at`'s skip-on-contention returns `IndexStats::default()`, which is a
@@ -1733,6 +1747,10 @@ impl DocIndex {
 pub struct Delta {
     /// Roots walked with no type whitelist — see `IndexStats::unfiltered_roots`.
     pub unfiltered_roots: usize,
+    /// Files the type whitelist EXCLUDED this scan — see `IndexStats::filtered_by_type`. Counted by
+    /// both walks that apply the whitelist (`walk_files` for a full scan, `scan_dir_delta_into` for
+    /// a scoped one), because counting only one of them under-reports on the freshness path.
+    pub filtered_by_type: usize,
     pub changed: Vec<String>,
     pub removed: Vec<String>,
     /// Notebook notes (path relative to `.glossa/notes`) that are new or modified.
@@ -2031,7 +2049,8 @@ pub fn scan_delta_at(
             d.unfiltered_roots += 1;
             tracing::info!(
                 root = %r.label,
-                "no type whitelist for this root: it carries its own .ignore/.gitignore, so every                  type that file does not exclude is indexed -- including ones with no extractor"
+                "no type whitelist for this root: it carries its own .ignore/.gitignore, so every \
+                 type that file does not exclude is indexed -- including ones with no extractor"
             );
         }
         crate::walk::walk_files(&root_abs, None, true, state.as_ref(), &mut |path| {
@@ -2060,7 +2079,8 @@ pub fn scan_delta_at(
             d.next.files.insert(key.clone(), sig);
             d.abs_paths.insert(key, path.to_path_buf());
             Ok(())
-        })?;
+        })
+        .map(|filtered| d.filtered_by_type += filtered)?;
         let found_this_root = d.next.files.len() - before;
         if had_prior && found_this_root == 0 {
             // Suspicious: this root previously had files, the walk succeeded (no io error), but
@@ -3012,6 +3032,7 @@ pub fn index_dir_at_locked(
         );
         stats.empty_mount_holds = delta.empty_mount_roots.len();
         stats.unfiltered_roots = delta.unfiltered_roots;
+        stats.filtered_by_type = delta.filtered_by_type;
         return Ok(stats);
     };
     let stored = read_dirsig(state_base).unwrap_or_default();
@@ -3028,6 +3049,7 @@ pub fn index_dir_at_locked(
     write_dirsig(state_base, &settled_dirsig(&cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     stats.unfiltered_roots = delta.unfiltered_roots;
+    stats.filtered_by_type = delta.filtered_by_type;
     // The pass's own result line. Without it a correct run is indistinguishable from a wedged one:
     // the nine `warn!` on this path all describe trouble, and silence meant either "fine" or
     // "stopped", with no way to tell. `held` is the count the deadline left for the next pass.
@@ -3231,14 +3253,25 @@ fn scan_dir_delta_into(
     // Same matcher as the full walk — see this function's doc comment: when this scan's rules
     // differ, "scanned this dir, did not see it" reads as REMOVED and deletes an indexed file.
     let st = state.cloned();
+    // The whitelist's exclusions are counted HERE as well as in `walk_files`, because this is the
+    // walk the freshness pass drives: counting only the full scan would report "nothing filtered"
+    // for every corpus that is kept fresh incrementally. `Arc<AtomicUsize>` because
+    // `filter_entry` demands `Send + Sync + 'static` and so cannot borrow `d`.
+    let filtered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let filtered_in = std::sync::Arc::clone(&filtered);
     wb.filter_entry(move |e| {
-        e.file_name() != ".glossa"
-            && !crate::walk::is_junk_file(e.file_name())
-            && !crate::walk::state_ignored(
-                st.as_ref(),
-                e.path(),
-                e.file_type().map(|t| t.is_dir()).unwrap_or(false),
-            )
+        if e.file_name() == ".glossa" || crate::walk::is_junk_file(e.file_name()) {
+            return false;
+        }
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if crate::walk::state_ignored(st.as_ref(), e.path(), is_dir) {
+            // Files only — a directory the whitelist excludes is not a document anyone looked for.
+            if !is_dir {
+                filtered_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return false;
+        }
+        true
     });
     for result in wb.build() {
         let entry = match result {
@@ -3268,6 +3301,7 @@ fn scan_dir_delta_into(
             Err(_) => {} // permanent stat error (NotFound) — falls out of next.files, reads as removed
         }
     }
+    d.filtered_by_type += filtered.load(std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -3864,6 +3898,7 @@ pub fn reindex_dirs_at_locked(
     write_dirsig(state_base, &settled_dirsig(cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     stats.unfiltered_roots = delta.unfiltered_roots;
+    stats.filtered_by_type = delta.filtered_by_type;
     Ok(stats)
 }
 
@@ -4580,6 +4615,46 @@ mod incremental_tests {
         assert_eq!(
             unfiltered.unfiltered_roots, 1,
             "a root with its own ignore file is walked with no type whitelist, and must say so"
+        );
+    }
+
+    /// F8: a folder of unsupported types indexes to zero documents, and `added: 0` alone reads as
+    /// "indexed, nothing to find" where the truth is "every file in it was filtered". Reported by
+    /// the embedding host from a real customer on 2026-12-21: a folder of `.json` exports is added,
+    /// the add succeeds, and the corpus contains nothing from it.
+    ///
+    /// The two gauges are asserted TOGETHER on purpose. Zero-filtered-with-a-whitelist and
+    /// zero-filtered-because-there-was-none are opposite diagnoses, and a single number would
+    /// report "nothing was filtered" about a corpus where filtering was never attempted.
+    #[test]
+    fn a_folder_of_unsupported_types_says_how_many_the_whitelist_excluded() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        for n in 0..3 {
+            std::fs::write(
+                corpus.path().join(format!("export-{n}.json")),
+                r#"{"k":"v"}"#,
+            )
+            .unwrap();
+        }
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        crate::default_ignore::seed_if_absent(corpus.path(), state.path());
+
+        let stats = index_dir_at(&roots, state.path(), true).unwrap();
+
+        assert_eq!(stats.added, 0, "precondition: .json has no extractor");
+        assert_eq!(
+            stats.filtered_by_type, 3,
+            "all three files were excluded by the whitelist, and the pass must say so rather than \
+             reporting an empty corpus"
+        );
+        assert_eq!(
+            stats.unfiltered_roots, 0,
+            "the whitelist WAS applied here — the opposite diagnosis must stay distinguishable"
         );
     }
 
