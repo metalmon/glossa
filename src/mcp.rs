@@ -647,6 +647,12 @@ impl GlossaServer {
         // — its background auto-reload rides tantivy's filesystem watcher, which is dead on the network
         // folders we target. So swap in a freshly-opened `DocIndex` (watcher-independent, retry-hardened)
         // instead. A failed refresh is logged, never silently swallowed, so stale serving is observable.
+        //
+        // Read "does NOT reliably see" strictly: it is the BACKGROUND auto-reload that fails there.
+        // An explicit `DocIndex::reload()` does see another instance's commit — it re-reads the
+        // committed metas directly. The reopen is chosen for the retry path and the propagated
+        // error, not because reloading is incapable. Spelled out because this clause was misread
+        // exactly that way, and a design was built on the misreading.
         if let Some(h) = self.cell.load_full() {
             if let Err(e) = h.refresh_idx() {
                 tracing::warn!("search index refresh after freshen failed (serving may be stale until next change): {e:#}");
