@@ -51,6 +51,21 @@ impl Default for Manifest {
     }
 }
 
+/// How many times [`Manifest::save`] has written the file, process-wide. The "a batch is ONE
+/// manifest save" contract is otherwise unobservable: a loop over `index_one_file_locked_at` leaves
+/// every other assertion about a batch green while paying N saves instead of one.
+///
+/// Rust runs tests concurrently in one process, so a test reading this must hold
+/// [`MANIFEST_SAVES_LOCK`] for its whole body — same discipline as `TEST_ENV_LOCK`.
+#[cfg(test)]
+pub(crate) static MANIFEST_SAVES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Serializes tests that assert on [`MANIFEST_SAVES`]. `into_inner()` recovers the guard if a
+/// holder panicked, so one failing test does not poison the rest.
+#[cfg(test)]
+pub(crate) static MANIFEST_SAVES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Where the manifest lives under a state base. `pub(crate)` because its MTIME is a signal two
 /// other modules need — it is how a caller tells that the committed state advanced, including when
 /// another PROCESS advanced it — and three hand-rolled `join(".glossa").join("manifest.json")`
@@ -107,6 +122,8 @@ impl Manifest {
     /// stamp happens in the ONE place the file is written — every caller already holds the
     /// manifest mutably, and a per-call-site stamp is a list to forget an entry from.
     pub fn save(&mut self, dir: &Path) -> anyhow::Result<()> {
+        #[cfg(test)]
+        MANIFEST_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.written_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())

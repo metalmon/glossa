@@ -3085,6 +3085,123 @@ pub fn index_one_file_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<Fil
 /// SECONDARY root reindexes from that root's disk, not `roots[0]`. State (index/graph/manifest)
 /// lives under `state_base`, exactly like `index_dir_at`. Used by `kb index --file` and the MCP
 /// `read`/`index` tools' lazy single-file reindex.
+/// What a batch did to each document it was given.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BatchOutcome {
+    /// Reindexed from disk, in the order they were extracted (ascending size).
+    pub indexed: Vec<String>,
+    /// Absent from disk, so dropped from the index and the manifest.
+    pub removed: Vec<String>,
+    /// Not this batch's to touch: outside every root, or a notebook note.
+    pub refused: Vec<String>,
+}
+
+/// A document key is always a forward relative path under a root — the walk builds every legitimate
+/// one with `doc_key` — so an absolute key, or one carrying a `..` component, did not come from the
+/// walk. `doc_file_in` only JOINS (`store.rs:265-277`), so such a key would address a file outside
+/// the corpus, and a batch would then index or delete it.
+fn key_stays_under_its_root(key: &str) -> bool {
+    let p = Path::new(key);
+    !p.is_absolute()
+        && !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Order `index_documents_locked_at` extracted in, for `a_batch_extracts_in_ascending_file_size`.
+/// A test-only sink rather than a parameter: the ordering is an internal decision and no caller
+/// should be able to observe or override it.
+#[cfg(test)]
+pub(crate) static BATCH_ORDER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Reindex a SET of corpus documents as one unit, assuming the caller already holds `index.lock`.
+///
+/// One writer, one commit, one manifest save for the whole set — the difference between this and a
+/// loop over [`index_one_file_locked_at`], which pays all three per document (roughly 76 MB of work
+/// to record one edited file at 100k documents, measured 2026-12-22).
+///
+/// - **Absent is a DELETE, not an error.** The commonest stale hit is a rename or a deletion, so
+///   `stat` fails; such a document is dropped from the index and the manifest, and never fails the
+///   batch around it.
+/// - **A `rel` outside every root, or naming a notebook note, is REFUSED.** `rel` arrives here from
+///   the agent-facing `index` tool and from `lazy_reindex_if_changed`, so this is a trust boundary.
+///   Notes share this index and its `path` field, so a note reaching a document batch would be
+///   removed by the absent-is-a-DELETE rule — the guard sits here rather than at each of the eight
+///   callers.
+/// - **Extraction runs smallest-first.** Per-file extraction is linear in size, so with one large
+///   document among several an arbitrary order can spend a whole search budget on it and refresh
+///   nothing.
+pub fn index_documents_locked_at(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    rels: &[String],
+) -> anyhow::Result<BatchOutcome> {
+    let mut out = BatchOutcome::default();
+    if rels.is_empty() {
+        return Ok(out);
+    }
+    let manifest_notes = Manifest::load(state_base).notes;
+    let idx = DocIndex::open_or_create_at(roots, state_base)?;
+
+    // Partition before opening a writer, so a batch of nothing but refusals costs no commit.
+    let mut todo: Vec<(String, Option<u64>)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for rel in rels {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        if manifest_notes.contains_key(rel) || !key_stays_under_its_root(rel) {
+            out.refused.push(rel.clone());
+            continue;
+        }
+        let abs = idx.doc_file(rel);
+        todo.push((rel.clone(), file_sig(&abs).ok().map(|s| s.size)));
+    }
+    if todo.is_empty() {
+        return Ok(out);
+    }
+    // Ascending size; absent files (no signature) last — they are a `delete_term` and cost nothing.
+    todo.sort_by_key(|(rel, size)| (size.is_none(), *size, rel.clone()));
+
+    let graph = crate::graph::store::GraphStore::open(state_base)?;
+    let mut writer = with_writer_retry(|| idx.index.writer(50_000_000))?;
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut sigs: Vec<(String, FileSig)> = Vec::new();
+    for (rel, _) in &todo {
+        let abs = idx.doc_file(rel);
+        #[cfg(test)]
+        BATCH_ORDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(rel.clone());
+        match index_file_into(&idx, &graph, &writer, rel, &abs, &mut links) {
+            Ok(Some(sig)) => {
+                sigs.push((rel.clone(), sig));
+                out.indexed.push(rel.clone());
+            }
+            // `Ok(None)` and a stat error are the same fact from here: the file is not readable as
+            // a document any more. Removing it is correct for a delete and self-correcting for a
+            // transient failure, since the next pass re-adds it.
+            Ok(None) | Err(_) => {
+                writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
+                out.removed.push(rel.clone());
+            }
+        }
+    }
+
+    let mut manifest = Manifest::load(state_base);
+    for (rel, sig) in &sigs {
+        manifest.files.insert(rel.clone(), *sig);
+    }
+    for rel in &out.removed {
+        manifest.files.remove(rel);
+    }
+    let _ = resolve_reference_links(&idx.roots, &graph, &manifest.files, &links);
+    with_writer_retry(|| writer.commit())?;
+    manifest.save(state_base)?;
+    Ok(out)
+}
+
 pub fn index_one_file_locked_at(
     roots: &[crate::root::Root],
     state_base: &Path,
@@ -4081,6 +4198,235 @@ pub fn freshen_blocking_at_with_budget(
 mod incremental_tests {
     use super::*;
     use std::fs;
+
+    /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
+    fn one_root(dir: &std::path::Path) -> Vec<crate::root::Root> {
+        vec![crate::root::Root {
+            label: String::new(),
+            path: dir.to_path_buf(),
+        }]
+    }
+
+    /// A corpus of `(name, approximate byte size)` documents, indexed so a batch has prior state to
+    /// replace.
+    fn batch_corpus(dir: &std::path::Path, docs: &[(&str, usize)]) {
+        for (name, size) in docs {
+            let body = format!(
+                "# {name}\n\n{}\n",
+                "alpha beta gamma ".repeat(size / 17 + 1)
+            );
+            fs::write(dir.join(name), body).unwrap();
+        }
+        index_dir(dir, true).unwrap();
+    }
+
+    fn searchable(dir: &std::path::Path, needle: &str, rel: &str) -> bool {
+        let idx = DocIndex::open_or_create(dir).unwrap();
+        idx.search(needle, 50)
+            .unwrap()
+            .iter()
+            .any(|h| h.path == rel)
+    }
+
+    fn saves() -> usize {
+        crate::index::manifest::MANIFEST_SAVES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A batch is ONE commit and ONE manifest save. A loop over `index_one_file_locked_at` pays a
+    /// writer, a commit and a full manifest rewrite per document; at 100k documents that is roughly
+    /// 76 MB of work to record one edited file (measured 2026-12-22), and it leaves every other
+    /// assertion about a batch green. The save COUNT is the whole point of this test.
+    #[test]
+    fn a_document_batch_commits_once_for_the_whole_set() {
+        let _g = crate::index::manifest::MANIFEST_SAVES_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100), ("c.md", 100)]);
+        for n in ["a.md", "b.md", "c.md"] {
+            fs::write(dir.path().join(n), format!("# {n}\n\ndelta epsilon\n")).unwrap();
+        }
+        let rels: Vec<String> = ["a.md", "b.md", "c.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let before = saves();
+        let out = index_documents_locked_at(&one_root(dir.path()), dir.path(), &rels).unwrap();
+        let written = saves() - before;
+
+        let mut indexed = out.indexed.clone();
+        indexed.sort();
+        assert_eq!(indexed, vec!["a.md", "b.md", "c.md"], "all three indexed");
+        assert_eq!(
+            written, 1,
+            "one manifest save for the whole batch, not one per document"
+        );
+        for n in ["a.md", "b.md", "c.md"] {
+            assert!(
+                searchable(dir.path(), "delta", n),
+                "{n} carries its new text"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_indexes_a_duplicate_rel_once_and_an_empty_batch_touches_nothing() {
+        let _g = crate::index::manifest::MANIFEST_SAVES_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+
+        let dup = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "a.md".to_string()],
+        )
+        .unwrap();
+        assert_eq!(dup.indexed, vec!["a.md"], "a duplicate rel is indexed once");
+
+        let before = saves();
+        let empty = index_documents_locked_at(&one_root(dir.path()), dir.path(), &[]).unwrap();
+        assert_eq!(
+            saves() - before,
+            0,
+            "an empty batch writes no manifest, opens no writer and commits nothing"
+        );
+        assert!(
+            empty.indexed.is_empty() && empty.removed.is_empty() && empty.refused.is_empty(),
+            "an empty batch reports nothing: {empty:?}"
+        );
+    }
+
+    /// The commonest stale hit is a rename or a deletion, so `stat` fails. Absent is a DELETE, and
+    /// one absent file never fails the batch around it.
+    #[test]
+    fn an_absent_file_in_a_batch_is_removed_and_does_not_fail_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100)]);
+        fs::remove_file(dir.path().join("b.md")).unwrap();
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(out.indexed, vec!["a.md"], "the present file is indexed");
+        assert_eq!(
+            out.removed,
+            vec!["b.md"],
+            "the absent one is removed, not an error"
+        );
+        assert!(
+            searchable(dir.path(), "alpha", "a.md"),
+            "its neighbour survives"
+        );
+        assert!(
+            !searchable(dir.path(), "alpha", "b.md"),
+            "the absent one is gone from the index"
+        );
+        assert!(
+            !crate::index::manifest::Manifest::load(dir.path())
+                .files
+                .contains_key("b.md"),
+            "and gone from the manifest"
+        );
+    }
+
+    /// `rel` reaches this function from the agent-facing `index` tool and from
+    /// `lazy_reindex_if_changed`, so it is a trust boundary. Notes share this index and its `path`
+    /// field, so a note reaching a DOCUMENT batch would be deleted by the absent-is-a-DELETE rule
+    /// above — the guard belongs here, at the primitive, not at each of the eight callers.
+    #[test]
+    fn a_batch_refuses_a_rel_that_escapes_the_corpus_or_names_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        let outside = dir.path().parent().unwrap().join("outside-the-corpus.md");
+        fs::write(&outside, "# Outside\n\nalpha\n").unwrap();
+
+        fs::create_dir_all(dir.path().join(".glossa").join("notes")).unwrap();
+        fs::write(
+            dir.path().join(".glossa").join("notes").join("n1.md"),
+            "a note mentioning gamma\n",
+        )
+        .unwrap();
+        reindex_note_locked(dir.path(), "n1.md").unwrap();
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &[
+                "../outside-the-corpus.md".to_string(),
+                "n1.md".to_string(),
+                "a.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let mut refused = out.refused.clone();
+        refused.sort();
+        assert_eq!(
+            refused,
+            vec!["../outside-the-corpus.md", "n1.md"],
+            "the escaping path and the note are refused: {out:?}"
+        );
+        assert_eq!(
+            out.indexed,
+            vec!["a.md"],
+            "the legitimate document still runs"
+        );
+        assert!(out.removed.is_empty(), "nothing was deleted: {out:?}");
+        assert!(
+            searchable(dir.path(), "gamma", "n1.md"),
+            "the note is still in the index"
+        );
+        assert!(
+            outside.exists(),
+            "the file outside the corpus was not touched"
+        );
+    }
+
+    /// Per-file extraction is linear in size (380 ms at 1 MiB, 8.4 s at 16 MiB, measured
+    /// 2026-11-10). With one large document among several, an arbitrary order can spend a whole
+    /// search budget on it and refresh NOTHING; ascending order refreshes the rest and leaves the
+    /// large one to finish just after the deadline. Same work, same commit, a different number of
+    /// hits saved.
+    #[test]
+    fn a_batch_extracts_in_ascending_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(
+            dir.path(),
+            &[("big.md", 64000), ("small.md", 1000), ("mid.md", 8000)],
+        );
+
+        BATCH_ORDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &[
+                "big.md".to_string(),
+                "small.md".to_string(),
+                "mid.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let seen = BATCH_ORDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            seen,
+            vec!["small.md", "mid.md", "big.md"],
+            "extraction runs smallest-first regardless of the order asked for"
+        );
+    }
 
     #[test]
     fn index_dir_writes_dirsig_matching_current_tree() {
