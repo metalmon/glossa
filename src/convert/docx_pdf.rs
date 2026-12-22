@@ -78,10 +78,17 @@ mod tests {
 
 /// Whether a DOCX contains structured document tags (`<w:sdt>`) — Word's content controls.
 ///
-/// This exists because `rdocx` does not implement them: the string `sdt` appears nowhere in
-/// `rdocx-0.1.2` or `rdocx-oxml-0.1.2`, so everything inside one is absent from a rendered PDF.
-/// Measured on a customer document: 960 of its 1,250 characters — 77% — lived inside five content
-/// controls, and 94 of that corpus's 99 .docx files carry them.
+/// It exists because `rdocx` 0.1.2 did not implement them — `sdt` appeared nowhere in it, so
+/// everything inside one was absent from a rendered PDF. Measured on a customer document: 960 of
+/// its 1,250 characters — 77% — lived inside five content controls, and 94 of that corpus's 99
+/// .docx files carry them.
+///
+/// **0.18 renders them**, measured: wrapping the fixture's whole body in one content control loses
+/// the entire document under 0.1.2 (0 of 7 words) and converts intact under 0.18. This predicate
+/// and the warning it drives are kept anyway, and deliberately: that measurement covers ONE flat
+/// control, while the customer document had five NESTED ones. The changelog claims nested support;
+/// nobody here has measured it. Retiring the warning asserts more than has been shown, so it waits
+/// for a measurement of the nested shape.
 ///
 /// A missing or unreadable `word/document.xml` answers `false`: this decides whether to add a
 /// warning, and a file we cannot open is a problem the conversion itself will report.
@@ -184,25 +191,23 @@ mod sdt_tests {
     /// changes whitespace, hyphenation and order -- but it may not lose vocabulary. The share is in
     /// the failure message, so a regression reports how much went missing rather than just that
     /// something did.
-    /// IGNORED, and the reason is the finding: it FAILS today, on a defect it found rather than on
-    /// a defect in itself. Measured on `sample.docx` (7 distinctive words):
+    /// The converted PDF carries the document's text.
     ///
-    /// ```text
-    /// PDF FLAT: sampleglossasampledocumentusedasaneutaaltestixtuae
-    /// ```
+    /// Nothing asserted fidelity before, and that is how a converter which drops everything inside
+    /// a content control shipped: the only conversion test checked that the bytes start with
+    /// `%PDF`, the mime type and the filename — all three of which a converter returning a blank
+    /// page passes.
     ///
-    /// `neutral` came out `neutaal` and `fixture` came out `ixtuae`: every `r` is replaced by `a`
-    /// and the leading `f` is gone. That is not lost text -- it is a CORRUPTED TEXT LAYER. `fi` is
-    /// drawn as a ligature and extracts as one character, and `r` resolves to the wrong glyph
-    /// through the embedded font's encoding. A person opening the PDF sees correct letters; every
-    /// consumer that extracts text -- search, copy-paste, another agent -- gets garbage. It is
-    /// platform-dependent because the substituted font differs, which is why Windows fails and
-    /// Linux passes.
+    /// It was `#[ignore]`d for a while because it FAILED, on a defect it found: under `rdocx`
+    /// 0.1.2 the rendered text layer came out `sampleglossasampledocumentusedasaneutaaltestixtuae`
+    /// — every `r` resolving to the wrong glyph and `fi` eaten by a ligature, so the page looked
+    /// right to a human and extracted as garbage. Platform-dependent through font substitution,
+    /// which is why Windows failed where Linux passed. Fixed by the upgrade to 0.18.
     ///
-    /// Enable this test when that is fixed. Do NOT relax the threshold to make it pass: on a
-    /// 7-word fixture every word is 14%, so a bar tuned to accept this would stop failing on real
-    /// loss as well. Tracked in the open-defects ledger.
-    #[ignore = "finds a real defect: the converted PDF's text layer is corrupted (r->a, fi ligature eats the f)"]
+    /// Measured as word COVERAGE, and the rendered PDF flattened to one run of alphanumerics
+    /// before comparing: a layout engine legitimately re-wraps and hyphenates, but it may not lose
+    /// vocabulary. The share and a sample of the missing words are in the failure message, so a
+    /// regression reports HOW MUCH went missing rather than only that something did.
     #[test]
     fn the_converted_pdf_keeps_the_document_s_words() {
         let docx = std::path::Path::new("tests/fixtures/sample.docx");
@@ -240,6 +245,95 @@ mod sdt_tests {
             "conversion kept {kept}/{} words ({:.0}%); missing e.g. {lost:?}",
             source.len(),
             share * 100.0
+        );
+    }
+
+    /// Rewrite `word/document.xml` inside a REAL docx, wrapping its whole body in one content
+    /// control, and leave every other part byte-identical.
+    ///
+    /// Injecting into a known-good package rather than hand-building one is the whole point: a
+    /// minimal docx assembled here might fail to convert for reasons unrelated to `<w:sdt>`, and
+    /// then a negative result would prove nothing. This way exactly one thing differs.
+    fn wrap_body_in_a_content_control(docx: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut src = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+        let mut out = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..src.len() {
+                let mut f = src.by_index(i).unwrap();
+                // `zip` 9 returns `Result<Cow<str>, _>` here: a name that is not valid UTF-8 is
+                // an error rather than a lossy string. Unwrap in a test -- our own fixture's names
+                // are ASCII, and a failure would mean the fixture, not the code under test.
+                let name = f.name().expect("fixture entry names are UTF-8").to_string();
+                let mut bytes = Vec::new();
+                f.read_to_end(&mut bytes).unwrap();
+                if name == "word/document.xml" {
+                    let xml = String::from_utf8_lossy(&bytes).to_string();
+                    let (open, close) = ("<w:body>", "</w:body>");
+                    let a = xml.find(open).expect("a body") + open.len();
+                    let b = xml.rfind(close).expect("a body end");
+                    let wrapped = format!(
+                        "{}{}<w:sdt><w:sdtPr/><w:sdtContent>{}</w:sdtContent></w:sdt>{}",
+                        &xml[..a],
+                        "",
+                        &xml[a..b],
+                        &xml[b..]
+                    );
+                    bytes = wrapped.into_bytes();
+                }
+                z.start_file(name, opts).unwrap();
+                use std::io::Write;
+                z.write_all(&bytes).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        out
+    }
+
+    /// Does the converter keep the text INSIDE a content control?
+    ///
+    /// This is the defect that matters most on a real corpus: on one memo it was 77% of the text,
+    /// and 94 of 99 documents in that corpus carry the construct. The detector test above only
+    /// proves we can SEE a content control; nothing proved what conversion does with one, and a
+    /// changelog claiming support is a claim, not a measurement.
+    ///
+    /// Same word-coverage instrument as the fidelity test, against the SAME document unwrapped, so
+    /// the only difference between the two numbers is the content control itself.
+    #[test]
+    fn the_converted_pdf_keeps_text_inside_a_content_control() {
+        let path = std::path::Path::new("tests/fixtures/sample.docx");
+        if !path.exists() {
+            return;
+        }
+        let plain = std::fs::read(path).unwrap();
+        let wrapped = wrap_body_in_a_content_control(&plain);
+        assert!(
+            has_content_controls(&wrapped),
+            "precondition: the rewrite actually inserted a content control"
+        );
+
+        let source = words_of(path);
+        let pdf = docx_to_pdf(&wrapped).expect("the wrapped document still converts");
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf_path = tmp.path().join("wrapped.pdf");
+        std::fs::write(&pdf_path, &pdf).unwrap();
+        let rendered = flattened(&pdf_path);
+
+        let kept = source.iter().filter(|w| rendered.contains(*w)).count();
+        let lost: Vec<&str> = source
+            .iter()
+            .filter(|w| !rendered.contains(*w))
+            .map(|s| s.as_str())
+            .take(12)
+            .collect();
+        assert!(
+            kept * 10 >= source.len() * 9,
+            "content control kept {kept}/{} words ({:.0}%); missing e.g. {lost:?}",
+            source.len(),
+            kept as f64 / source.len() as f64 * 100.0
         );
     }
 
