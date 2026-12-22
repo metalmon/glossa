@@ -115,7 +115,17 @@ impl Manifest {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let s = serde_json::to_string_pretty(self).context("serialize manifest")?;
+        // Compact, not `to_string_pretty`. Measured 2026-12-22: the pretty form costs 191 bytes per
+        // document (96 523 bytes for 504 entries on kb-test), and roughly half of that is newlines
+        // and indentation — so a 100k-document corpus carries ~19 MB where ~10 MB says the same
+        // thing, and every `Manifest::load` and `save` on the indexing path pays the difference
+        // twice (read and write).
+        //
+        // The trade is readability: nothing in the tree parses this file as text or depends on its
+        // layout (only `serde_json::from_str`, via `Manifest::load`), but a human debugging a corpus
+        // can no longer eyeball it directly. `python -m json.tool` re-expands it; `jq` is not
+        // installed on the maintainer's machine.
+        let s = serde_json::to_string(self).context("serialize manifest")?;
         // Atomic publish (temp + rename, retrying past transient Windows Access-denied) so a
         // concurrent `Manifest::load` never reads a half-written file.
         atomic_write(&p, s.as_bytes()).with_context(|| format!("write manifest {p:?}"))?;
