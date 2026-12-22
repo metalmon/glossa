@@ -1597,15 +1597,24 @@ impl GlossaServer {
         // No chunks ⇒ chunk-free mode: check the text's terms against the KB vocabulary
         // (did-you-mean for unknown/misspelled query terms) rather than grounding an answer.
         if paths.is_empty() {
-            // A build with no graph has no vocabulary to check against, and `check_question`
-            // would then report EVERY content term as unknown — an inverted answer, which is
-            // worse than an error: the caller reads "none of your terms are in the knowledge
-            // base" when the truth is "this build cannot tell". Say the truth instead.
+            // A build with no graph has no vocabulary to check against, and reporting EVERY content
+            // term as unknown is an inverted answer — worse than an error, because the caller reads
+            // "none of your terms are in the knowledge base" when the truth is "this build cannot
+            // tell". The same hazard with the feature ON — a corpus that never ran `generalize` —
+            // now lives in `check_question` itself (ledger B5), which is where the vocabulary is
+            // actually known; this branch stays only because the stub store cannot be queried at
+            // all. Both answer in the SAME shape, so a caller has one field to read rather than two.
             if !cfg!(feature = "graph") {
-                let json = serde_json::json!({
-                    "terms": [],
-                    "unavailable": "this build has no knowledge graph, so question terms cannot be                                     checked against a vocabulary; pass chunk_paths to ground an                                     answer instead, which needs no graph",
-                });
+                let report = crate::gate::question::QuestionReport {
+                    terms: Vec::new(),
+                    unavailable: Some(
+                        "this build has no knowledge graph, so question terms cannot be checked \
+                         against a vocabulary; pass chunk_paths to ground an answer instead, which \
+                         needs no graph",
+                    ),
+                };
+                let json = serde_json::to_value(report)
+                    .map_err(|e| McpError::internal_error(format!("verify: {e}"), None))?;
                 return Ok(CallToolResult::success(vec![Content::json(json)?]));
             }
             let h = self.handle().map_err(internal)?;
