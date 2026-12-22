@@ -3158,15 +3158,24 @@ pub struct BatchOutcome {
 }
 
 /// A document key is always a forward relative path under a root — the walk builds every legitimate
-/// one with `doc_key` — so an absolute key, or one carrying a `..` component, did not come from the
-/// walk. `doc_file_in` only JOINS (`store.rs:265-277`), so such a key would address a file outside
-/// the corpus, and a batch would then index or delete it.
+/// one with `doc_key` — so any other shape did not come from the walk. `doc_file_in` only JOINS
+/// (`store.rs:265-277`), so such a key would address a file outside the corpus, and a batch would
+/// then index or delete it.
+///
+/// An ALLOWLIST, not a denylist. On Windows — this project's primary platform — `C:x.md` is
+/// drive-relative: it carries a `Prefix` but no `RootDir`, so `is_absolute()` is false and there is
+/// no `..` to spot, yet `Path::join` discards the base whenever the joined path has a prefix, so
+/// `root.join("C:x.md")` is `C:x.md`. `\x.md` escapes the same way. Requiring every component to be
+/// `Normal` (or `CurDir`) rejects `Prefix`, `RootDir` and `ParentDir` together, and every key the
+/// walk produces is a chain of plain components.
 fn key_stays_under_its_root(key: &str) -> bool {
-    let p = Path::new(key);
-    !p.is_absolute()
-        && !p
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+    !key.is_empty()
+        && Path::new(key).components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
 }
 
 /// Order `index_documents_locked_at` extracted in, for `a_batch_extracts_in_ascending_file_size`.
@@ -4448,6 +4457,32 @@ mod incremental_tests {
             outside.exists(),
             "the file outside the corpus was not touched"
         );
+    }
+
+    /// A denylist here is wrong on Windows, which is this project's primary platform. `C:x.md` is
+    /// drive-RELATIVE: it carries a `Prefix` but no `RootDir`, so `is_absolute()` is false and it
+    /// has no `..` — yet `Path::join` discards the base when the joined path has a prefix, so
+    /// `notes_dir.join("C:x.md")` is `C:x.md`. `\x.md` escapes the same way (a `RootDir` with no
+    /// prefix is not absolute on Windows either, and joining it yields the base's drive root).
+    /// Every legitimate key is a chain of plain components, so the test is an allowlist.
+    #[test]
+    fn a_document_key_must_be_plain_components_all_the_way_down() {
+        for ok in ["a.md", "sub/dir/a.md", "./a.md", "a b/c.md"] {
+            assert!(key_stays_under_its_root(ok), "{ok} is a legitimate key");
+        }
+        for bad in [
+            "",
+            "../a.md",
+            "sub/../../a.md",
+            "/a.md",
+            "C:x.md",
+            "C:/Windows/system.ini",
+        ] {
+            assert!(
+                !key_stays_under_its_root(bad),
+                "{bad} must not be accepted as a key under a root"
+            );
+        }
     }
 
     /// Write a note under `.glossa/notes` and index it the single-note way.
