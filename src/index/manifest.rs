@@ -51,8 +51,26 @@ impl Default for Manifest {
     }
 }
 
-fn manifest_path(dir: &Path) -> std::path::PathBuf {
+/// Where the manifest lives under a state base. `pub(crate)` because its MTIME is a signal two
+/// other modules need — it is how a caller tells that the committed state advanced, including when
+/// another PROCESS advanced it — and three hand-rolled `join(".glossa").join("manifest.json")`
+/// chains is two too many.
+pub(crate) fn manifest_path(dir: &Path) -> std::path::PathBuf {
     dir.join(".glossa").join("manifest.json")
+}
+
+/// The manifest's last-write time in nanoseconds since the epoch, or `0` when it cannot be read
+/// (no manifest yet, or a transient share failure). Monotonic per write, so a caller can keep the
+/// last value it saw and detect that SOMEBODY committed — itself, an earlier call, or a peer
+/// process. Nanoseconds rather than [`FileSig`]'s seconds: two commits inside one second are
+/// ordinary, and a second-granularity signal would miss the later one.
+pub(crate) fn manifest_mtime_nanos(dir: &Path) -> u64 {
+    std::fs::metadata(manifest_path(dir))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 /// Atomically publish `data` to `path`: write a unique sibling temp file, then rename over the

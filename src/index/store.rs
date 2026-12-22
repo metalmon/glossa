@@ -371,6 +371,25 @@ impl DocIndex {
         Ok(())
     }
 
+    /// Rebuild this handle's reader with no filesystem watcher, so a test can reproduce the
+    /// network-share reality deterministically instead of racing tantivy's default
+    /// `OnCommitWithDelay`.
+    ///
+    /// Two tests in this module already do exactly this inline (`ReloadPolicy::Manual` on
+    /// `self.reader`, which is private); a third lives in `index::freshen` and cannot reach the
+    /// field, and a test that depends on the watcher NOT firing within half a second is a flake
+    /// waiting to happen. Test-only on purpose: production must never defeat the watcher, since
+    /// where it does work it is free.
+    #[cfg(test)]
+    pub(crate) fn defeat_watcher_for_test(&mut self) {
+        self.reader = self
+            .index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .expect("a manual reader over an already-open index");
+    }
+
     /// The primary corpus root — the first configured root, or `state_base` if somehow there are
     /// none (defensive; every real `DocIndex` has at least one root). Used by callers that still
     /// walk/anchor a single tree; multi-root-aware iteration is Task 5.

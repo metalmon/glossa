@@ -562,10 +562,13 @@ impl GlossaServer {
         let f = self.freshener.clone();
         // `None`: the reader swap for this face is `mark_dirty`, which also stamps the debounce
         // clock the maintenance loop waits on. Handing the reader to `freshen` as well would open
-        // a second `DocIndex` per changed pass for nothing.
-        let res = tokio::task::spawn_blocking(move || f.freshen(None)).await;
+        // a second `DocIndex` per changed pass for nothing. Because of that `None` this face has to
+        // be TOLD whether a refresh is owed — `corpus_changed()` alone answers "did this pass do
+        // work", which is false exactly when a PEER PROCESS did the indexing and our reader is the
+        // one left behind.
+        let res = tokio::task::spawn_blocking(move || f.freshen_reporting_refresh(None)).await;
         self.indexing.fetch_sub(1, Ordering::AcqRel);
-        if let Ok(outcome) = res {
+        if let Ok((outcome, refresh_owed)) = res {
             if let crate::index::freshen::Outcome::Ran(stats) = &outcome {
                 self.transient_failures_last_pass
                     .store(stats.transient_failures as u64, Ordering::Relaxed);
@@ -576,7 +579,7 @@ impl GlossaServer {
                 self.empty_mount_holds
                     .store(stats.empty_mount_holds as u64, Ordering::Relaxed);
             }
-            if outcome.corpus_changed() {
+            if refresh_owed {
                 self.mark_dirty();
             }
             // A pass that COMPLETED warms the index; one that was contended or failed did not look

@@ -157,6 +157,10 @@ pub struct Freshener {
     /// stopped, which is right for every face where nobody is waiting to shut down.
     cancel: Option<Arc<AtomicBool>>,
     last_ms: AtomicU64,
+    /// The manifest mtime this instance saw after its last pass; `0` until the first one. The
+    /// served reader must follow the COMMITTED state, not merely this pass's own work, and those
+    /// are different things the moment a second process indexes the same corpus.
+    last_manifest_nanos: AtomicU64,
 }
 
 impl Freshener {
@@ -168,7 +172,21 @@ impl Freshener {
             discovery_budget: None,
             cancel: None,
             last_ms: AtomicU64::new(0),
+            last_manifest_nanos: AtomicU64::new(0),
         }
+    }
+
+    /// Did the committed state advance since this instance last looked? Records the new value
+    /// either way, so the answer is "since MY last pass", not "since the file was written".
+    ///
+    /// The first call records a baseline and answers `false`: a freshly built `Freshener` sits
+    /// beside a reader its caller has just opened, so there is nothing to catch up with — and a
+    /// face that builds one PER PASS would otherwise reopen the index on every single pass, which
+    /// is the cost this check exists to avoid.
+    fn committed_state_advanced(&self) -> bool {
+        let cur = crate::index::manifest::manifest_mtime_nanos(&self.state_base);
+        let prev = self.last_manifest_nanos.swap(cur, Ordering::Relaxed);
+        prev != 0 && cur > prev
     }
 
     /// Override the peer-lock wait. The default matches what the MCP server has always passed.
@@ -240,8 +258,25 @@ impl Freshener {
     /// tantivy's auto-reload rides a filesystem watcher that is dead on the network folders this
     /// engine targets.
     pub fn freshen(&self, reader: Option<&dyn ReaderSwap>) -> Outcome {
+        self.freshen_reporting_refresh(reader).0
+    }
+
+    /// [`Freshener::freshen`], plus whether a reader refresh is OWED — because this pass moved
+    /// documents, or because the committed state advanced under it (a PEER PROCESS indexed the same
+    /// corpus).
+    ///
+    /// For the caller that passes `reader: None` on purpose because its own swap does more
+    /// ([`crate::mcp`]'s `mark_dirty`, which also stamps the generalize debounce). Such a caller
+    /// must NOT gate that hook on [`Outcome::corpus_changed`] alone: that answers "did this pass do
+    /// work", and a peer's commit is exactly the case where the answer is no and the reader is
+    /// nonetheless behind.
+    ///
+    /// The answer travels with the call rather than through a field on `self`, which was the first
+    /// shape tried and is wrong: two concurrent `freshen_now` calls would race to set and read it,
+    /// and a pass the window skipped would leave the previous one's answer standing.
+    pub fn freshen_reporting_refresh(&self, reader: Option<&dyn ReaderSwap>) -> (Outcome, bool) {
         if !self.due_now() {
-            return Outcome::Skipped;
+            return (Outcome::Skipped, false);
         }
         self.last_ms
             .store(crate::trace::now_ms(), Ordering::Relaxed);
@@ -266,7 +301,21 @@ impl Freshener {
             Err(e) => Outcome::Failed(format!("{e:#}")),
         };
 
-        if outcome.corpus_changed() {
+        // `corpus_changed()` answers "did THIS pass move documents", and that is not the question
+        // the reader cares about. When a PEER PROCESS indexed the corpus, the dirsig it wrote
+        // already matches what we compute, so our pass reports `Fresh` — zero added, zero removed —
+        // and the peer wrote the manifest too, so a per-document staleness check sees nothing wrong
+        // either. Gating the swap on this pass's own work therefore serves an old tantivy snapshot
+        // until a change WE make happens to move it, and multiple processes on one corpus is the
+        // documented deployment (see `index::lock`'s header), not a corner. The manifest's mtime is
+        // the cheap signal for "somebody committed" — one `stat` per pass, ~1.7 ms on a share.
+        //
+        // Evaluated BEFORE the `||` on purpose: the check records its baseline as a side effect, so
+        // short-circuiting past it on a pass that DID move documents would leave the stored value
+        // two passes stale and mis-answer the next one.
+        let advanced = self.committed_state_advanced();
+        let owed = outcome.corpus_changed() || advanced;
+        if owed {
             if let Some(h) = reader {
                 if let Err(e) = h.refresh_reader() {
                     tracing::warn!(
@@ -276,13 +325,84 @@ impl Freshener {
                 }
             }
         }
-        outcome
+        (outcome, owed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A commit made by ANOTHER PROCESS must reach our served reader, and before this test nothing
+    /// made it.
+    ///
+    /// The shape of the bug: a peer indexes the corpus, so the dirsig it writes already matches
+    /// what our pass computes. Our pass therefore reports `PassOutcome::Fresh`, which flattens to
+    /// `Ran(IndexStats::default())` — zero added, zero removed — so `corpus_changed()` is false and
+    /// the swap below never runs. The manifest is fresh too (the peer wrote it), so a per-document
+    /// staleness check sees nothing wrong either: the server keeps serving an old tantivy snapshot
+    /// indefinitely, until a change WE make happens to move it. Multiple processes on one corpus is
+    /// the documented deployment (`index::lock`'s own header), so this is the normal case, not a
+    /// corner.
+    #[test]
+    fn a_peer_commit_reaches_our_reader_even_though_our_pass_finds_nothing() {
+        // Every pass in this test must be owed, so the window cannot swallow the second one.
+        let _w = pin_rescan_window("0");
+
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().to_path_buf(),
+        }];
+
+        // Our face indexes once and serves from a long-lived handle. The watcher is defeated so
+        // this reproduces the network-share reality deterministically — with tantivy's default
+        // `OnCommitWithDelay` the local watcher can fire mid-test and hide the defect.
+        crate::index::store::index_dir_at(&roots, state.path(), false).unwrap();
+        let mut served = crate::index::store::DocIndex::open_or_create_at(&roots, state.path())
+            .expect("open the served index");
+        served.defeat_watcher_for_test();
+        let handle = IndexHandle::from_index(served);
+        assert!(
+            handle.index().search("beta", 10).unwrap().is_empty(),
+            "sanity: the new document does not exist yet"
+        );
+
+        let f = Freshener::new(roots.clone(), state.path());
+        // One pass with nothing to find, so the Freshener has observed the committed state once.
+        // Without this the test would pass on a first-pass refresh rather than on the peer's.
+        let (first, owed_first) = f.freshen_reporting_refresh(Some(&handle));
+        assert!(!first.corpus_changed(), "nothing moved yet ({first:?})");
+        assert!(
+            !owed_first,
+            "a quiet pass over an unchanged corpus owes no refresh"
+        );
+
+        // A PEER PROCESS adds a document and indexes it: index, manifest AND dirsig all advance —
+        // which is exactly what leaves OUR next pass with nothing to do.
+        std::fs::write(corpus.path().join("b.md"), "# B\n\nbeta\n").unwrap();
+        crate::index::store::index_dir_at(&roots, state.path(), false).unwrap();
+
+        let (out, owed) = f.freshen_reporting_refresh(Some(&handle));
+
+        assert!(
+            !out.corpus_changed(),
+            "precondition: our pass found nothing to do, which is the whole problem ({out:?})"
+        );
+        // The contract `mcp::GlossaServer::freshen_now` depends on: it passes `reader: None` and
+        // runs `mark_dirty` itself, so it is this boolean — not `corpus_changed()` — that has to be
+        // true here, or the server face keeps the bug this test is about.
+        assert!(
+            owed,
+            "a peer's commit must be REPORTED as owing a refresh ({out:?})"
+        );
+        assert!(
+            !handle.index().search("beta", 10).unwrap().is_empty(),
+            "a peer's commit must reach our reader even when our own pass moved nothing ({out:?})"
+        );
+    }
 
     /// Restores `GLOSSA_MIN_RESCAN_MS` on drop, so a panicking test cannot leak its window into
     /// whatever runs next in the same binary.
