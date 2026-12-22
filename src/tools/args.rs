@@ -360,7 +360,7 @@ pub(crate) struct SourceFileArgs {
         deserialize_with = "crate::json_util::deserialize_opt_bool_loose"
     )]
     #[schemars(
-        description = "convert a DOCX to PDF before delivering it; default false. Off by default because the converter does not render Word content controls (`<w:sdt>`), so a document that uses them loses that text silently — the original always opens correctly"
+        description = "convert a DOCX to PDF before delivering it; default false. Off by default because the original is the file its author wrote and every client can open it; conversion re-lays the document out with its own pagination, not Word's"
     )]
     pub(crate) as_pdf: Option<bool>,
     #[serde(
