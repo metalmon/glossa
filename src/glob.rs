@@ -5,7 +5,6 @@
 use crate::index::store::DocIndex;
 use globset::{GlobBuilder, GlobMatcher};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Discovery aliases: agents often send `**/*` to list everything.
@@ -68,16 +67,14 @@ pub fn path_matches_fs(matcher: &GlobMatcher, path: &Path) -> bool {
 /// number (for PDFs: last page number; every page 1..N is addressable after indexing). Sorted by path.
 pub fn glob_docs(idx: &DocIndex, pattern: &str) -> anyhow::Result<Vec<(String, u64)>> {
     let matcher = compile_glob(pattern)?;
-    let mut by_path: BTreeMap<String, u64> = BTreeMap::new();
-    idx.iter_chunks(|path, ord, _ft, _body| {
-        if path_matches(&matcher, path) {
-            let e = by_path.entry(path.to_string()).or_insert(0);
-            if ord > *e {
-                *e = ord;
-            }
-        }
-    })?;
-    Ok(by_path.into_iter().collect())
+    // From the term dictionary, not the stored records: this answers about PATHS and counts, and
+    // `iter_chunks` would decompress every chunk's text in the corpus to tell us the same thing.
+    Ok(idx
+        .doc_chunks()?
+        .into_iter()
+        .filter(|d| path_matches(&matcher, &d.key))
+        .map(|d| (d.key, d.chunks))
+        .collect())
 }
 
 #[cfg(test)]
@@ -152,6 +149,29 @@ mod tests {
         let manual = glob_docs(&idx, "*MODULE*").unwrap();
         assert_eq!(manual, vec![("kb\\Übersicht MODULE.pdf".to_string(), 2)]);
         assert!(glob_docs(&idx, "*nomatch*").unwrap().is_empty());
+    }
+
+    /// The lever has to be WIRED, not merely to exist: `glob_docs` asked the same question through
+    /// `iter_chunks`, which fetches every chunk's stored record to read a path off it.
+    #[test]
+    fn glob_docs_reads_no_stored_record() {
+        let (_d, idx) = idx_with(&[
+            ("a.pdf", "p.1", "x"),
+            ("a.pdf", "p.2", "y"),
+            ("b.md", "S1", "z"),
+        ]);
+        let before = crate::index::store::stored_fetch_probe::count();
+        let docs = glob_docs(&idx, "**/*").unwrap();
+        assert_eq!(
+            crate::index::store::stored_fetch_probe::count(),
+            before,
+            "a question about paths must not decompress chunk text"
+        );
+        assert_eq!(
+            docs,
+            vec![("a.pdf".to_string(), 2), ("b.md".to_string(), 1)],
+            "and the answer is unchanged"
+        );
     }
 
     #[test]

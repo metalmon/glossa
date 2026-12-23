@@ -14,8 +14,6 @@ use crate::root::Root;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::index::store::NOTE_FILE_TYPE;
-
 /// `dirsig`'s unit. Divided out exactly once, here.
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
@@ -69,14 +67,14 @@ pub struct Snapshot {
 pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Result<Snapshot> {
     let manifest = Manifest::load(state_base);
 
-    // One pass over the index: a doc's chunk count, and whether it is a note. `glob_docs` would
-    // answer the first but drops `file_type`, which is the only authority on the second.
-    let mut indexed: BTreeMap<String, (u64, bool)> = BTreeMap::new();
-    idx.iter_chunks(|path, ord, ft, _body| {
-        let e = indexed.entry(path.to_string()).or_insert((0, false));
-        e.0 = e.0.max(ord);
-        e.1 |= ft == NOTE_FILE_TYPE;
-    })?;
+    // Both facts from the term dictionary. This used to be `idx.iter_chunks`, which fetches each
+    // chunk's whole stored record — body included — so a question about names and dates decompressed
+    // every chunk's text in the corpus. The owner measured tens of seconds on `E:/`.
+    let indexed: BTreeMap<String, (u64, bool)> = idx
+        .doc_chunks()?
+        .into_iter()
+        .map(|d| (d.key, (d.chunks, d.is_note)))
+        .collect();
 
     let mut entries: Vec<Entry> = Vec::with_capacity(indexed.len() + manifest.files.len());
     for (key, (chunks, is_note)) in &indexed {
@@ -261,6 +259,39 @@ mod tests {
     fn snap(idx: &DocIndex, base: &Path) -> Snapshot {
         let roots = idx.roots.clone();
         snapshot(idx, &roots, base).unwrap()
+    }
+
+    /// `kb fd` answers about names, dates and sizes. It must not decompress a single chunk's text to
+    /// do it — the owner measured tens of seconds on `E:/`, and the cost was one `iter_chunks` pass
+    /// fetching every chunk's whole stored record for two fields.
+    ///
+    /// Wiring, not capability: the cheap primitive existed one commit before this and `snapshot`
+    /// still went the expensive way.
+    #[test]
+    fn a_snapshot_reads_no_stored_record() {
+        let d = corpus();
+        let idx = DocIndex::open_or_create(d.path()).unwrap();
+        // Three chunks for `two.md`, so the count is not trivially 1.
+        idx.write_chunks(&[
+            chunk("one.md", "md"),
+            chunk("two.md", "md"),
+            chunk("two.md", "md"),
+            chunk("two.md", "md"),
+        ])
+        .unwrap();
+        let before = crate::index::store::stored_fetch_probe::count();
+        let s = snap(&idx, d.path());
+        assert_eq!(
+            crate::index::store::stored_fetch_probe::count(),
+            before,
+            "no chunk text may be read to answer a question about names and dates"
+        );
+        assert_eq!(
+            find(&s, "two.md").chunks,
+            Some(3),
+            "and the chunk count is still right: {:?}",
+            s.entries
+        );
     }
 
     #[test]

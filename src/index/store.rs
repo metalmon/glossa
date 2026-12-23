@@ -1816,15 +1816,28 @@ pub struct DocChunks {
     pub is_note: bool,
 }
 
-/// Stored-document fetches made by [`DocIndex::iter_chunks`], process-wide.
+/// Stored-document fetches made by [`DocIndex::iter_chunks`] on THIS thread.
 ///
 /// `searcher.doc(addr)` decompresses and deserialises a chunk's WHOLE stored record, body included,
 /// so a caller that ignores the body still pays for every chunk's text. This counter is what lets a
 /// test assert that a path-only question asks no such question — the cost is invisible in the
 /// answer, which is how `fd` came to spend tens of seconds on a query about names and dates.
+///
+/// Thread-local, not a process-global atomic, and the distinction is not cosmetic: tests run in
+/// parallel, so a global counter reads every sibling test's fetches between a `before` and its
+/// assertion. It is sound here because these callers run `iter_chunks` on the calling thread — no
+/// pool — unlike `read_fault`, where thread-locality was the defect.
 #[cfg(test)]
-pub(crate) static STORED_DOC_FETCHES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+pub(crate) mod stored_fetch_probe {
+    use std::cell::Cell;
+    thread_local! { static N: Cell<usize> = const { Cell::new(0) }; }
+    pub fn record() {
+        N.with(|n| n.set(n.get() + 1));
+    }
+    pub fn count() -> usize {
+        N.with(|n| n.get())
+    }
+}
 
 impl DocIndex {
     /// Visit every stored chunk: `f(path, ord, file_type, body)`. Used by grep's full scan.
@@ -1839,7 +1852,7 @@ impl DocIndex {
         for addr in docs {
             let d: TantivyDocument = searcher.doc(addr)?;
             #[cfg(test)]
-            STORED_DOC_FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stored_fetch_probe::record();
             let s = |fld| d.get_first(fld).and_then(|v| v.as_str()).unwrap_or("");
             let ord = d
                 .get_first(self.fields.ord)
@@ -1974,7 +1987,7 @@ impl DocIndex {
         for addr in docs {
             let d: TantivyDocument = searcher.doc(addr)?;
             #[cfg(test)]
-            STORED_DOC_FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stored_fetch_probe::record();
             let s = |fld| d.get_first(fld).and_then(|v| v.as_str()).unwrap_or("");
             let ord = d
                 .get_first(self.fields.ord)
@@ -4773,10 +4786,10 @@ mod incremental_tests {
         index_dir_at(&roots, state.path(), false).unwrap();
 
         let idx = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
-        let before = STORED_DOC_FETCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let before = stored_fetch_probe::count();
         let counts = idx.doc_chunks().unwrap();
         assert_eq!(
-            STORED_DOC_FETCHES.load(std::sync::atomic::Ordering::Relaxed),
+            stored_fetch_probe::count(),
             before,
             "not one stored record may be fetched to answer this"
         );
