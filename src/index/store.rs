@@ -2398,16 +2398,6 @@ pub fn ensure_fresh_at(
         };
     }
 
-    // The rescan window, which for a one-shot process can only come off disk: `Freshener`'s own
-    // window is a field that is zero in every new process, and a fresh one is always due by
-    // documented contract. Without this, a shell loop (`for f in …; do kb read "$f"; done`) pays a
-    // directory-map walk per iteration.
-    if let Some(t) = read_last_scan_ms(state_base) {
-        if crate::trace::now_ms().saturating_sub(t) < min_rescan_ms() {
-            return Ok(nothing_done());
-        }
-    }
-
     // No discovery budget and no cancel flag: an unfinished walk here has no background pass to
     // finish it, so leaving directories for "the next pass" leaves them for nobody. A zero lock
     // timeout keeps today's answer to a peer holding `index.lock` — one failed `try_lock`, then
@@ -2424,12 +2414,6 @@ pub fn ensure_fresh_at(
             // found nothing — mean the same thing here, so both fill it from the manifest.
             if s.added == 0 && s.removed == 0 && s.unchanged == 0 {
                 s.unchanged = manifest.files.len() + manifest.notes.len();
-            }
-            // Only a pass that settled everything records that it looked. A hold — a dir whose file
-            // moved under the pass, a transient read, an empty mount — expects a NEXT pass, and
-            // suppressing that for the window is the opposite of what the hold is for.
-            if s.unsettled_holds == 0 {
-                write_last_scan_ms(state_base, crate::trace::now_ms());
             }
             Ok(s)
         }
@@ -2656,44 +2640,6 @@ fn write_dirsig(dir: &Path, map: &BTreeMap<String, u128>) {
     };
     // Atomic + retry (temp + rename past transient Windows Access-denied). Best-effort.
     let _ = crate::index::manifest::atomic_write(&glossa.join("dirsig"), s.as_bytes());
-}
-
-/// Epoch milliseconds of the last COMPLETED discovery walk, or `None` when there is no usable
-/// stamp.
-///
-/// This is how a ONE-SHOT process honours the rescan window at all. [`Freshener`]'s own window
-/// lives in a field that is zero in every new process, and by documented contract a fresh
-/// `Freshener` is always due. Nor can the window ride an existing file: a pass that finds nothing
-/// changed writes neither the manifest nor `dirsig` — both return early — so neither mtime records
-/// when we last *looked*.
-///
-/// Its own file rather than a manifest field, because a field would make every no-op pass save the
-/// manifest in order to record that it looked: a full-file read-modify-write (≈19 MB extrapolated
-/// at 100k documents) to record that nothing happened.
-///
-/// Anything unusable reads as `None`, which means DUE — absent, empty, unparseable, or a value in
-/// the future. The last is the one worth naming: a clock that jumped forward would otherwise
-/// suppress every pass until real time caught up.
-///
-/// [`Freshener`]: crate::index::freshen::Freshener
-pub(crate) fn read_last_scan_ms(state_base: &Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(state_base.join(".glossa").join("lastscan")).ok()?;
-    let v = raw.trim().parse::<u64>().ok()?;
-    (v <= crate::trace::now_ms()).then_some(v)
-}
-
-/// Record that discovery completed a walk at `now_ms`. Best-effort by design: the pass has already
-/// happened and failing to note it costs one extra walk, so the signature has nowhere to put an
-/// error and nothing useful to do with one.
-pub(crate) fn write_last_scan_ms(state_base: &Path, now_ms: u64) {
-    let glossa = state_base.join(".glossa");
-    if std::fs::create_dir_all(&glossa).is_err() {
-        return;
-    }
-    let _ = crate::index::manifest::atomic_write(
-        &glossa.join("lastscan"),
-        now_ms.to_string().as_bytes(),
-    );
 }
 
 /// Index one file into an already-open writer + graph: drops the file's old chunks and
@@ -4655,52 +4601,6 @@ mod incremental_tests {
     use std::fs;
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
-    /// Every unusable stamp must read as DUE. A corrupt or clock-skewed value that read as "we
-    /// looked recently" would gate the pass for as long as it stayed wrong — and in the future
-    /// case, for as long as it took real time to catch up.
-    #[test]
-    fn an_unreadable_last_scan_reads_as_due() {
-        let dir = tempfile::tempdir().unwrap();
-        let glossa = dir.path().join(".glossa");
-        fs::create_dir_all(&glossa).unwrap();
-        let p = glossa.join("lastscan");
-
-        assert_eq!(read_last_scan_ms(dir.path()), None, "absent");
-
-        fs::write(&p, "").unwrap();
-        assert_eq!(read_last_scan_ms(dir.path()), None, "empty");
-
-        fs::write(&p, "garbage").unwrap();
-        assert_eq!(read_last_scan_ms(dir.path()), None, "unparseable");
-
-        fs::write(&p, (crate::trace::now_ms() + 86_400_000).to_string()).unwrap();
-        assert_eq!(read_last_scan_ms(dir.path()), None, "a day in the future");
-
-        let now = crate::trace::now_ms();
-        fs::write(&p, now.to_string()).unwrap();
-        assert_eq!(
-            read_last_scan_ms(dir.path()),
-            Some(now),
-            "a usable stamp reads back"
-        );
-    }
-
-    /// Recording that we looked is best-effort: the pass has already happened, and failing to note
-    /// it costs one extra walk. A command must not fail because of it.
-    #[test]
-    fn a_last_scan_write_failure_is_not_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        // A FILE where `.glossa/` would go, so `create_dir_all` cannot succeed on either platform.
-        let state = dir.path().join("state");
-        fs::write(&state, b"not a directory").unwrap();
-        write_last_scan_ms(&state, crate::trace::now_ms());
-        assert_eq!(
-            read_last_scan_ms(&state),
-            None,
-            "nothing was written, and nothing panicked"
-        );
-    }
-
     /// A corpus whose FIRST indexing came through the freshen path must not be left recorded at a
     /// schema version it was never written at.
     ///
@@ -4770,47 +4670,6 @@ mod incremental_tests {
         assert!(
             !walked.iter().any(|p| p.ends_with("b")),
             "the untouched one is NOT: {walked:?}"
-        );
-    }
-
-    /// The window a one-shot process honours through `.glossa/lastscan`, and the proof that it is
-    /// the window doing it: clearing the stamp lets the same call through.
-    ///
-    /// The first pass is deliberately QUIESCENT. A pass that indexes a just-written file holds its
-    /// directory (it may still be mid-copy), and a held directory must not have the next pass
-    /// suppressed — so such a pass writes no stamp, by design.
-    #[test]
-    fn a_cli_freshen_inside_the_window_does_nothing() {
-        use crate::root::Root;
-        let c = tempfile::tempdir().unwrap();
-        fs::write(c.path().join("one.md"), "alpha").unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let roots = [Root {
-            label: String::new(),
-            path: c.path().into(),
-        }];
-        index_dir_at(&roots, state.path(), true).unwrap();
-
-        ensure_fresh_at(&roots, state.path()).unwrap();
-        assert!(
-            read_last_scan_ms(state.path()).is_some(),
-            "a pass that settled everything records that it looked"
-        );
-
-        fs::write(c.path().join("late.md"), "late").unwrap();
-        let gated = ensure_fresh_at(&roots, state.path()).unwrap();
-        assert_eq!(gated.added, 0, "inside the window, nothing is walked");
-        assert!(
-            !Manifest::load(state.path()).files.contains_key("late.md"),
-            "and nothing is indexed"
-        );
-
-        fs::remove_file(state.path().join(".glossa").join("lastscan")).unwrap();
-        let after = ensure_fresh_at(&roots, state.path()).unwrap();
-        assert_eq!(
-            after.added, 1,
-            "without the stamp the very same call indexes it — the window was the only thing \
-             holding it back"
         );
     }
 
@@ -4896,8 +4755,8 @@ mod incremental_tests {
             "an unmounted root removes NOTHING: {stats:?}"
         );
         assert!(
-            read_last_scan_ms(state.path()).is_none(),
-            "a pass carrying holds does not suppress the next one: {stats:?}"
+            stats.unsettled_holds > 0,
+            "the root is HELD, which is what keeps the next pass re-diffing it: {stats:?}"
         );
     }
 
