@@ -2400,7 +2400,7 @@ fn read_retry_backoff_ms() -> u64 {
 /// (Task 10, D1). Bounds `reindex_dirs_at_locked`'s scoped per-dir walk on the latency-bounded
 /// `freshen_blocking_at` path only; `kb index` (`index_dir_at_locked`) is unbounded (`deadline:
 /// None`) and always uses the full `read_retries()` budget, never this one.
-fn freshen_deadline_ms() -> u64 {
+pub(crate) fn freshen_deadline_ms() -> u64 {
     std::env::var("GLOSSA_FRESHEN_DEADLINE_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -4229,6 +4229,42 @@ pub enum PassOutcome {
 ///
 /// The flattening delegate below is kept for the callers that only ever ask "what moved"; anything
 /// that has to decide whether to retry must use this one.
+/// The body of a freshness pass, with `index.lock` ALREADY HELD by the caller.
+///
+/// Split out of [`freshen_blocking_reporting_at`] so `index::Worker` can run a pass under the lock
+/// it holds for the whole job. Calling the lock-taking form from in there would ask `fs4` for a lock
+/// this process already owns and get `Contended` back from itself.
+///
+/// `cur` is the directory map the caller observed BEFORE taking the lock — the walk is deliberately
+/// outside, so a cancellation there costs only the walk.
+pub(crate) fn freshen_pass_locked_at(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    cur: &BTreeMap<String, u128>,
+    discovery_deadline: std::time::Instant,
+    cancel: CancelCheck<'_>,
+) -> anyhow::Result<IndexStats> {
+    // Compute the dir-map diff against the last-indexed state and reindex only the changed/added/
+    // removed corpus dirs (scoped, sublinear pass). On first run / migration `stored` is empty, so
+    // every dir is `added` and the scoped pass reindexes everything — equivalent to a full pass,
+    // self-healing.
+    let stored = read_dirsig(state_base).unwrap_or_default();
+    let (changed, added, removed) = diff_corpus_dirs(&stored, cur);
+    let notes_touched = notes_submap_changed(&stored, cur);
+    reindex_dirs_at_locked(
+        roots,
+        state_base,
+        cur,
+        &changed,
+        &added,
+        &removed,
+        notes_touched,
+        Some(discovery_deadline),
+        read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
+        cancel,
+    )
+}
+
 pub fn freshen_blocking_reporting_at(
     roots: &[crate::root::Root],
     state_base: &Path,
@@ -4251,26 +4287,8 @@ pub fn freshen_blocking_reporting_at(
     let lock_deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(_guard) = crate::index::lock::try_index_lock(state_base) {
-            // We own the lock: compute the dir-map diff against the last-indexed state and
-            // reindex only the changed/added/removed corpus dirs (scoped, sublinear pass).
-            // On first run / migration `stored` is empty, so every dir is `added` and the
-            // scoped pass reindexes everything -- equivalent to a full pass, self-healing.
-            let stored = read_dirsig(state_base).unwrap_or_default();
-            let (changed, added, removed) = diff_corpus_dirs(&stored, &cur);
-            let notes_touched = notes_submap_changed(&stored, &cur);
-            return reindex_dirs_at_locked(
-                roots,
-                state_base,
-                &cur,
-                &changed,
-                &added,
-                &removed,
-                notes_touched,
-                Some(deadline),
-                read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
-                cancel,
-            )
-            .map(PassOutcome::Ran);
+            return freshen_pass_locked_at(roots, state_base, &cur, deadline, cancel)
+                .map(PassOutcome::Ran);
         }
         // Another process is indexing. If it already reached our observed state, we are fresh.
         if read_dirsig(state_base).as_ref() == Some(&cur) {
