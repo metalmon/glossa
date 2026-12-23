@@ -903,7 +903,9 @@ impl Worker {
             &self.roots,
             &self.state_base,
             &cur,
-            deadline,
+            // `Some`: the worker's pass is the serve-stale one, budgeted as it always was. `None`
+            // there means an unbounded walk and belongs to the one-shot CLI face.
+            Some(deadline),
             cancel,
         )
         .map(Done::Passed)

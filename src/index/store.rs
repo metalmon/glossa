@@ -4413,11 +4413,20 @@ pub enum PassOutcome {
 ///
 /// `cur` is the directory map the caller observed BEFORE taking the lock — the walk is deliberately
 /// outside, so a cancellation there costs only the walk.
+/// `discovery_deadline` of `None` is an UNBOUNDED walk, for a one-shot face where an unfinished
+/// walk has no background pass to finish it (the CLI). `Some(_)` is the serve-stale path: the
+/// scoped per-dir walk stops between dirs once it passes and holds back what it did not reach.
+///
+/// That choice also sets the retry split, rather than a second parameter a caller must remember to
+/// keep consistent with it: an unbounded pass spends the configured `read_retries()`, a bounded one
+/// `read_retries().min(1)`, because full retries would multiply the wall cost a slow network read
+/// already threatens the deadline with. `reindex_dirs_at_locked`'s own parameter doc states that
+/// rule for its two caller kinds; deriving it here keeps one source of truth.
 pub(crate) fn freshen_pass_locked_at(
     roots: &[crate::root::Root],
     state_base: &Path,
     cur: &BTreeMap<String, u128>,
-    discovery_deadline: std::time::Instant,
+    discovery_deadline: Option<std::time::Instant>,
     cancel: CancelCheck<'_>,
 ) -> anyhow::Result<IndexStats> {
     // Compute the dir-map diff against the last-indexed state and reindex only the changed/added/
@@ -4435,17 +4444,39 @@ pub(crate) fn freshen_pass_locked_at(
         &added,
         &removed,
         notes_touched,
-        Some(discovery_deadline),
-        read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
+        discovery_deadline,
+        match discovery_deadline {
+            // The retry split, derived from the budget — see this function's doc comment.
+            None => read_retries(),
+            Some(_) => read_retries().min(1),
+        },
         cancel,
     )
+}
+
+/// How long discovery may keep taking directories before it leaves the rest to the next pass.
+///
+/// Three states rather than `Option<Duration>`, because the absent case was already taken: `None`
+/// meant "read `GLOSSA_FRESHEN_DEADLINE_MS`", leaving no way to say "no budget at all". A sentinel
+/// `Duration::MAX` was rejected — it reads as a timeout at every site that compares against it, and
+/// a reader cannot tell "effectively never" from "the author meant a deadline here".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryBudget {
+    /// `GLOSSA_FRESHEN_DEADLINE_MS` (3 s). Freshness before serving, where somebody waits.
+    EnvDefault,
+    /// An explicit budget. The first collection of a newly added folder takes a long one: nobody
+    /// waits on it, and a short budget turns a large folder into "indexing forever".
+    Fixed(std::time::Duration),
+    /// No budget. For a ONE-SHOT face, where an unfinished walk has no background pass to finish
+    /// it — see `docs/superpowers/specs/2026-12-23-cli-freshness-design.md`.
+    Unbounded,
 }
 
 pub fn freshen_blocking_reporting_at(
     roots: &[crate::root::Root],
     state_base: &Path,
     timeout: std::time::Duration,
-    discovery_budget: Option<std::time::Duration>,
+    budget: DiscoveryBudget,
     cancel: CancelCheck<'_>,
 ) -> anyhow::Result<PassOutcome> {
     // The FIRST map, and the only one inside a freshen pass. It runs before the lock is taken, so
@@ -4457,9 +4488,15 @@ pub fn freshen_blocking_reporting_at(
     // Task 10 (D1): the wall budget for DISCOVERY (checked between directory keys inside
     // `scan_scoped_delta_at`'s loop) — separate from `lock_deadline` below, which only bounds how
     // long we spin waiting for a PEER to release `index.lock`.
-    let deadline = std::time::Instant::now()
-        + discovery_budget
-            .unwrap_or_else(|| std::time::Duration::from_millis(freshen_deadline_ms()));
+    // Built HERE, after the map walk and the fast path above, so the walk stays outside the budget
+    // exactly as it was before this became an enum.
+    let deadline = match budget {
+        DiscoveryBudget::Unbounded => None,
+        DiscoveryBudget::Fixed(d) => Some(std::time::Instant::now() + d),
+        DiscoveryBudget::EnvDefault => Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(freshen_deadline_ms()),
+        ),
+    };
     let lock_deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(_guard) = crate::index::lock::try_index_lock(state_base) {
@@ -4497,11 +4534,13 @@ pub fn freshen_blocking_at_with_budget(
     // `Fresh` and `Contended` both flatten to all-zero statistics here, which is exactly the
     // conflation `freshen_blocking_reporting_at` exists to undo. Callers that must decide whether
     // to retry use that function instead of this one.
-    freshen_blocking_reporting_at(roots, state_base, timeout, discovery_budget, None).map(|o| {
-        match o {
-            PassOutcome::Ran(s) => s,
-            PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
-        }
+    let budget = match discovery_budget {
+        None => DiscoveryBudget::EnvDefault,
+        Some(d) => DiscoveryBudget::Fixed(d),
+    };
+    freshen_blocking_reporting_at(roots, state_base, timeout, budget, None).map(|o| match o {
+        PassOutcome::Ran(s) => s,
+        PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
     })
 }
 
@@ -5450,7 +5489,7 @@ alpha beta
             &roots,
             state.path(),
             std::time::Duration::from_secs(5),
-            Some(std::time::Duration::from_secs(60)),
+            DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
             None,
         )
         .unwrap();
@@ -5461,6 +5500,59 @@ alpha beta
             ),
             other => panic!("expected a pass that indexes `late.md`, got {other:?}"),
         }
+    }
+
+    /// What the budget choice actually BUYS, and the only difference a tiny corpus can show: the
+    /// retry split. `with_read_retry` wraps `index_file_into`, so a bounded pass spends one retry
+    /// on a transient read and an unbounded one spends the configured `read_retries()`. Two armed
+    /// failures sit between the two answers.
+    ///
+    /// The fault is armed on a NEW file rather than an in-place edit on purpose: an edit does not
+    /// move the directory's mtime, so the dirsig fast path would answer `Fresh` and no pass would
+    /// run at all.
+    #[test]
+    fn an_unbounded_pass_takes_the_full_read_retry_budget() {
+        fn pass_with(budget: DiscoveryBudget) -> IndexStats {
+            let a = tempfile::tempdir().unwrap();
+            std::fs::write(a.path().join("doc.md"), "# D\nfirst body\n").unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let roots = [crate::root::Root {
+                label: String::new(),
+                path: a.path().into(),
+            }];
+            index_dir_at(&roots, state.path(), true).unwrap();
+
+            std::fs::write(a.path().join("late.md"), "late body").unwrap();
+            let abs = abs_root(a.path()).join("late.md");
+            read_fault::arm_read(&abs, 2, std::io::ErrorKind::TimedOut, None);
+            let out = freshen_blocking_reporting_at(
+                &roots,
+                state.path(),
+                std::time::Duration::from_secs(5),
+                budget,
+                None,
+            )
+            .unwrap();
+            read_fault::clear();
+            match out {
+                PassOutcome::Ran(s) => s,
+                other => panic!("expected a pass that ran, got {other:?}"),
+            }
+        }
+
+        let bounded = pass_with(DiscoveryBudget::EnvDefault);
+        assert_eq!(
+            (bounded.added, bounded.transient_failures),
+            (0, 1),
+            "one retry cannot get past two failures: the document is held, not indexed"
+        );
+
+        let unbounded = pass_with(DiscoveryBudget::Unbounded);
+        assert_eq!(
+            (unbounded.added, unbounded.transient_failures),
+            (1, 0),
+            "the full retry budget gets past both failures"
+        );
     }
 
     /// The dirsig a pass writes must be derived from the map the CALLER diffed against, not from a
@@ -5506,7 +5598,7 @@ alpha beta
             &roots,
             state.path(),
             std::time::Duration::from_secs(5),
-            Some(std::time::Duration::from_secs(60)),
+            DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
             None,
         )
         .unwrap();
@@ -5710,7 +5802,7 @@ alpha beta
                 &roots,
                 state.path(),
                 std::time::Duration::from_secs(5),
-                Some(std::time::Duration::from_secs(60)),
+                DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
                 Some(&check as &(dyn Fn() -> bool + Sync)),
             );
             match out {
@@ -5761,7 +5853,7 @@ alpha beta
             &roots,
             state.path(),
             std::time::Duration::from_secs(5),
-            Some(std::time::Duration::from_secs(60)),
+            DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
             None,
         )
         .expect("an uncancellable pass does not unwind");

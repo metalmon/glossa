@@ -344,7 +344,10 @@ impl Freshener {
                     &self.roots,
                     &self.state_base,
                     self.lock_timeout,
-                    self.discovery_budget,
+                    match self.discovery_budget {
+                        None => crate::index::store::DiscoveryBudget::EnvDefault,
+                        Some(d) => crate::index::store::DiscoveryBudget::Fixed(d),
+                    },
                     check.as_ref().map(|c| c as &(dyn Fn() -> bool + Sync)),
                 ) {
                     Ok(crate::index::store::PassOutcome::Ran(stats)) => Outcome::Ran(stats),
