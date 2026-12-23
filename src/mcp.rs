@@ -222,9 +222,6 @@ fn run_ontology_after_parse_hook() {
     });
 }
 
-/// One atomically-published snapshot of the ontology cache: the file mtime (secs) a parse observed
-/// immediately BEFORE parsing, paired with the `Ontology` that parse produced. Never published unless
-
 /// Launch-time tool-gating flags, bundled so `GlossaServer::new` doesn't grow a tail of positional
 /// bools. All default off (every capability on); each `no_*` withholds one. Set from CLI args.
 #[derive(Clone, Copy, Default)]
@@ -3254,113 +3251,6 @@ mod tests {
     // test's `GLOSSA_MIN_RESCAN_MS` env mutation against sibling tests for the WHOLE body, and
     // `#[tokio::test]` runs on a current-thread runtime so the std guard never crosses threads.
     #[allow(clippy::await_holding_lock)]
-    /// The last resort, and only that: when the refresh genuinely cannot happen — here a PEER
-    /// process holds `index.lock` for longer than the budget — `read` still answers, from the
-    /// previously indexed text, and SAYS SO. Serving it as though it were current is the one
-    /// outcome worse than a caveat.
-    #[tokio::test]
-    async fn read_says_so_when_it_could_not_refresh_and_serves_the_indexed_text() {
-        let _env = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
-        // A short budget so the test does not sit out three seconds against the held lock.
-        std::env::set_var("GLOSSA_SEARCH_REFRESH_MS", "150");
-        let corpus = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
-        let roots = vec![Root {
-            label: String::new(),
-            path: corpus.path().into(),
-        }];
-        let srv = GlossaServer::new(
-            roots,
-            state.path().to_path_buf(),
-            Profile::Editor,
-            false,
-            ServerFlags::default(),
-        );
-        srv.freshen_now().await;
-        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
-
-        // Stand in for a peer process that will not let go.
-        let _peer = crate::index::lock::try_index_lock(state.path())
-            .expect("the test holds the lock, standing in for a peer");
-
-        let out = srv
-            .read(Parameters(ReadArgs {
-                path: "a.md".into(),
-                n: 1,
-                include_images: Some(false),
-                page_image: Some(false),
-                raw: Some(true),
-            }))
-            .await
-            .expect("read still answers");
-        let text = format!("{:?}", out.content);
-        assert!(
-            text.contains("original"),
-            "it answers from the indexed text rather than refusing: {text}"
-        );
-        assert!(
-            text.contains("could not be re-indexed in time"),
-            "and says that is what it did: {text}"
-        );
-        std::env::remove_var("GLOSSA_SEARCH_REFRESH_MS");
-    }
-
-    /// What the whole worker exists for, on the READ face: a document edited on disk is read with
-    /// its NEW text, not its indexed one. `read` serves one chunk and has nothing to fall back on,
-    /// so "refresh it and answer" is the behaviour — the stale-with-a-caveat row of the drop rule is
-    /// the last resort when even that cannot be done, not the plan.
-    #[tokio::test]
-    async fn read_serves_the_fresh_text_of_a_document_edited_on_disk() {
-        let _env = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
-        let corpus = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
-        let roots = vec![Root {
-            label: String::new(),
-            path: corpus.path().into(),
-        }];
-        let srv = GlossaServer::new(
-            roots,
-            state.path().to_path_buf(),
-            Profile::Editor,
-            false,
-            ServerFlags::default(),
-        );
-        srv.freshen_now().await;
-
-        // Edit in place. A dir-mtime pass cannot see this at all — the directory's mtime does not
-        // move — so the only thing that can answer correctly is the per-document refresh `read`
-        // does before it takes its snapshot.
-        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
-
-        let out = srv
-            .read(Parameters(ReadArgs {
-                path: "a.md".into(),
-                n: 1,
-                include_images: Some(false),
-                page_image: Some(false),
-                raw: Some(true),
-            }))
-            .await
-            .expect("read answers");
-        let text = format!("{:?}", out.content);
-        assert!(
-            text.contains("rewritten"),
-            "read must serve the FRESH text: {text}"
-        );
-        assert!(
-            !text.contains("original"),
-            "and not the indexed one: {text}"
-        );
-    }
-
     #[tokio::test]
     async fn search_same_handle_sees_file_added_after_open() {
         let _env = crate::TEST_ENV_LOCK
@@ -5807,5 +5697,120 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
             );
             assert_eq!(out, body);
         }
+    }
+
+    /// The last resort, and only that: when the refresh genuinely cannot happen — here a PEER
+    /// process holds `index.lock` for longer than the budget — `read` still answers, from the
+    /// previously indexed text, and SAYS SO. Serving it as though it were current is the one
+    /// outcome worse than a caveat.
+    // `TEST_ENV_LOCK` is held across the awaits on purpose: it is what serializes this
+    // test's env mutation against sibling tests for the WHOLE body, and `#[tokio::test]`
+    // runs on a current-thread runtime so the std guard never crosses threads.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn read_says_so_when_it_could_not_refresh_and_serves_the_indexed_text() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        // A short budget so the test does not sit out three seconds against the held lock.
+        std::env::set_var("GLOSSA_SEARCH_REFRESH_MS", "150");
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        srv.freshen_now().await;
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
+
+        // Stand in for a peer process that will not let go.
+        let _peer = crate::index::lock::try_index_lock(state.path())
+            .expect("the test holds the lock, standing in for a peer");
+
+        let out = srv
+            .read(Parameters(ReadArgs {
+                path: "a.md".into(),
+                n: 1,
+                include_images: Some(false),
+                page_image: Some(false),
+                raw: Some(true),
+            }))
+            .await
+            .expect("read still answers");
+        let text = format!("{:?}", out.content);
+        assert!(
+            text.contains("original"),
+            "it answers from the indexed text rather than refusing: {text}"
+        );
+        assert!(
+            text.contains("could not be re-indexed in time"),
+            "and says that is what it did: {text}"
+        );
+        std::env::remove_var("GLOSSA_SEARCH_REFRESH_MS");
+    }
+
+    /// What the whole worker exists for, on the READ face: a document edited on disk is read with
+    /// its NEW text, not its indexed one. `read` serves one chunk and has nothing to fall back on,
+    /// so "refresh it and answer" is the behaviour — the stale-with-a-caveat row of the drop rule is
+    /// the last resort when even that cannot be done, not the plan.
+    // `TEST_ENV_LOCK` is held across the awaits on purpose: it is what serializes this
+    // test's env mutation against sibling tests for the WHOLE body, and `#[tokio::test]`
+    // runs on a current-thread runtime so the std guard never crosses threads.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn read_serves_the_fresh_text_of_a_document_edited_on_disk() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        srv.freshen_now().await;
+
+        // Edit in place. A dir-mtime pass cannot see this at all — the directory's mtime does not
+        // move — so the only thing that can answer correctly is the per-document refresh `read`
+        // does before it takes its snapshot.
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
+
+        let out = srv
+            .read(Parameters(ReadArgs {
+                path: "a.md".into(),
+                n: 1,
+                include_images: Some(false),
+                page_image: Some(false),
+                raw: Some(true),
+            }))
+            .await
+            .expect("read answers");
+        let text = format!("{:?}", out.content);
+        assert!(
+            text.contains("rewritten"),
+            "read must serve the FRESH text: {text}"
+        );
+        assert!(
+            !text.contains("original"),
+            "and not the indexed one: {text}"
+        );
     }
 }

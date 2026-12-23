@@ -24,18 +24,6 @@ pub use glossa::tools::retrieval_progress::{
 /// - [`ResultRender::OnlyNew`] (the call still turned up a little new ground) appends the marker to
 ///   the existing body.
 /// - [`ResultRender::Full`], or any non-Plateau kind (including `None`), leaves `body` unchanged.
-
-/// An inline worker and the refresher over it, for a harness call that has an index and a state dir.
-///
-/// The harness measures "the same path `tools::search` and `kb search` take" (see `fcr.rs`), so it
-/// must carry the same stale-hit protection. `Worker::inline` runs the refresh on this thread.
-pub fn inline_refresher(
-    idx: &DocIndex,
-    state_base: &std::path::Path,
-) -> glossa::index::worker::Worker {
-    glossa::index::worker::Worker::inline(idx.roots.clone(), state_base.to_path_buf())
-}
-
 pub fn apply_plateau_render(
     signals: &mut ReaderSignals,
     name: &str,
@@ -63,6 +51,17 @@ pub fn apply_plateau_render(
         }
         ResultRender::Full => body,
     }
+}
+
+/// An inline worker and the refresher over it, for a harness call that has an index and a state dir.
+///
+/// The harness measures "the same path `tools::search` and `kb search` take" (see `fcr.rs`), so it
+/// must carry the same stale-hit protection. `Worker::inline` runs the refresh on this thread.
+pub fn inline_refresher(
+    idx: &DocIndex,
+    state_base: &std::path::Path,
+) -> glossa::index::worker::Worker {
+    glossa::index::worker::Worker::inline(idx.roots.clone(), state_base.to_path_buf())
 }
 
 #[cfg(test)]
