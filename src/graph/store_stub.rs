@@ -165,9 +165,14 @@ impl GraphStore {
 
     pub fn rebuild_document_in_txn(
         &self,
-        _doc_key: &str,
+        doc_key: &str,
         build: impl FnOnce(&Connection) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        // Mirrors the real one: delete the document's auto rows, then rebuild them. Both are no-ops
+        // here, but calling the delete keeps the stub's SHAPE the same as the store it stands in
+        // for — and it is what makes `delete_auto_by_source_c` reachable in this build rather than
+        // dead code the no-server clippy gate rejects.
+        Self::delete_auto_by_source_c(&(), doc_key)?;
         build(&())
     }
 
