@@ -299,7 +299,7 @@ pub(crate) struct ReadArgs {
     pub(crate) raw: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub(crate) struct SearchArgs {
     #[schemars(
         description = "natural-language keywords (morphology-aware, BM25-ranked) — NOT a regex"

@@ -253,9 +253,78 @@ fn collapse_same_text(ranked: Vec<(RankedHit, String)>) -> Vec<RankedHit> {
     out
 }
 
+/// How a retrieval refreshes a stale hit instead of serving or refusing it.
+///
+/// Not an `Option`: every caller must decide, and `Worker::inline` exists precisely so a CLI or eval
+/// caller has something real to pass. An `Option` here would invite `None`, and a `None` silently
+/// loses stale-hit protection on the path `eval/src/fcr.rs` states its own contract as measuring.
+pub struct Refresher<'a> {
+    pub worker: &'a crate::index::worker::Worker,
+    /// The whole search's budget, not per iteration.
+    pub budget: std::time::Duration,
+}
+
+/// How many times the loop may refetch. A second round that still finds stale documents means the
+/// corpus is being written; a third is generous. The cap is what stops a corpus under continuous
+/// write from spinning a search forever.
+const STALE_ROUNDS: usize = 3;
+
+/// The document paths a pool touches, deduplicated — `stale_among` answers per DOCUMENT, and a pool
+/// holds many chunks of the same one.
+fn pool_docs(pool: &[RankedHit]) -> Vec<String> {
+    let mut v: Vec<String> = pool.iter().map(|h| h.path.clone()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Fetch the pool, refreshing any stale document in it, and report what is STILL stale.
+///
+/// Checking the POOL rather than the returned hits is the whole point: a document whose stale text
+/// ranks it out of the top-k never reaches the hits, so checking only the hits never stats it and
+/// the caller gets results that should have included it.
+///
+/// `idx.reload()` is a step, not an implementation detail. Omitting it is not a degradation but an
+/// inversion — the loop would re-read the same committed state, conclude nothing can be refreshed,
+/// and drop everything it was built to save.
+fn fresh_pool(
+    idx: &DocIndex,
+    refresher: &Refresher<'_>,
+    mut fetch: impl FnMut() -> anyhow::Result<Vec<RankedHit>>,
+) -> anyhow::Result<(Vec<RankedHit>, Vec<String>)> {
+    let deadline = std::time::Instant::now() + refresher.budget;
+    let mut pool = fetch()?;
+    for _ in 0..STALE_ROUNDS {
+        let stale = refresher.worker.stale_among(&pool_docs(&pool));
+        if stale.is_empty() {
+            return Ok((pool, Vec::new()));
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        refresher.worker.submit_and_wait(
+            crate::index::worker::Job::Documents(stale),
+            crate::index::worker::Priority::Urgent,
+            left,
+        );
+        if idx.reload().is_err() {
+            break;
+        }
+        pool = fetch()?;
+    }
+    let still = refresher.worker.stale_among(&pool_docs(&pool));
+    Ok((pool, still))
+}
+
 /// Fetch + (optionally) rerank. With `reranker = None` this is `search_filtered(limit)` verbatim
 /// (today's path). With a reranker, fetch `pool_size.max(limit)` candidates, rerank, and trim to
 /// `limit`. Returns the hits plus a `RerankInfo` for the caller's trace.
+///
+/// A hit whose document could not be refreshed inside the budget is DROPPED — silently when other
+/// hits remain. A caller left with nothing says so (see `mcp.rs`): telling an agent the corpus holds
+/// nothing on its query, when matches were found and discarded, is a different defect from omitting
+/// a caveat.
 #[allow(clippy::too_many_arguments)]
 pub fn retrieve_with(
     idx: &DocIndex,
@@ -266,13 +335,16 @@ pub fn retrieve_with(
     scope: Option<&str>,
     reranker: Option<&dyn Reranker>,
     pool_size: usize,
+    refresher: &Refresher<'_>,
 ) -> anyhow::Result<(Vec<RankedHit>, RerankInfo)> {
     match reranker {
         Some(rr) => {
-            let pool =
-                idx.search_filtered(query, pool_size.max(limit).max(1), glob, file_type, scope)?;
+            let (pool, still_stale) = fresh_pool(idx, refresher, || {
+                idx.search_filtered(query, pool_size.max(limit).max(1), glob, file_type, scope)
+            })?;
             let n = pool.len();
-            let (hits, outcome) = rerank_hits(idx, query, pool, rr, limit.max(1));
+            let (mut hits, outcome) = rerank_hits(idx, query, pool, rr, limit.max(1));
+            hits.retain(|h| !still_stale.contains(&h.path));
             // A reranker that dies at runtime used to be invisible: the hits silently became BM25
             // while `reranked` still said true. Say it on stderr AND in the info, so neither a user
             // watching a session nor a measurement harness mistakes BM25 order for rerank order.
@@ -308,13 +380,19 @@ pub fn retrieve_with(
             // instead of improving it. `rel_bm25` is unaffected — it divides by the list maximum,
             // and the maximum is the top hit either way.
             let want = limit.max(1);
-            let pool = idx.search_filtered(
-                query,
-                want.saturating_add(DEDUP_BACKFILL_MARGIN),
-                glob,
-                file_type,
-                scope,
-            )?;
+            let (pool, still_stale) = fresh_pool(idx, refresher, || {
+                idx.search_filtered(
+                    query,
+                    want.saturating_add(DEDUP_BACKFILL_MARGIN),
+                    glob,
+                    file_type,
+                    scope,
+                )
+            })?;
+            let pool: Vec<RankedHit> = pool
+                .into_iter()
+                .filter(|h| !still_stale.contains(&h.path))
+                .collect();
             let n = pool.len();
             let bodies: Vec<String> = pool
                 .iter()
@@ -343,6 +421,7 @@ pub fn retrieve_with(
 /// Config-driven retrieval: resolves `[rerank]` from `glossa_dir` and either reranks the BM25 pool
 /// or returns plain BM25 (the default). The single entry shared by `tools::search`, the eval search
 /// arm, and the `kb search` CLI so all three agree on order.
+#[allow(clippy::too_many_arguments)]
 pub fn retrieve(
     idx: &DocIndex,
     glossa_dir: &Path,
@@ -351,6 +430,7 @@ pub fn retrieve(
     glob: Option<&str>,
     file_type: Option<&str>,
     scope: Option<&str>,
+    refresher: &Refresher<'_>,
 ) -> anyhow::Result<(Vec<RankedHit>, RerankInfo)> {
     let cfg = RerankConfig::resolve(glossa_dir);
     warn_http_scorer_missing(&cfg);
@@ -364,6 +444,7 @@ pub fn retrieve(
         scope,
         reranker.as_deref(),
         cfg.pool_size,
+        refresher,
     )
 }
 
@@ -587,6 +668,269 @@ mod tests {
     use super::*;
     use crate::model::Chunk;
     use std::path::PathBuf;
+
+    use crate::index::worker::{Job, Priority, Worker};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A real on-disk corpus, indexed the real way, so `stale_among` has manifest signatures to
+    /// compare against. The chunk-only fixture above cannot go stale: nothing was ever on disk.
+    fn disk_corpus(docs: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in docs {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        crate::index::store::index_dir(dir.path(), true).unwrap();
+        dir
+    }
+
+    fn open(dir: &std::path::Path) -> DocIndex {
+        DocIndex::open_or_create(dir).unwrap()
+    }
+
+    fn inline_worker(dir: &std::path::Path) -> Worker {
+        Worker::inline(crate::index::worker::single_root(dir), dir.to_path_buf())
+    }
+
+    fn refresher<'a>(w: &'a Worker, ms: u64) -> Refresher<'a> {
+        Refresher {
+            worker: w,
+            budget: Duration::from_millis(ms),
+        }
+    }
+
+    fn plain_search(idx: &DocIndex, q: &str, limit: usize, r: &Refresher<'_>) -> Vec<RankedHit> {
+        retrieve_with(idx, q, limit, None, None, None, None, 0, r)
+            .unwrap()
+            .0
+    }
+
+    /// For the chunk-only fixtures: nothing in those indexes was ever written to disk, so
+    /// `manifest.files` holds no signature for them and `stale_among` answers nothing. The
+    /// refresher is still real — there is no opt-out, by design.
+    fn noop_refresher(dir: &std::path::Path) -> Worker {
+        inline_worker(dir)
+    }
+
+    /// Acceptance 1: serving a stale hit is wrong and refusing it is wrong. The text comes back
+    /// FRESH, with no caveat.
+    #[test]
+    fn a_stale_hit_is_served_fresh_rather_than_refused() {
+        let dir = disk_corpus(&[("a.md", "# A\n\nalpha mentions torque\n")]);
+        std::fs::write(dir.path().join("a.md"), "# A\n\nalpha mentions pressure\n").unwrap();
+        let idx = open(dir.path());
+        let w = inline_worker(dir.path());
+
+        // The query term survives the edit, so the hit IS in the pool — a pool-based refresh can
+        // only reach a document the stale text still matches. What must come back fresh is the
+        // document's body around it.
+        let hits = plain_search(&idx, "alpha", 5, &refresher(&w, 3000));
+        let a = hits
+            .iter()
+            .find(|h| h.path == "a.md")
+            .expect("the document is still a hit");
+        assert!(
+            a.snippet.contains("pressure") && !a.snippet.contains("torque"),
+            "served from the FRESH text, with no caveat: {a:?}"
+        );
+    }
+
+    /// Acceptance 2, and the reason the loop sits at the POOL: a document whose STALE text ranks it
+    /// outside the window never reaches the hits, so checking only the hits never stats it and the
+    /// caller gets results that should have included it.
+    #[test]
+    fn a_stale_document_outside_the_hits_but_inside_the_pool_is_refreshed_and_can_rank_in() {
+        // Four short filler documents that mention the term three times each, plus one long
+        // document that mentions it ONCE — deep in the pool, well outside a window of two.
+        let filler = "# F
+
+zeta zeta zeta filler
+";
+        let buried = "# Late
+
+this document is mostly about other subjects entirely and only                       mentions zeta a single time in passing among many unrelated words
+";
+        let dir = disk_corpus(&[
+            ("f0.md", filler),
+            ("f1.md", filler),
+            ("f2.md", filler),
+            ("f3.md", filler),
+            ("late.md", buried),
+        ]);
+
+        // On disk it is now the best answer there is. Only a refresh driven by the POOL can promote
+        // it: one driven by the returned hits never stats it, because it is not among them.
+        std::fs::write(
+            dir.path().join("late.md"),
+            "# Late
+
+zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta
+",
+        )
+        .unwrap();
+        let idx = open(dir.path());
+        let w = inline_worker(dir.path());
+
+        let before = idx.search_filtered("zeta", 2, None, None, None).unwrap();
+        assert!(
+            !before.iter().any(|h| h.path == "late.md"),
+            "sanity: on its stale text it is NOT in the window: {before:?}"
+        );
+
+        let hits = plain_search(&idx, "zeta", 2, &refresher(&w, 3000));
+        assert!(
+            hits.iter().any(|h| h.path == "late.md"),
+            "refreshed from inside the pool, it ranks into the window: {hits:?}"
+        );
+    }
+
+    /// Acceptance 3: a hit that cannot be refreshed inside the budget is DROPPED, and the call
+    /// returns rather than hanging. Needs a spawned worker — an inline one has no queue to be held
+    /// up in, and ignores the budget by design.
+    #[test]
+    fn a_hit_that_cannot_be_refreshed_in_the_budget_is_dropped_and_the_call_returns() {
+        let dir = disk_corpus(&[("a.md", "# A\n\nalpha original\n")]);
+        std::fs::write(dir.path().join("a.md"), "# A\n\nalpha edited\n").unwrap();
+        let idx = open(dir.path());
+        let w = Worker::spawn(
+            crate::index::worker::single_root(dir.path()),
+            dir.path().to_path_buf(),
+        );
+
+        // Hold the worker so the urgent refresh cannot be served inside the budget.
+        let g = Arc::new(crate::index::worker::Gate::default());
+        let held = w.submit(Job::Block(g.clone()), Priority::Urgent);
+        g.wait_until_entered();
+
+        let t0 = std::time::Instant::now();
+        let hits = plain_search(&idx, "alpha", 5, &refresher(&w, 150));
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "the call returned promptly: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            !hits.iter().any(|h| h.path == "a.md"),
+            "the unrefreshable hit is dropped rather than served stale: {hits:?}"
+        );
+        g.release();
+        held.wait(Duration::from_secs(10));
+    }
+
+    /// A deleted document must be dropped, never served from the stale chunk the old snapshot still
+    /// holds.
+    #[test]
+    fn a_deleted_document_is_dropped_from_the_results_not_served_from_its_stale_chunk() {
+        let dir = disk_corpus(&[
+            ("a.md", "# A\n\nalpha text\n"),
+            ("b.md", "# B\n\nalpha text too\n"),
+        ]);
+        std::fs::remove_file(dir.path().join("a.md")).unwrap();
+        let idx = open(dir.path());
+        let w = inline_worker(dir.path());
+
+        let hits = plain_search(&idx, "alpha", 5, &refresher(&w, 3000));
+        assert!(
+            !hits.iter().any(|h| h.path == "a.md"),
+            "the deleted document is gone: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.path == "b.md"),
+            "its neighbour still answers: {hits:?}"
+        );
+    }
+
+    /// The data-loss guard where it would actually bite: a note and a stale document in one pool.
+    /// Notes share this index and its `path` field, so a refresh that treated a note as a stale
+    /// document would hand it to a `Documents` job and delete it.
+    #[test]
+    fn a_note_in_the_pool_survives_a_search_that_refreshes_a_stale_document_beside_it() {
+        let dir = disk_corpus(&[("a.md", "# A\n\nalpha original\n")]);
+        std::fs::create_dir_all(dir.path().join(".glossa").join("notes")).unwrap();
+        std::fs::write(
+            dir.path().join(".glossa").join("notes").join("n1.md"),
+            "a note about alpha\n",
+        )
+        .unwrap();
+        crate::index::store::reindex_note_locked(dir.path(), "n1.md").unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\n\nalpha edited\n").unwrap();
+
+        let idx = open(dir.path());
+        let w = inline_worker(dir.path());
+        plain_search(&idx, "alpha", 10, &refresher(&w, 3000));
+
+        let after = open(dir.path());
+        assert!(
+            after
+                .search("alpha", 50)
+                .unwrap()
+                .iter()
+                .any(|h| h.path == "n1.md"),
+            "the note is still in the index after a search that refreshed its neighbour"
+        );
+    }
+
+    /// A corpus under continuous write must not spin a search forever. Three rounds, then answer
+    /// with what is there.
+    #[test]
+    fn the_loop_runs_at_most_three_times_under_continuous_write() {
+        let dir = disk_corpus(&[("a.md", "# A\n\nalpha text\n")]);
+        let idx = open(dir.path());
+        let w = Worker::spawn(
+            crate::index::worker::single_root(dir.path()),
+            dir.path().to_path_buf(),
+        );
+        w.force_stale_for_test();
+
+        let t0 = std::time::Instant::now();
+        let _ = plain_search(&idx, "alpha", 5, &refresher(&w, 10_000));
+        assert!(
+            t0.elapsed() < Duration::from_secs(9),
+            "it stopped at the cap rather than spinning out the budget: {:?}",
+            t0.elapsed()
+        );
+        let runs = w
+            .completed_for_test()
+            .iter()
+            .filter(|j| j.starts_with("Documents["))
+            .count();
+        assert_eq!(
+            runs, STALE_ROUNDS,
+            "exactly three refresh rounds, then stop"
+        );
+    }
+
+    /// The `None` arm is the DEFAULT — a corpus with no `[rerank]` config is plain BM25 — so it
+    /// needs the refresh as much as the reranked one. This covers the reranked arm.
+    #[test]
+    fn the_reranked_arm_refreshes_too() {
+        let dir = disk_corpus(&[("a.md", "# A\n\nalpha mentions torque\n")]);
+        std::fs::write(dir.path().join("a.md"), "# A\n\nalpha mentions pressure\n").unwrap();
+        let idx = open(dir.path());
+        let w = inline_worker(dir.path());
+        let rr = MockReranker { scores: vec![1.0] };
+
+        let (hits, _) = retrieve_with(
+            &idx,
+            "alpha",
+            5,
+            None,
+            None,
+            None,
+            Some(&rr),
+            10,
+            &refresher(&w, 3000),
+        )
+        .unwrap();
+        let a = hits
+            .iter()
+            .find(|h| h.path == "a.md")
+            .expect("the reranked arm returns the hit");
+        assert!(
+            a.snippet.contains("pressure"),
+            "the reranked arm refreshes its pool too: {a:?}"
+        );
+    }
 
     // Build a 3-chunk doc so search returns 3 hits with known ords (1=alpha, 2=beta, 3=gamma).
     fn idx_with_pages() -> (tempfile::TempDir, DocIndex) {
@@ -840,6 +1184,7 @@ mod tests {
             None,
             Some(&FailingReranker),
             50,
+            &refresher(&noop_refresher(_d.path()), 0),
         )
         .unwrap();
         let base = idx.search_filtered("swap", 2, None, None, None).unwrap();
@@ -858,8 +1203,18 @@ mod tests {
     #[test]
     fn retrieve_with_reports_reranked_and_no_fallback_when_the_scorer_works() {
         let (_d, idx) = idx_with_pages();
-        let (_hits, info) =
-            retrieve_with(&idx, "swap", 2, None, None, None, Some(&ByPath), 50).unwrap();
+        let (_hits, info) = retrieve_with(
+            &idx,
+            "swap",
+            2,
+            None,
+            None,
+            None,
+            Some(&ByPath),
+            50,
+            &refresher(&noop_refresher(_d.path()), 0),
+        )
+        .unwrap();
         assert!(info.reranked);
         assert_eq!(info.fallback, None);
     }
@@ -867,7 +1222,18 @@ mod tests {
     #[test]
     fn retrieve_with_none_reranker_is_identity() {
         let (_d, idx) = idx_with_pages();
-        let (out, info) = retrieve_with(&idx, "swap", 2, None, None, None, None, 50).unwrap();
+        let (out, info) = retrieve_with(
+            &idx,
+            "swap",
+            2,
+            None,
+            None,
+            None,
+            None,
+            50,
+            &refresher(&noop_refresher(_d.path()), 0),
+        )
+        .unwrap();
         let base = idx.search_filtered("swap", 2, None, None, None).unwrap();
         assert_eq!(
             out.iter().map(|h| h.ord).collect::<Vec<_>>(),
@@ -880,8 +1246,18 @@ mod tests {
     fn retrieve_with_pool_smaller_than_limit_still_fills_limit() {
         let (_d, idx) = idx_with_pages();
         // pool_size 1 but limit 3 -> fetch max(1,3)=3, still return up to 3.
-        let (out, _info) =
-            retrieve_with(&idx, "swap", 3, None, None, None, Some(&ByPath), 1).unwrap();
+        let (out, _info) = retrieve_with(
+            &idx,
+            "swap",
+            3,
+            None,
+            None,
+            None,
+            Some(&ByPath),
+            1,
+            &refresher(&noop_refresher(_d.path()), 0),
+        )
+        .unwrap();
         assert_eq!(out.len(), 3);
     }
 
@@ -978,7 +1354,17 @@ endpoint=\"http://gpu:8080\"
     fn retrieve_without_config_matches_search_filtered() {
         let (_d, idx) = idx_with_pages();
         let dir = tempfile::tempdir().unwrap(); // no [rerank] ontology -> inactive
-        let (out, info) = retrieve(&idx, dir.path(), "swap", 2, None, None, None).unwrap();
+        let (out, info) = retrieve(
+            &idx,
+            dir.path(),
+            "swap",
+            2,
+            None,
+            None,
+            None,
+            &refresher(&noop_refresher(dir.path()), 0),
+        )
+        .unwrap();
         let base = idx.search_filtered("swap", 2, None, None, None).unwrap();
         assert_eq!(
             out.iter().map(|h| h.ord).collect::<Vec<_>>(),
@@ -1208,8 +1594,18 @@ endpoint=\"http://gpu:8080\"
 
         // Window of 2: without collapsing, the two copies fill it and the third document — a
         // different answer to the same query — never appears.
-        let (hits, info) =
-            retrieve_with(&idx, "swap service", 2, None, None, None, None, 0).unwrap();
+        let (hits, info) = retrieve_with(
+            &idx,
+            "swap service",
+            2,
+            None,
+            None,
+            None,
+            None,
+            0,
+            &refresher(&noop_refresher(dir.path()), 0),
+        )
+        .unwrap();
 
         assert!(!info.reranked, "this is the plain BM25 path");
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();

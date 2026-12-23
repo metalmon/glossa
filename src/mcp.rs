@@ -109,6 +109,10 @@ pub struct GlossaServer {
     graph_on: bool,
     /// In-process cache of `manifest.json`, invalidated by the file's mtime.
     manifest_cache: Arc<Mutex<ManifestCache>>,
+    /// The one indexing worker for this process. Every write to the index goes through it, so the
+    /// eight sites that used to each decide what to do about a held `index.lock` now submit work
+    /// and learn what happened to it.
+    worker: Arc<crate::index::worker::Worker>,
     /// HTTP request metrics (streamable-http): shared with the axum middleware, rendered by
     /// `metrics_text`. Inert under stdio (no middleware records into it).
     http: Arc<crate::http_metrics::HttpMetrics>,
@@ -310,6 +314,11 @@ impl GlossaServer {
                 .with_lock_timeout(std::time::Duration::ZERO)
                 .with_cancel(stop.clone()),
         );
+        // Built before the literal below moves `roots` and `state_base` into it.
+        let worker = Arc::new(crate::index::worker::Worker::spawn(
+            roots.clone(),
+            state_base.clone(),
+        ));
         Self {
             roots,
             state_base,
@@ -329,6 +338,7 @@ impl GlossaServer {
             no_image: flags.no_image,
             graph_on: !flags.no_graph,
             manifest_cache: Arc::new(Mutex::new(ManifestCache::default())),
+            worker,
             http: Arc::new(crate::http_metrics::HttpMetrics::default()),
             signals: Arc::new(Mutex::new(
                 crate::tools::retrieval_progress::ReaderSignals::new(),
@@ -386,6 +396,36 @@ impl GlossaServer {
 
     /// Run `f` against the in-process manifest cache, reloading it when `manifest.json`'s mtime advanced
     /// (one `stat`; a full parse only when something reindexed). Backs both baseline lookups.
+    /// The blocking half of the `search` handler: open the snapshot, refresh any stale document in
+    /// the pool, and answer. Runs under `spawn_blocking` because the refresh waits.
+    fn search_blocking(
+        &self,
+        a: SearchArgs,
+    ) -> anyhow::Result<(crate::tools::ToolOut, Vec<crate::index::store::RankedHit>)> {
+        let h = self.handle()?;
+        let glossa_dir = self.state_base.join(".glossa");
+        Ok(crate::tools::search(
+            &h.idx(),
+            &glossa_dir,
+            &a.query,
+            a.limit
+                .unwrap_or_else(|| crate::retrieve::config::search_limit_or_default(&glossa_dir)),
+            a.glob.as_deref(),
+            a.file_type.as_deref(),
+            &self.trace,
+            a.scope.as_deref(),
+            &self.refresher(),
+        ))
+    }
+
+    /// How a retrieval refreshes a stale hit. One worker, the configured search budget.
+    fn refresher(&self) -> crate::retrieve::rerank::Refresher<'_> {
+        crate::retrieve::rerank::Refresher {
+            worker: &self.worker,
+            budget: crate::index::worker::search_refresh_budget(),
+        }
+    }
+
     fn with_manifest<T>(&self, f: impl FnOnce(&crate::index::manifest::Manifest) -> T) -> T {
         let p = self.state_base.join(".glossa").join("manifest.json");
         let cur = std::fs::metadata(&p)
@@ -535,6 +575,7 @@ impl GlossaServer {
                         Some(&h.graph),
                         &spec,
                         &self.trace,
+                        &self.refresher(),
                     )
                 }
                 Err(_) => crate::tools::recovery::repeat_nudge(tool),
@@ -1480,20 +1521,20 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let h = self.handle().map_err(internal)?;
         let key = format!("search:{a:?}");
+        // Retrieval now WAITS, up to the search budget, for a stale hit to be reindexed — so it may
+        // not run on the tokio task. `mcp.rs:1775-1778` calls a sleeping lock-wait on an async task
+        // "the textbook form of the mistake", and this is the same mistake with a different sleep.
+        // `spawn_blocking` rather than `block_in_place`: the Windows-service path builds a
+        // CURRENT-THREAD runtime (`service.rs:245`), where `block_in_place` panics.
+        let me = self.clone();
+        let args = a.clone();
+        let (mut out, hits) = tokio::task::spawn_blocking(move || me.search_blocking(args))
+            .await
+            .map_err(|e| internal(anyhow::anyhow!("search task failed: {e}")))?
+            .map_err(internal)?;
+        let h = self.handle().map_err(internal)?;
         let glossa_dir = self.state_base.join(".glossa");
-        let (mut out, hits) = crate::tools::search(
-            &h.idx(),
-            &glossa_dir,
-            &a.query,
-            a.limit
-                .unwrap_or_else(|| crate::retrieve::config::search_limit_or_default(&glossa_dir)),
-            a.glob.as_deref(),
-            a.file_type.as_deref(),
-            &self.trace,
-            a.scope.as_deref(),
-        );
         // Nothing in the text: the reasoning graph may still name this. Appended only here, on
         // `search` only, and only when the graph is live — see
         // `recovery::graph_pointer_for_empty_search` for the measurements that drew those lines

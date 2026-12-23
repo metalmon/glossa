@@ -24,6 +24,18 @@ pub use glossa::tools::retrieval_progress::{
 /// - [`ResultRender::OnlyNew`] (the call still turned up a little new ground) appends the marker to
 ///   the existing body.
 /// - [`ResultRender::Full`], or any non-Plateau kind (including `None`), leaves `body` unchanged.
+
+/// An inline worker and the refresher over it, for a harness call that has an index and a state dir.
+///
+/// The harness measures "the same path `tools::search` and `kb search` take" (see `fcr.rs`), so it
+/// must carry the same stale-hit protection. `Worker::inline` runs the refresh on this thread.
+pub fn inline_refresher(
+    idx: &DocIndex,
+    state_base: &std::path::Path,
+) -> glossa::index::worker::Worker {
+    glossa::index::worker::Worker::inline(idx.roots.clone(), state_base.to_path_buf())
+}
+
 pub fn apply_plateau_render(
     signals: &mut ReaderSignals,
     name: &str,
@@ -288,8 +300,14 @@ pub fn run_search(
     // The eval harness has no error channel to the model — a tool result is one string — so a
     // broken store arrives here as its message text, exactly as before. The MCP surface is where
     // the `isError` flag matters.
-    let (out, hits) =
-        glossa::tools::search(idx, glossa_dir, query, limit, glob, file_type, trace, scope);
+    let worker = inline_refresher(idx, glossa_dir.parent().unwrap_or(glossa_dir));
+    let refresher = glossa::retrieve::rerank::Refresher {
+        worker: &worker,
+        budget: glossa::index::worker::search_refresh_budget(),
+    };
+    let (out, hits) = glossa::tools::search(
+        idx, glossa_dir, query, limit, glob, file_type, trace, scope, &refresher,
+    );
     (out.text, hits.iter().map(|h| h.location.clone()).collect())
 }
 
@@ -745,6 +763,11 @@ pub fn next_best_action(
     match glossa::tools::recovery::repeated_term(name, args) {
         Some(term) => {
             let glossa_dir = root.join(".glossa");
+            let worker = inline_refresher(idx, root);
+            let refresher = glossa::retrieve::rerank::Refresher {
+                worker: &worker,
+                budget: glossa::index::worker::search_refresh_budget(),
+            };
             glossa::tools::recovery::next_best_action(
                 name,
                 &term,
@@ -753,6 +776,7 @@ pub fn next_best_action(
                 graph,
                 spec,
                 trace,
+                &refresher,
             )
         }
         None => glossa::tools::recovery::repeat_nudge(name),

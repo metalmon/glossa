@@ -55,6 +55,7 @@ pub fn answer(
     file_type: Option<&str>,
     trace: &TraceLog,
     scope: Option<&str>,
+    refresher: &crate::retrieve::rerank::Refresher<'_>,
 ) -> SearchAnswer {
     match crate::retrieve::rerank::retrieve(
         idx,
@@ -64,6 +65,7 @@ pub fn answer(
         glob,
         file_type,
         scope,
+        refresher,
     ) {
         Ok((hits, info)) => {
             let th: Vec<_> = hits.iter().map(hit_json).collect();
@@ -140,8 +142,11 @@ pub fn search(
     file_type: Option<&str>,
     trace: &TraceLog,
     scope: Option<&str>,
+    refresher: &crate::retrieve::rerank::Refresher<'_>,
 ) -> (ToolOut, Vec<RankedHit>) {
-    let a = answer(idx, glossa_dir, query, limit, glob, file_type, trace, scope);
+    let a = answer(
+        idx, glossa_dir, query, limit, glob, file_type, trace, scope, refresher,
+    );
     match &a.failed {
         Some(e) => (tool_failure(e.clone()), Vec::new()),
         None => {
@@ -161,6 +166,15 @@ mod tests {
 
     use crate::tools::testdata::*;
 
+    /// A real refresher over an inline worker on the fixture's own directory. There is no opt-out
+    /// by design, and the fixture indexes nothing on disk, so `stale_among` answers nothing.
+    fn test_refresher(dir: &std::path::Path) -> crate::index::worker::Worker {
+        crate::index::worker::Worker::inline(
+            crate::index::worker::single_root(dir),
+            dir.to_path_buf(),
+        )
+    }
+
     /// Zero results is an ANSWER: the agent asked whether the corpus holds something and learned
     /// that it does not. The regression guard for the line above — the `isError` flag must not
     /// leak from the broken arms onto the empty ones.
@@ -170,7 +184,20 @@ mod tests {
         let t = TraceLog::disabled();
         let gd = tempfile::tempdir().unwrap(); // no [rerank] -> plain BM25
 
-        let (out, hits) = search(&i, gd.path(), "nonexistentzzz", 10, None, None, &t, None);
+        let (out, hits) = search(
+            &i,
+            gd.path(),
+            "nonexistentzzz",
+            10,
+            None,
+            None,
+            &t,
+            None,
+            &crate::retrieve::rerank::Refresher {
+                worker: &test_refresher(gd.path()),
+                budget: std::time::Duration::from_millis(0),
+            },
+        );
         assert!(hits.is_empty());
         assert!(!out.error, "zero hits is an answer: {}", out.text);
         // BEHAVIOUR CHANGE: the hit list (or this "(no results)" sentinel) is now followed by the
@@ -187,13 +214,39 @@ mod tests {
         let (_d, i) = idx();
         let t = TraceLog::disabled();
         let gd = tempfile::tempdir().unwrap(); // no [rerank] -> plain BM25
-        let (body, hits) = search(&i, gd.path(), "timeout", 10, None, None, &t, None);
+        let (body, hits) = search(
+            &i,
+            gd.path(),
+            "timeout",
+            10,
+            None,
+            None,
+            &t,
+            None,
+            &crate::retrieve::rerank::Refresher {
+                worker: &test_refresher(gd.path()),
+                budget: std::time::Duration::from_millis(0),
+            },
+        );
         assert_eq!(hits.len(), 1);
         assert!(body.text.starts_with("MODULE.pdf#1") && body.text.contains("timeout"));
         // BEHAVIOUR CHANGE: a match profile paragraph now follows the hit list (or the
         // "(no results)" sentinel below) on every search — see `DocIndex::match_profile`.
         assert!(body.text.contains("match profile"), "{}", body.text);
-        let (empty, _) = search(&i, gd.path(), "nonexistentzzz", 10, None, None, &t, None);
+        let (empty, _) = search(
+            &i,
+            gd.path(),
+            "nonexistentzzz",
+            10,
+            None,
+            None,
+            &t,
+            None,
+            &crate::retrieve::rerank::Refresher {
+                worker: &test_refresher(gd.path()),
+                budget: std::time::Duration::from_millis(0),
+            },
+        );
         assert!(empty.text.starts_with("(no results)"), "{}", empty.text);
         assert!(
             empty.text.contains("nonexistentzzz=0 (not in corpus)"),
@@ -208,7 +261,20 @@ mod tests {
         let (_d, i) = idx();
         let t = TraceLog::disabled();
         let gd = tempfile::tempdir().unwrap(); // no ontology.toml -> [rerank] inactive
-        let (body, hits) = search(&i, gd.path(), "timeout", 5, None, None, &t, None);
+        let (body, hits) = search(
+            &i,
+            gd.path(),
+            "timeout",
+            5,
+            None,
+            None,
+            &t,
+            None,
+            &crate::retrieve::rerank::Refresher {
+                worker: &test_refresher(gd.path()),
+                budget: std::time::Duration::from_millis(0),
+            },
+        );
         assert!(!hits.is_empty());
         assert!(body.text.contains('#')); // display_line format unchanged
         assert!(body.text.starts_with("MODULE.pdf#1"));
@@ -240,7 +306,20 @@ mod tests {
         let gd = tempfile::tempdir().unwrap(); // no [rerank] -> plain BM25
 
         // No scope: unchanged baseline — both documents hit.
-        let (_all_body, all_hits) = search(&i, gd.path(), "timeout", 10, None, None, &t, None);
+        let (_all_body, all_hits) = search(
+            &i,
+            gd.path(),
+            "timeout",
+            10,
+            None,
+            None,
+            &t,
+            None,
+            &crate::retrieve::rerank::Refresher {
+                worker: &test_refresher(gd.path()),
+                budget: std::time::Duration::from_millis(0),
+            },
+        );
         assert_eq!(all_hits.len(), 2);
 
         // scope=docA.md: only that document's hit remains.
@@ -253,6 +332,10 @@ mod tests {
             None,
             &t,
             Some("docA.md"),
+            &crate::retrieve::rerank::Refresher {
+                worker: &test_refresher(gd.path()),
+                budget: std::time::Duration::from_millis(0),
+            },
         );
         let scoped_body = scoped_body.text;
         assert_eq!(scoped_hits.len(), 1, "{scoped_body}");

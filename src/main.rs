@@ -1807,6 +1807,16 @@ fn main() -> anyhow::Result<()> {
                 // recomputed the profile beside it — two call sites that agreed by hand.
                 // The rendering below stays the command line's own: a table for a terminal,
                 // grep-compatible lines for a pipe, neither of which a model ever reads.
+                // `kb search` gets an INLINE worker: no thread, the job runs on this thread, and
+                // a stale hit is refreshed before it is served rather than served stale or refused.
+                // This is what `Worker::inline` exists for — the alternative was passing `None` and
+                // silently losing stale-hit protection on the CLI.
+                let worker =
+                    glossa::index::worker::Worker::inline(rr.roots.clone(), rr.state_base.clone());
+                let refresher = glossa::retrieve::rerank::Refresher {
+                    worker: &worker,
+                    budget: glossa::index::worker::search_refresh_budget(),
+                };
                 let answer = glossa::tools::search::answer(
                     &idx,
                     &glossa_dir,
@@ -1816,6 +1826,7 @@ fn main() -> anyhow::Result<()> {
                     file_type.as_deref(),
                     &glossa::trace::TraceLog::disabled(),
                     scope.as_deref(),
+                    &refresher,
                 );
                 if let Some(e) = &answer.failed {
                     anyhow::bail!("{e}");

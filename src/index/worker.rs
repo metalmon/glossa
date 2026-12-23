@@ -317,6 +317,10 @@ struct ManifestCache {
     parses: usize,
     #[cfg(test)]
     stats: usize,
+    /// Report every known document as stale, to exercise the retrieval loop under a corpus that is
+    /// being written continuously — the case the three-round cap exists for.
+    #[cfg(test)]
+    always_stale: bool,
 }
 
 type CommitHook = Arc<dyn Fn() + Send + Sync>;
@@ -496,6 +500,10 @@ impl Worker {
             #[cfg(test)]
             {
                 c.stats += 1;
+                if c.always_stale {
+                    out.push(d.clone());
+                    continue;
+                }
             }
             let abs = crate::index::store::doc_file_in(&self.roots, d);
             match crate::index::store::file_sig(&abs) {
@@ -532,6 +540,15 @@ impl Worker {
             Done::Passed => true,
             _ => false,
         }
+    }
+
+    /// Make `stale_among` report every known document as stale.
+    #[cfg(test)]
+    pub fn force_stale_for_test(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .always_stale = true;
     }
 
     #[cfg(test)]
