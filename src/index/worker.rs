@@ -61,6 +61,11 @@ pub enum Job {
     /// Panic, to prove the thread survives one.
     #[cfg(test)]
     Panic,
+    /// A pass that blocks at a known point and unwinds on the cancel flag, exactly as the real
+    /// pass unwinds at its three `cancelled(cancel)` checkpoints. Lets the cancel path be asserted
+    /// without racing a real pass's duration.
+    #[cfg(test)]
+    PassThatBlocks(Arc<Gate>),
 }
 
 impl Job {
@@ -75,6 +80,8 @@ impl Job {
             Job::Block(_) => "Block".into(),
             #[cfg(test)]
             Job::Panic => "Panic".into(),
+            #[cfg(test)]
+            Job::PassThatBlocks(_) => "Pass".into(),
         }
     }
 
@@ -159,6 +166,29 @@ impl Gate {
         }
     }
 
+    /// Wait for a release, giving way the moment `cancel` is raised. Returns whether it was
+    /// released (true) rather than cancelled (false).
+    fn wait_until_released_or_cancelled(&self, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entered = true;
+        self.cv.notify_all();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !st.released {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            if std::time::Instant::now() >= end {
+                return true;
+            }
+            st = self
+                .cv
+                .wait_timeout(st, Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
     pub fn release(&self) {
         self.state
             .lock()
@@ -166,15 +196,6 @@ impl Gate {
             .released = true;
         self.cv.notify_all();
     }
-}
-
-/// Jobs the worker has finished, in order, for the drain-order assertions.
-#[cfg(test)]
-static COMPLETED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-#[cfg(test)]
-fn completed_order() -> Vec<String> {
-    COMPLETED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// What happened to a submitted job.
@@ -262,6 +283,22 @@ struct Queue {
 struct Shared {
     q: Mutex<Queue>,
     cv: Condvar,
+    /// Raised to make a running pass unwind at its next checkpoint. The pass takes it as its
+    /// `CancelCheck`, which is how `reindex_dirs_at_locked` already expects to be stopped.
+    cancel: std::sync::atomic::AtomicBool,
+    /// True while a `Pass` or `Rebuild` is running, so a submission knows whether there is anything
+    /// to cancel. A `Documents` batch is never cancelled: it is short, and it is what an urgent
+    /// caller is waiting for.
+    pass_running: std::sync::atomic::AtomicBool,
+    /// Jobs this worker finished, in order. Per-worker rather than process-global: tests run in
+    /// parallel, and a shared log would mix another test's jobs into an ordering assertion.
+    #[cfg(test)]
+    completed: Mutex<Vec<String>>,
+    /// How many times a cancelled pass has been re-queued. A counter, not a queue snapshot: the
+    /// worker drains the re-queued pass immediately when nothing else is pending, so looking for it
+    /// in the queue is a race.
+    #[cfg(test)]
+    requeues: std::sync::atomic::AtomicUsize,
 }
 
 /// One indexing worker.
@@ -304,11 +341,17 @@ impl Worker {
         let shared = Arc::new(Shared {
             q: Mutex::new(Queue::default()),
             cv: Condvar::new(),
+            cancel: std::sync::atomic::AtomicBool::new(false),
+            pass_running: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            completed: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            requeues: std::sync::atomic::AtomicUsize::new(0),
         });
         let runner = Worker {
             roots: roots.clone(),
             state_base: state_base.clone(),
-            shared: None,
+            shared: Some(shared.clone()),
             thread: None,
         };
         let s = shared.clone();
@@ -341,6 +384,20 @@ impl Worker {
             let slot = Arc::new(Slot::default());
             slot.fill(Done::Cancelled);
             return Ticket { slot };
+        }
+        if priority == Priority::Urgent
+            && shared
+                .pass_running
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // A pass holds its writer to a single commit, so absorbing this document would make it
+            // visible only when the whole pass commits. Cancel the pass instead; `drain` re-queues
+            // it. After the pass's commit there is nothing left to cancel — every
+            // `cancelled(cancel)` checkpoint precedes it — so a flag raised then is simply ignored
+            // and the write sequence finishes, which is the "point of no return" rule.
+            shared
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let lane = match priority {
             Priority::Urgent => &mut q.urgent,
@@ -384,6 +441,39 @@ impl Worker {
         shared.cv.notify_all();
     }
 
+    /// Raise the cancel flag directly, to assert what a cancelled pass leaves behind without
+    /// racing an urgent submission against the pass's first checkpoint.
+    #[cfg(test)]
+    pub fn cancel_for_test(&self) {
+        if let Some(s) = self.shared.as_ref() {
+            s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            s.pass_running
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Jobs this worker finished, in order.
+    #[cfg(test)]
+    pub fn completed_for_test(&self) -> Vec<String> {
+        self.shared
+            .as_ref()
+            .expect("spawned worker")
+            .completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// How many times a cancelled pass has been re-queued.
+    #[cfg(test)]
+    pub fn requeues_for_test(&self) -> usize {
+        self.shared
+            .as_ref()
+            .expect("spawned worker")
+            .requeues
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The pending queue as labels, urgent lane first.
     #[cfg(test)]
     pub fn pending_for_test(&self) -> Vec<String> {
@@ -420,6 +510,12 @@ impl Worker {
             // it — wedging exactly what the panic handling below exists to prevent.
             let Some(p) = next else { return };
             let label = p.job.label();
+            let is_pass = label == "Pass" || label.starts_with("Rebuild");
+            if is_pass {
+                shared
+                    .pass_running
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // The worker thread owns the lock for the job it took off the queue, so it waits for
             // a PEER process as an urgent caller would: up to one search budget, then `Contended`.
             let d = self.run_job_guarded(
@@ -427,12 +523,37 @@ impl Worker {
                 Priority::Urgent,
                 std::time::Instant::now() + search_refresh_budget(),
             );
+            if is_pass {
+                shared
+                    .pass_running
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                // Cleared on the way OUT, not the way in: the flag is only ever raised while a pass
+                // is running, so this is where its life ends.
+                shared
+                    .cancel
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(test)]
-            COMPLETED
+            shared
+                .completed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(label.clone());
-            let _ = &label;
+            // A cancelled pass discarded its discovery and advanced no dirsig, so the work is owed
+            // again. Re-queue it as Scheduled — the urgent batch that displaced it goes first.
+            if d == Done::Cancelled && is_pass {
+                let mut q = shared.q.lock().unwrap_or_else(|e| e.into_inner());
+                if !q.stopping && !q.scheduled.iter().any(|p| p.job.label() == "Pass") {
+                    q.scheduled.push_back(Pending {
+                        job: Job::Pass,
+                        slot: Arc::new(Slot::default()),
+                    });
+                    #[cfg(test)]
+                    shared
+                        .requeues
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             p.slot.fill(d);
         }
     }
@@ -502,7 +623,11 @@ impl Worker {
             Job::Notes(rels) => {
                 crate::index::store::reindex_notes_locked_at(&self.state_base, &rels).map(Done::Ran)
             }
-            Job::Pass => self.run_pass(None),
+            Job::Pass => {
+                let flag = self.shared.as_ref().map(|s| &s.cancel);
+                let f = move || flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+                self.run_pass(Some(&f))
+            }
             Job::Rebuild { force } => {
                 crate::index::store::index_dir_at_locked(&self.roots, &self.state_base, force)
                     .map(|_| Done::Passed)
@@ -514,9 +639,19 @@ impl Worker {
             }
             #[cfg(test)]
             Job::Panic => panic!("deliberate test panic"),
+            #[cfg(test)]
+            Job::PassThatBlocks(g) => {
+                let flag = self.shared.as_ref().expect("a spawned worker");
+                if g.wait_until_released_or_cancelled(&flag.cancel) {
+                    Ok(Done::Passed)
+                } else {
+                    Err(crate::index::store::Cancelled.into())
+                }
+            }
         };
         match r {
             Ok(d) => d,
+            Err(e) if crate::index::store::is_cancelled(&e) => Done::Cancelled,
             Err(e) => Done::Failed(format!("{e:#}")),
         }
     }
@@ -708,7 +843,7 @@ mod tests {
         assert!(matches!(held.wait(Duration::from_secs(10)), Done::Passed));
         assert!(matches!(urgent.wait(Duration::from_secs(10)), Done::Ran(_)));
         assert!(matches!(sched.wait(Duration::from_secs(10)), Done::Ran(_)));
-        let order = completed_order();
+        let order = w.completed_for_test();
         let (u, s) = (
             order.iter().position(|j| j == "Documents[c.md]"),
             order.iter().position(|j| j == "Documents[b.md]"),
@@ -812,6 +947,70 @@ mod tests {
             "and does not sit out the timeout"
         );
         held.wait(Duration::from_secs(1));
+    }
+
+    /// A pass holds its `IndexWriter` from the start to a single commit, so an urgent document
+    /// absorbed into it would become visible only when the whole pass commits — exactly the wait the
+    /// urgent caller cannot afford. There is no "wait for the current document" option either:
+    /// finishing a document releases neither the lock nor the writer. So the pass is CANCELLED, the
+    /// urgent batch runs with its own writer, and the pass is re-queued.
+    #[test]
+    fn an_urgent_document_cancels_a_running_pass_and_the_pass_is_re_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        fs::write(dir.path().join("a.md"), "# A\n\ndelta\n").unwrap();
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+
+        let g = gate();
+        let pass = w.submit(Job::PassThatBlocks(g.clone()), Priority::Scheduled);
+        g.wait_until_entered();
+
+        // No release: the ONLY thing that can free this pass is the cancel flag.
+        let urgent = w.submit(Job::Documents(vec!["a.md".into()]), Priority::Urgent);
+        assert!(
+            matches!(urgent.wait(Duration::from_secs(10)), Done::Ran(_)),
+            "the urgent batch ran, so the pass gave way"
+        );
+        assert_eq!(
+            pass.wait(Duration::from_secs(10)),
+            Done::Cancelled,
+            "and the pass reports that it was cancelled"
+        );
+        assert_eq!(
+            w.requeues_for_test(),
+            1,
+            "the cancelled pass was queued again — counted, because the worker drains it at once              when nothing else is pending, so looking for it in the queue is a race"
+        );
+        assert!(searchable(dir.path(), "delta", "a.md"));
+    }
+
+    /// The price of answering a waiting search in one document's time instead of one pass's: a
+    /// cancelled pass discards its discovery and advances no dirsig, so that work is paid again.
+    /// Pinned so a later change cannot quietly start advancing it — which would make the next pass
+    /// skip the directories this one never finished.
+    #[test]
+    fn a_cancelled_pass_advances_no_dirsig_so_its_work_is_paid_again() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        let before = crate::index::store::read_dirsig(dir.path());
+        fs::write(dir.path().join("b.md"), "# B\n\nzeta\n").unwrap();
+
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+        w.cancel_for_test();
+        let done = w
+            .submit(Job::Pass, Priority::Scheduled)
+            .wait(Duration::from_secs(10));
+
+        assert_eq!(
+            done,
+            Done::Cancelled,
+            "the pass unwound at its first checkpoint"
+        );
+        assert_eq!(
+            crate::index::store::read_dirsig(dir.path()),
+            before,
+            "the dirsig did not advance, so the next pass re-diffs these directories"
+        );
     }
 
     #[test]
