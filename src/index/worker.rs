@@ -13,7 +13,9 @@
 
 use crate::index::store::BatchOutcome;
 use crate::root::Root;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// How long a search may wait for a stale hit to be refreshed.
@@ -43,7 +45,7 @@ pub enum Priority {
     Scheduled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Job {
     /// Reindex these corpus documents as ONE unit.
     Documents(Vec<String>),
@@ -53,6 +55,126 @@ pub enum Job {
     Pass,
     /// A full rebuild.
     Rebuild { force: bool },
+    /// Hold the worker until released, so an ordering assertion is deterministic.
+    #[cfg(test)]
+    Block(Arc<Gate>),
+    /// Panic, to prove the thread survives one.
+    #[cfg(test)]
+    Panic,
+}
+
+impl Job {
+    /// Stable label for the completion-order and pending-queue test accessors, and for a log line.
+    fn label(&self) -> String {
+        match self {
+            Job::Documents(r) => format!("Documents[{}]", r.join(",")),
+            Job::Notes(r) => format!("Notes[{}]", r.join(",")),
+            Job::Pass => "Pass".into(),
+            Job::Rebuild { force } => format!("Rebuild[force={force}]"),
+            #[cfg(test)]
+            Job::Block(_) => "Block".into(),
+            #[cfg(test)]
+            Job::Panic => "Panic".into(),
+        }
+    }
+
+    /// Can a new submission of `other` be folded into this pending job?
+    ///
+    /// At most one `Pass` and one `Rebuild` may be pending; a pending `Documents`/`Notes` set is
+    /// EXTENDED rather than queued twice. Without this a search under load queues one job per hit
+    /// and the worker spends its life re-opening writers for sets it already holds.
+    fn absorb(&mut self, other: &Job) -> bool {
+        match (self, other) {
+            (Job::Documents(a), Job::Documents(b)) | (Job::Notes(a), Job::Notes(b)) => {
+                for r in b {
+                    if !a.contains(r) {
+                        a.push(r.clone());
+                    }
+                }
+                a.sort();
+                true
+            }
+            (Job::Pass, Job::Pass) => true,
+            (Job::Rebuild { force: a }, Job::Rebuild { force: b }) => {
+                // A forced rebuild subsumes an unforced one; never the other way round.
+                *a = *a || *b;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A test-only hold point: the worker enters it, announces that it is in, and waits for release.
+///
+/// ONE mutex for both flags, with one condvar. Rust requires every thread waiting on a `Condvar` to
+/// use the same mutex; a first version had `entered` and `released` behind separate mutexes sharing
+/// a condvar, and the worker never woke from the release — the queue-coalescing test hung for the
+/// full ten minutes instead of failing.
+#[cfg(test)]
+#[derive(Default, Debug)]
+pub struct Gate {
+    state: Mutex<GateState>,
+    cv: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default, Debug)]
+struct GateState {
+    entered: bool,
+    released: bool,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn enter_and_wait(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entered = true;
+        self.cv.notify_all();
+        // Bounded, and that bound is load-bearing: a test that fails an assertion BEFORE calling
+        // `release` drops the Worker while unwinding, and `Drop` joins this thread. An unbounded
+        // wait here turns such a failure into a hang, and a hung test reports nothing.
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !st.released {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            st = self
+                .cv
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    pub fn wait_until_entered(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.entered {
+            st = self
+                .cv
+                .wait_timeout(st, Duration::from_secs(20))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    pub fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .released = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Jobs the worker has finished, in order, for the drain-order assertions.
+#[cfg(test)]
+static COMPLETED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn completed_order() -> Vec<String> {
+    COMPLETED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// What happened to a submitted job.
@@ -72,10 +194,92 @@ pub enum Done {
     Failed(String),
 }
 
+/// Where a waiter reads its job's result. Shared by every caller whose submission was folded into
+/// the same pending job.
+#[derive(Default)]
+struct Slot {
+    done: Mutex<Option<Done>>,
+    cv: Condvar,
+}
+
+impl Slot {
+    fn fill(&self, d: Done) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
+        self.cv.notify_all();
+    }
+}
+
+/// A handle on submitted work.
+pub struct Ticket {
+    slot: Arc<Slot>,
+}
+
+impl Ticket {
+    /// Wait up to `within` for the job to finish.
+    ///
+    /// `TimedOut` means the CALLER stopped waiting; the job stays queued or running, so the next
+    /// search sees the document fresh even though this one did not. Cancelling it on timeout would
+    /// be the worst of both — the caller waited and nothing came of it.
+    pub fn wait(self, within: Duration) -> Done {
+        let deadline = std::time::Instant::now() + within;
+        let mut d = self.slot.done.lock().unwrap_or_else(|e| e.into_inner());
+        while d.is_none() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Done::TimedOut;
+            }
+            d = self
+                .slot
+                .cv
+                .wait_timeout(d, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        d.clone().unwrap_or(Done::Cancelled)
+    }
+
+    pub fn done(&self) -> bool {
+        self.slot
+            .done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+struct Pending {
+    job: Job,
+    slot: Arc<Slot>,
+}
+
+#[derive(Default)]
+struct Queue {
+    urgent: VecDeque<Pending>,
+    scheduled: VecDeque<Pending>,
+    stopping: bool,
+}
+
+struct Shared {
+    q: Mutex<Queue>,
+    cv: Condvar,
+}
+
 /// One indexing worker.
 pub struct Worker {
     roots: Vec<Root>,
     state_base: PathBuf,
+    /// `None` for [`Worker::inline`], which has no thread and no queue.
+    shared: Option<Arc<Shared>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Worker {
@@ -87,7 +291,170 @@ impl Worker {
     /// `eval/src/fcr.rs` states its own contract as measuring "the same path `tools::search` and
     /// `kb search` take".
     pub fn inline(roots: Vec<Root>, state_base: PathBuf) -> Worker {
-        Worker { roots, state_base }
+        Worker {
+            roots,
+            state_base,
+            shared: None,
+            thread: None,
+        }
+    }
+
+    /// A real worker thread, for a host that outlives one command.
+    pub fn spawn(roots: Vec<Root>, state_base: PathBuf) -> Worker {
+        let shared = Arc::new(Shared {
+            q: Mutex::new(Queue::default()),
+            cv: Condvar::new(),
+        });
+        let runner = Worker {
+            roots: roots.clone(),
+            state_base: state_base.clone(),
+            shared: None,
+            thread: None,
+        };
+        let s = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("glossa-index-worker".into())
+            .spawn(move || runner.drain(&s))
+            .ok();
+        Worker {
+            roots,
+            state_base,
+            shared: Some(shared),
+            thread,
+        }
+    }
+
+    /// Queue `job` and return a handle on it. Coalesces into a pending job where it can.
+    pub fn submit(&self, job: Job, priority: Priority) -> Ticket {
+        let Some(shared) = self.shared.as_ref() else {
+            // An inline worker has no queue: run it now and hand back a filled slot.
+            let slot = Arc::new(Slot::default());
+            slot.fill(self.run_job_guarded(
+                job,
+                priority,
+                std::time::Instant::now() + search_refresh_budget(),
+            ));
+            return Ticket { slot };
+        };
+        let mut q = shared.q.lock().unwrap_or_else(|e| e.into_inner());
+        if q.stopping {
+            let slot = Arc::new(Slot::default());
+            slot.fill(Done::Cancelled);
+            return Ticket { slot };
+        }
+        let lane = match priority {
+            Priority::Urgent => &mut q.urgent,
+            Priority::Scheduled => &mut q.scheduled,
+        };
+        for p in lane.iter_mut() {
+            if p.job.absorb(&job) {
+                let slot = p.slot.clone();
+                drop(q);
+                shared.cv.notify_all();
+                return Ticket { slot };
+            }
+        }
+        let slot = Arc::new(Slot::default());
+        lane.push_back(Pending {
+            job,
+            slot: slot.clone(),
+        });
+        drop(q);
+        shared.cv.notify_all();
+        Ticket { slot }
+    }
+
+    /// Stop the worker: pending waiters are failed with `Cancelled` rather than hung.
+    ///
+    /// A RUNNING job is left to finish. Aborting it mid-way would need a cancel checkpoint the batch
+    /// primitives do not have, and abandoning a batch between its commit and its manifest save would
+    /// record documents as indexed that are not.
+    pub fn stop(&self) {
+        let Some(shared) = self.shared.as_ref() else {
+            return;
+        };
+        let mut q = shared.q.lock().unwrap_or_else(|e| e.into_inner());
+        q.stopping = true;
+        let pending: Vec<Pending> = q.urgent.drain(..).collect();
+        let pending: Vec<Pending> = pending.into_iter().chain(q.scheduled.drain(..)).collect();
+        for p in pending {
+            p.slot.fill(Done::Cancelled);
+        }
+        drop(q);
+        shared.cv.notify_all();
+    }
+
+    /// The pending queue as labels, urgent lane first.
+    #[cfg(test)]
+    pub fn pending_for_test(&self) -> Vec<String> {
+        let shared = self.shared.as_ref().expect("spawned worker");
+        let q = shared.q.lock().unwrap_or_else(|e| e.into_inner());
+        q.urgent
+            .iter()
+            .chain(q.scheduled.iter())
+            .map(|p| p.job.label())
+            .collect()
+    }
+
+    /// The worker thread: urgent lane first, then scheduled, blocking on the condvar when empty.
+    fn drain(&self, shared: &Arc<Shared>) {
+        loop {
+            let next = {
+                let mut q = shared.q.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(p) = q.urgent.pop_front().or_else(|| q.scheduled.pop_front()) {
+                        break Some(p);
+                    }
+                    if q.stopping {
+                        break None;
+                    }
+                    q = shared
+                        .cv
+                        .wait_timeout(q, Duration::from_millis(250))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            };
+            // The queue lock is RELEASED here, before the job runs. Holding it across the job would
+            // block every submission for the job's whole duration, and a panicking job would poison
+            // it — wedging exactly what the panic handling below exists to prevent.
+            let Some(p) = next else { return };
+            let label = p.job.label();
+            // The worker thread owns the lock for the job it took off the queue, so it waits for
+            // a PEER process as an urgent caller would: up to one search budget, then `Contended`.
+            let d = self.run_job_guarded(
+                p.job,
+                Priority::Urgent,
+                std::time::Instant::now() + search_refresh_budget(),
+            );
+            #[cfg(test)]
+            COMPLETED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(label.clone());
+            let _ = &label;
+            p.slot.fill(d);
+        }
+    }
+
+    /// Take the lock, run the job, and contain a panic so the thread survives it.
+    fn run_job_guarded(&self, job: Job, priority: Priority, deadline: std::time::Instant) -> Done {
+        match self.lock_for(priority, deadline) {
+            Some(_guard) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_job(job))) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let what = e
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| e.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown".into());
+                        Done::Failed(format!("the job panicked: {what}"))
+                    }
+                }
+            }
+            None => Done::Contended,
+        }
     }
 
     /// Submit `job` and wait up to `within` for it.
@@ -96,11 +463,12 @@ impl Worker {
     /// is nowhere to leave the work, and abandoning it would mean a CLI search silently answering
     /// from stale text. The deadline exists to protect a SERVER from a wedged worker.
     pub fn submit_and_wait(&self, job: Job, priority: Priority, within: Duration) -> Done {
-        let deadline = std::time::Instant::now() + within;
-        match self.lock_for(priority, deadline) {
-            Some(_guard) => self.run_job(job),
-            None => Done::Contended,
+        if self.shared.is_none() {
+            // Inline: run it here. `within` still bounds how long we spin for a PEER's lock — what
+            // it does NOT do is abandon the work once we hold it (see the doc comment).
+            return self.run_job_guarded(job, priority, std::time::Instant::now() + within);
         }
+        self.submit(job, priority).wait(within)
     }
 
     /// Take `index.lock`, waiting only as the priority allows.
@@ -139,6 +507,13 @@ impl Worker {
                 crate::index::store::index_dir_at_locked(&self.roots, &self.state_base, force)
                     .map(|_| Done::Passed)
             }
+            #[cfg(test)]
+            Job::Block(g) => {
+                g.enter_and_wait();
+                Ok(Done::Passed)
+            }
+            #[cfg(test)]
+            Job::Panic => panic!("deliberate test panic"),
         };
         match r {
             Ok(d) => d,
@@ -304,6 +679,139 @@ mod tests {
             t0.elapsed() < Duration::from_millis(500),
             "Scheduled reports contention at once and leaves the retry to the next tick"
         );
+    }
+
+    /// Hold the worker at a known point so an ordering assertion is not a race. Every concurrency
+    /// test below drives this instead of corpus size or a sleep: on a tempdir every job finishes in
+    /// microseconds, so "the urgent one finished first" against real work asserts scheduling luck.
+    /// This project has already paid for that — a CI failure in both directions inside three
+    /// minutes, where the local green run had passed on luck.
+    fn gate() -> Arc<Gate> {
+        Arc::new(Gate::default())
+    }
+
+    #[test]
+    fn urgent_work_is_drained_before_scheduled_work() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        fs::write(dir.path().join("b.md"), "# B\n\nzeta\n").unwrap();
+        fs::write(dir.path().join("c.md"), "# C\n\neta\n").unwrap();
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+
+        let g = gate();
+        let held = w.submit(Job::Block(g.clone()), Priority::Scheduled);
+        g.wait_until_entered();
+        let sched = w.submit(Job::Documents(vec!["b.md".into()]), Priority::Scheduled);
+        let urgent = w.submit(Job::Documents(vec!["c.md".into()]), Priority::Urgent);
+        g.release();
+
+        assert!(matches!(held.wait(Duration::from_secs(10)), Done::Passed));
+        assert!(matches!(urgent.wait(Duration::from_secs(10)), Done::Ran(_)));
+        assert!(matches!(sched.wait(Duration::from_secs(10)), Done::Ran(_)));
+        let order = completed_order();
+        let (u, s) = (
+            order.iter().position(|j| j == "Documents[c.md]"),
+            order.iter().position(|j| j == "Documents[b.md]"),
+        );
+        assert!(
+            u < s,
+            "urgent drains first, whatever the push order: {order:?}"
+        );
+    }
+
+    #[test]
+    fn the_queue_keeps_one_pass_and_merges_pending_document_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+
+        let g = gate();
+        let held = w.submit(Job::Block(g.clone()), Priority::Urgent);
+        g.wait_until_entered();
+        w.submit(Job::Pass, Priority::Scheduled);
+        w.submit(Job::Pass, Priority::Scheduled);
+        w.submit(Job::Documents(vec!["a.md".into()]), Priority::Scheduled);
+        w.submit(Job::Documents(vec!["b.md".into()]), Priority::Scheduled);
+
+        let pending = w.pending_for_test();
+        assert_eq!(
+            pending,
+            vec!["Pass".to_string(), "Documents[a.md,b.md]".to_string()],
+            "one Pass, and the two document sets merged into one job: {pending:?}"
+        );
+        g.release();
+        held.wait(Duration::from_secs(10));
+    }
+
+    /// A panicking job must not wedge every later waiter. The part that is easy to get wrong is the
+    /// queue mutex: a panic while it is held poisons it, and `.lock().unwrap()` afterwards wedges
+    /// exactly what this test claims to prevent.
+    #[test]
+    fn a_panicking_job_fails_its_waiter_and_leaves_the_thread_able_to_run_the_next_job() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        fs::write(dir.path().join("a.md"), "# A\n\ndelta\n").unwrap();
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+
+        let boom = w.submit(Job::Panic, Priority::Urgent);
+        match boom.wait(Duration::from_secs(10)) {
+            Done::Failed(m) => assert!(m.contains("panic"), "the waiter learns why: {m}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        let after = w.submit(Job::Documents(vec!["a.md".into()]), Priority::Urgent);
+        assert!(
+            matches!(after.wait(Duration::from_secs(10)), Done::Ran(_)),
+            "the thread survived and ran the next job"
+        );
+        assert!(searchable(dir.path(), "delta", "a.md"));
+    }
+
+    #[test]
+    fn stopping_the_worker_fails_pending_waiters_with_cancelled_instead_of_hanging_them() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+
+        let g = gate();
+        let held = w.submit(Job::Block(g.clone()), Priority::Urgent);
+        g.wait_until_entered();
+        let queued = w.submit(Job::Documents(vec!["a.md".into()]), Priority::Scheduled);
+        w.stop();
+        g.release();
+
+        assert_eq!(
+            queued.wait(Duration::from_secs(10)),
+            Done::Cancelled,
+            "a pending waiter is failed, not hung"
+        );
+        held.wait(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_ticket_whose_worker_was_dropped_resolves_instead_of_blocking_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+        let g = gate();
+        let held = w.submit(Job::Block(g.clone()), Priority::Urgent);
+        g.wait_until_entered();
+        let queued = w.submit(Job::Documents(vec!["a.md".into()]), Priority::Scheduled);
+
+        g.release();
+        drop(w);
+
+        let t0 = std::time::Instant::now();
+        let d = queued.wait(Duration::from_secs(10));
+        assert!(
+            matches!(d, Done::Cancelled | Done::Ran(_)),
+            "a dropped worker resolves its tickets: {d:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(9),
+            "and does not sit out the timeout"
+        );
+        held.wait(Duration::from_secs(1));
     }
 
     #[test]
