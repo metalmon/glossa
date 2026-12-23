@@ -2360,71 +2360,41 @@ pub fn ensure_fresh_at(
     state_base: &Path,
 ) -> anyhow::Result<IndexStats> {
     let manifest = Manifest::load(state_base);
-    let nothing_done = || IndexStats {
-        added: 0,
-        removed: 0,
-        unchanged: manifest.files.len() + manifest.notes.len(),
-        ..Default::default()
-    };
-
-    // A stale index SCHEMA still migrates unattended, exactly as it did when this function was a
-    // pre-scan plus `index_dir_at` — the owner's decision, because ending that is a defensible
-    // change and not this one. It stays `index_dir_at_locked`'s job.
-    //
-    // The delta check is here and not later because today's behaviour depends on it: the migration
-    // was only ever reached BECAUSE a delta sent the call into `index_dir_at`, so a quiescent stale
-    // corpus was left alone. Routing on staleness alone would start wiping and rebuilding the index
-    // from `kb grep` on an untouched corpus.
-    //
-    // It is the per-FILE `scan_delta_at`, not the per-directory dirsig, and that is the point: a
-    // corpus carrying a stale schema is often one indexed before `dirsig` existed, so there is no
-    // dirsig to compare and a dir-level gate reads "everything changed". The full stat walk is paid
-    // only on a stale-schema corpus — where a full rebuild may well follow it anyway — and it is
-    // exactly what this path paid before.
-    if index_is_stale(&manifest) {
-        let delta = scan_delta_at(roots, state_base, &manifest)?;
-        if delta.changed.is_empty()
-            && delta.removed.is_empty()
-            && delta.notes_changed.is_empty()
-            && delta.notes_removed.is_empty()
-            && delta.empty_mount_roots.is_empty()
-        {
-            return Ok(nothing_done());
-        }
-        return match index_dir_at(roots, state_base, false) {
-            Ok(s) => Ok(s),
-            Err(e) if is_lock_busy(&e) => Ok(IndexStats::default()),
-            Err(e) => Err(e),
-        };
+    let delta = scan_delta_at(roots, state_base, &manifest)?;
+    if delta.changed.is_empty()
+        && delta.removed.is_empty()
+        && delta.notes_changed.is_empty()
+        && delta.notes_removed.is_empty()
+        && delta.empty_mount_roots.is_empty()
+    {
+        return Ok(IndexStats {
+            added: 0,
+            removed: 0,
+            unchanged: delta.next.files.len() + delta.next.notes.len(),
+            ..Default::default()
+        });
     }
-
-    // No discovery budget and no cancel flag: an unfinished walk here has no background pass to
-    // finish it, so leaving directories for "the next pass" leaves them for nobody. A zero lock
-    // timeout keeps today's answer to a peer holding `index.lock` — one failed `try_lock`, then
-    // carry on — rather than adding a three-second stall to every command run beside a server.
-    let out = crate::index::freshen::Freshener::new(roots.to_vec(), state_base)
-        .without_discovery_budget()
-        .with_lock_timeout(std::time::Duration::ZERO)
-        .freshen(None);
-    match out {
-        crate::index::freshen::Outcome::Ran(mut s) => {
-            // A pass that took the dirsig fast path reports all-zero statistics, and `unchanged`
-            // then reads as "no documents" where this function has always answered "all of them,
-            // untouched". The two cases the `Freshener` folds together — fast path, and a walk that
-            // found nothing — mean the same thing here, so both fill it from the manifest.
-            if s.added == 0 && s.removed == 0 && s.unchanged == 0 {
-                s.unchanged = manifest.files.len() + manifest.notes.len();
-            }
-            Ok(s)
-        }
-        // `Contended` is a peer PROCESS indexing the same delta: freshness is cooperative here,
-        // coordinated by the lock rather than owned by any one process, and a no-op is the answer
-        // this function has always given. `Skipped` cannot happen — the `Freshener` is built fresh,
-        // so it is always due — and `Cancelled` needs a flag this face does not pass.
-        crate::index::freshen::Outcome::Contended
-        | crate::index::freshen::Outcome::Skipped
-        | crate::index::freshen::Outcome::Cancelled => Ok(IndexStats::default()),
-        crate::index::freshen::Outcome::Failed(e) => Err(anyhow::anyhow!(e)),
+    // An empty-mount hold (Task 8) falls through here too, even though this pre-scan's own delta
+    // shows nothing `changed`/`removed`: `index_dir_at`'s locked pass is what actually persists the
+    // dirsig hold-back (see `hold_back_empty_mount_roots`), and skipping it would leave the stale
+    // snapshot to be silently recomputed (and re-logged) on every call without ever sticking.
+    // Something changed → take the lock and index. index_dir_at recomputes the delta FRESH inside
+    // the lock (this pre-scan is lock-free and only decides whether to bother): reusing this delta
+    // across the lock boundary would be unsound — a concurrent indexer could land between, and our
+    // stale file set would then delete what it just added.
+    //
+    // WHY THIS IS STILL A PER-FILE WALK, after an attempt to put it on the server's `Freshener`
+    // (see `docs/superpowers/specs/2026-12-23-cli-freshness-design.md` and the commit that reverted
+    // it): the server's cheap path is gated on the directory-mtime map, and an in-place EDIT does
+    // not move a directory's mtime — the map catches additions, deletions and renames only. The
+    // server covers that gap twice over, with `lazy_reindex_if_changed` on `read`/`get_source_file`
+    // and a background pass that re-stats on a schedule. `kb search`, `grep`, `fd`, `glob` and the
+    // graph commands have neither, so for them the per-file stat IS the detection, and
+    // `ensure_fresh_noop_then_picks_up_change` is the test that says so.
+    match index_dir_at(roots, state_base, false) {
+        Ok(s) => Ok(s),
+        Err(e) if is_lock_busy(&e) => Ok(IndexStats::default()),
+        Err(e) => Err(e),
     }
 }
 
@@ -4639,37 +4609,6 @@ mod incremental_tests {
         assert!(
             !index_is_stale(&m),
             "and the corpus is therefore not flagged stale forever"
-        );
-    }
-
-    /// Two directories, one changed: the pass must re-stat only that one. This is the benefit the
-    /// whole task exists for — before it, any delta sent the CLI through a full corpus pass.
-    #[test]
-    fn a_cli_freshen_reindexes_only_the_changed_directory() {
-        use crate::root::Root;
-        let c = tempfile::tempdir().unwrap();
-        fs::create_dir_all(c.path().join("a")).unwrap();
-        fs::create_dir_all(c.path().join("b")).unwrap();
-        fs::write(c.path().join("a").join("one.md"), "alpha").unwrap();
-        fs::write(c.path().join("b").join("two.md"), "bravo").unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let roots = [Root {
-            label: String::new(),
-            path: c.path().into(),
-        }];
-        index_dir_at(&roots, state.path(), true).unwrap();
-
-        fs::write(c.path().join("a").join("late.md"), "late").unwrap();
-        rescan_probe::take();
-        ensure_fresh_at(&roots, state.path()).unwrap();
-        let walked = rescan_probe::take();
-        assert!(
-            walked.iter().any(|p| p.ends_with("a")),
-            "the changed directory is re-stat'd: {walked:?}"
-        );
-        assert!(
-            !walked.iter().any(|p| p.ends_with("b")),
-            "the untouched one is NOT: {walked:?}"
         );
     }
 
