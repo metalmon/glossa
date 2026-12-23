@@ -1548,22 +1548,35 @@ pub(crate) mod read_fault {
     use std::collections::HashMap;
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     #[derive(Clone)]
     struct Armed {
         remaining: u32,
         kind: io::ErrorKind,
         errno: Option<i32>,
     }
+    // Process-global, not thread-local: a batch computes signatures and extracts on a pool, so the
+    // stat a test arms is taken on a thread the test never touched. Thread-local maps made every
+    // injected fault a coin flip on whether the work item happened to stay on the calling thread —
+    // which is why the blip tests passed on one CI platform and failed on another.
+    //
+    // Tests run in parallel against this map, and that is safe only because an armed key is an
+    // ABSOLUTE path inside the test's own tempdir: two tests cannot name the same one. `clear()`
+    // keeps that property by removing only what the calling thread armed.
+    static STAT: Mutex<Option<HashMap<PathBuf, Armed>>> = Mutex::new(None);
+    static READ: Mutex<Option<HashMap<PathBuf, Armed>>> = Mutex::new(None);
     thread_local! {
-        static STAT: RefCell<HashMap<PathBuf, Armed>> = RefCell::new(HashMap::new());
-        static READ: RefCell<HashMap<PathBuf, Armed>> = RefCell::new(HashMap::new());
+        static MINE: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     }
-    fn take(
-        map: &'static std::thread::LocalKey<RefCell<HashMap<PathBuf, Armed>>>,
-        abs: &Path,
-    ) -> Option<io::Error> {
-        map.with(|m| {
-            let mut m = m.borrow_mut();
+    fn with<T>(
+        map: &'static Mutex<Option<HashMap<PathBuf, Armed>>>,
+        f: impl FnOnce(&mut HashMap<PathBuf, Armed>) -> T,
+    ) -> T {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert_with(HashMap::new))
+    }
+    fn take(map: &'static Mutex<Option<HashMap<PathBuf, Armed>>>, abs: &Path) -> Option<io::Error> {
+        with(map, |m| {
             let a = m.get_mut(abs)?;
             if a.remaining == 0 {
                 return None;
@@ -1575,10 +1588,15 @@ pub(crate) mod read_fault {
             })
         })
     }
-    /// Arm the next `k` STATs of `abs` to fail (consulted in `file_sig`).
-    pub fn arm_stat(abs: &Path, k: u32, kind: io::ErrorKind, errno: Option<i32>) {
-        STAT.with(|m| {
-            m.borrow_mut().insert(
+    fn arm(
+        map: &'static Mutex<Option<HashMap<PathBuf, Armed>>>,
+        abs: &Path,
+        k: u32,
+        kind: io::ErrorKind,
+        errno: Option<i32>,
+    ) {
+        with(map, |m| {
+            m.insert(
                 abs.to_path_buf(),
                 Armed {
                     remaining: k,
@@ -1587,19 +1605,15 @@ pub(crate) mod read_fault {
                 },
             );
         });
+        MINE.with(|v| v.borrow_mut().push(abs.to_path_buf()));
+    }
+    /// Arm the next `k` STATs of `abs` to fail (consulted in `file_sig`).
+    pub fn arm_stat(abs: &Path, k: u32, kind: io::ErrorKind, errno: Option<i32>) {
+        arm(&STAT, abs, k, kind, errno);
     }
     /// Arm the next `k` body READs of `abs` to fail (consulted in `extract_file`).
     pub fn arm_read(abs: &Path, k: u32, kind: io::ErrorKind, errno: Option<i32>) {
-        READ.with(|m| {
-            m.borrow_mut().insert(
-                abs.to_path_buf(),
-                Armed {
-                    remaining: k,
-                    kind,
-                    errno,
-                },
-            );
-        });
+        arm(&READ, abs, k, kind, errno);
     }
     pub fn take_stat(abs: &Path) -> Option<io::Error> {
         take(&STAT, abs)
@@ -1607,10 +1621,14 @@ pub(crate) mod read_fault {
     pub fn take_read(abs: &Path) -> Option<io::Error> {
         take(&READ, abs)
     }
-    /// Clear all armed faults (call at end of each test — the maps are thread-local + reused).
+    /// Disarm what THIS thread armed (call at end of each test). It cannot wipe the whole map: a
+    /// sibling test running in parallel may have a fault armed and not yet consumed.
     pub fn clear() {
-        STAT.with(|m| m.borrow_mut().clear());
-        READ.with(|m| m.borrow_mut().clear());
+        let mine = MINE.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        for p in mine {
+            with(&STAT, |m| m.remove(&p));
+            with(&READ, |m| m.remove(&p));
+        }
     }
 }
 
@@ -5002,13 +5020,21 @@ alpha beta
         )
         .unwrap();
 
-        let seen = BATCH_ORDER
+        // Filtered to this test's own documents. `BATCH_ORDER` is process-global and tests run in
+        // parallel, so a sibling batch's documents land in it between the `clear` above and this
+        // read. The property under test is the order of THESE three, not that nothing else ran.
+        let mine = ["small.md", "mid.md", "big.md"];
+        let seen: Vec<String> = BATCH_ORDER
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .iter()
+            // `String::as_str` by its full path: `tantivy::schema::Value` is in scope in this file
+            // and its own `as_str` (returning `Option<&str>`) wins plain method resolution here.
+            .filter(|r| mine.contains(&String::as_str(r)))
+            .cloned()
+            .collect();
         assert_eq!(
-            seen,
-            vec!["small.md", "mid.md", "big.md"],
+            seen, mine,
             "extraction runs smallest-first regardless of the order asked for"
         );
     }
