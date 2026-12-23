@@ -28,6 +28,9 @@ pub enum Advisory {
     /// The regex engine refused the pattern (or one of its filters). The caller can rewrite it,
     /// which is why this is an advisory and not a failure.
     Rejected(String),
+    /// More documents matched than one call may stat for freshness, so the hits beyond the sweep
+    /// were served from the index as it stood. Carries how many were checked and how many matched.
+    FreshnessNotCheckedBeyond { checked: usize, matched: usize },
 }
 
 /// Which space answered: the corpus, or one notebook note addressed `<doc>/<file>`.
@@ -143,6 +146,77 @@ fn advise_on_empty(pattern: &str, opts: &GrepOpts) -> Vec<Advisory> {
     }
 }
 
+/// How many matched documents one grep call may `stat` to check freshness.
+///
+/// `search` needs no such cap: retrieval is ranked and limited, so its pool is bounded by
+/// `MAX_SEARCH_LIMIT`. Grep is exhaustive by nature — a broad pattern matches as many documents as
+/// the corpus holds — and a stat is 52 ms on the measured share, so an unbounded sweep would spend
+/// minutes on a call whose budget is seconds. The same ceiling the search face already lives with.
+/// Past it, hits are served as last indexed and the answer says so.
+const FRESHNESS_SWEEP_CAP: usize = 200;
+
+/// How much of a match set one call checked against disk, when it could not check all of it.
+struct SweepLimit {
+    checked: usize,
+    matched: usize,
+}
+
+/// Grep, then repair the documents it matched whose text has moved on disk, then grep again.
+///
+/// Returns the hits and, when the match set exceeded [`FRESHNESS_SWEEP_CAP`], `(checked, matched)`
+/// for the advisory.
+///
+/// ONE round, where `search` takes up to three. A search re-sweeps because refreshed text can
+/// change the RANKING, so the pool it would serve is not the pool it fetched; grep does not rank,
+/// so a second sweep would only find documents a continuous writer touched between the two, and
+/// chasing that is what the round cap exists to stop.
+///
+/// Nothing is DROPPED, which is where this parts company with `search`'s drop rule. A search can
+/// discard a hit it could not refresh because it has others; discarding a grep match would say "the
+/// string is not in the corpus" about a string that is in the text — a worse answer than serving the
+/// text we have and saying when we could not check it.
+fn refresh_then_grep(
+    idx: &DocIndex,
+    pattern: &str,
+    opts: &GrepOpts,
+    refresher: &crate::retrieve::rerank::Refresher<'_>,
+) -> anyhow::Result<(Vec<crate::grep::GrepHit>, Option<SweepLimit>)> {
+    let hits = crate::grep::grep(idx, pattern, opts)?;
+    if hits.is_empty() || refresher.budget.is_zero() {
+        // A zero budget is the recovery probe's path: it cannot wait, so it must not pay for a
+        // measurement it could not act on — the same rule `fresh_pool` states for search.
+        return Ok((hits, None));
+    }
+    let mut docs: Vec<String> = Vec::new();
+    for h in &hits {
+        if !docs.iter().any(|d| d == &h.path) {
+            docs.push(h.path.clone());
+        }
+    }
+    let matched = docs.len();
+    let unchecked = (matched > FRESHNESS_SWEEP_CAP).then_some(SweepLimit {
+        checked: FRESHNESS_SWEEP_CAP,
+        matched,
+    });
+    docs.truncate(FRESHNESS_SWEEP_CAP);
+
+    let stale = refresher.worker.stale_among(&docs);
+    if stale.is_empty() {
+        return Ok((hits, unchecked));
+    }
+    refresher.worker.submit_and_wait(
+        crate::index::worker::Job::Documents(stale),
+        crate::index::worker::Priority::Urgent,
+        refresher.budget,
+    );
+    // A reload that fails leaves the hits we already have, which is the answer we would have given
+    // anyway — the refresh is best-effort, the match is not.
+    if idx.reload().is_err() {
+        return Ok((hits, unchecked));
+    }
+    Ok((crate::grep::grep(idx, pattern, opts)?, unchecked))
+}
+
 /// Everything a grep call found, as data. Both surfaces call this; neither decides what the other
 /// says.
 #[cfg_attr(not(feature = "notebook"), allow(unused_variables))] // `root` is the notebook probe's
@@ -152,6 +226,7 @@ pub fn answer(
     pattern: &str,
     opts: &GrepOpts,
     trace: &TraceLog,
+    refresher: &crate::retrieve::rerank::Refresher<'_>,
 ) -> GrepAnswer {
     #[cfg(feature = "notebook")]
     if let Some(p) = opts.path.as_deref() {
@@ -179,8 +254,8 @@ pub fn answer(
     if let Err(e) = crate::grep::query_compiles(pattern, opts) {
         return rejected(e.to_string());
     }
-    match crate::grep::grep(idx, pattern, opts) {
-        Ok(hits) => {
+    match refresh_then_grep(idx, pattern, opts, refresher) {
+        Ok((hits, unchecked)) => {
             let mut paths: Vec<&str> = Vec::new();
             for h in &hits {
                 if !paths.contains(&h.path.as_str()) {
@@ -196,7 +271,12 @@ pub fn answer(
             let advisory = if hits.is_empty() {
                 advise_on_empty(pattern, opts)
             } else {
-                Vec::new()
+                match unchecked {
+                    Some(SweepLimit { checked, matched }) => {
+                        vec![Advisory::FreshnessNotCheckedBeyond { checked, matched }]
+                    }
+                    None => Vec::new(),
+                }
             };
             GrepAnswer {
                 hits,
@@ -245,7 +325,20 @@ pub fn render_for_agent(a: &GrepAnswer) -> String {
             .join("\n");
     }
     if !a.hits.is_empty() {
-        return render_grouped(&a.hits);
+        let mut out = render_grouped(&a.hits);
+        // The only advisory that belongs on a NON-empty answer: every other one explains emptiness.
+        // It goes here rather than in `render_for_pipe`, which must stay byte-for-byte
+        // grep-compatible for a shell pipeline.
+        if let Some((checked, matched)) = a.advisory.iter().find_map(|x| match x {
+            Advisory::FreshnessNotCheckedBeyond { checked, matched } => Some((*checked, *matched)),
+            _ => None,
+        }) {
+            out.push_str(&format!(
+                "\n\n⚠ {matched} documents matched; the first {checked} by match order were \
+                 checked against disk, the rest are served as they were last indexed"
+            ));
+        }
+        return out;
     }
     let literally = if a.advisory.contains(&Advisory::WarnOffFixedTrue) {
         " Do NOT add fixed:true to this pattern — it would search for the regex characters \
@@ -299,8 +392,9 @@ pub fn grep(
     pattern: &str,
     opts: &GrepOpts,
     trace: &TraceLog,
+    refresher: &crate::retrieve::rerank::Refresher<'_>,
 ) -> ToolOut {
-    let a = answer(root, idx, pattern, opts, trace);
+    let a = answer(root, idx, pattern, opts, trace, refresher);
     match &a.failed {
         Some(e) => tool_failure(e.clone()),
         None => tool_answer(render_for_agent(&a)),
@@ -315,6 +409,23 @@ mod tests {
 
     use crate::tools::testdata::*;
 
+    /// A refresher that cannot wait, so `refresh_then_grep` returns before any `stat`. These
+    /// fixtures index nothing on disk, so there is no staleness to find and nothing to measure.
+    fn noref() -> crate::retrieve::rerank::Refresher<'static> {
+        static W: std::sync::OnceLock<crate::index::worker::Worker> = std::sync::OnceLock::new();
+        let w = W.get_or_init(|| {
+            let p = std::path::Path::new(".");
+            crate::index::worker::Worker::inline(
+                crate::index::worker::single_root(p),
+                p.to_path_buf(),
+            )
+        });
+        crate::retrieve::rerank::Refresher {
+            worker: w,
+            budget: std::time::Duration::ZERO,
+        }
+    }
+
     /// A pattern the engines refuse is a REJECTED QUERY, not a broken store: the reply names what
     /// to change about the next call (`fixed:true`, the glob syntax), so it stays content.
     /// Erroring on a fixable pattern is what makes a small model loop instead of rewriting it.
@@ -322,13 +433,58 @@ mod tests {
     /// Both arms used to be flattened together with the real store failures — `grep` returned one
     /// `Err` for a bad regex and for an index that would not walk, and `glob_docs` likewise — so
     /// this is what the `query_compiles`/`compile_glob` probes buy.
+    /// What `search` has had since the indexing worker landed and `grep` has not: a hit whose
+    /// document changed on disk is served from the CURRENT text, not the indexed one.
+    ///
+    /// The candidate still comes from the stale index, and that limitation is shared — an edit that
+    /// INTRODUCES the pattern is invisible to both tools, because the old text does not match it.
+    /// What must not happen is the case this test pins: a document the stale text already matches,
+    /// reported with text that no longer exists on disk.
+    #[test]
+    fn grep_serves_the_current_text_of_a_document_edited_on_disk() {
+        let c = tempfile::tempdir().unwrap();
+        std::fs::write(c.path().join("a.md"), "# A\n\nalpha beta\n").unwrap();
+        let roots = crate::index::worker::single_root(c.path());
+        crate::index::store::index_dir_at(&roots, c.path(), true).unwrap();
+
+        // In place: the directory's mtime does not move, so nothing but a per-document check can
+        // see this.
+        std::fs::write(c.path().join("a.md"), "# A\n\nalpha gamma\n").unwrap();
+
+        let i = DocIndex::open_or_create_at(&roots, c.path()).unwrap();
+        // A REAL refresher over this corpus, unlike `noref()`: the budget is what lets the sweep
+        // happen at all, and the staleness is on disk here rather than absent as in the fixtures.
+        let worker = crate::index::worker::Worker::inline(roots, c.path().to_path_buf());
+        let out = grep(
+            c.path(),
+            &i,
+            "alpha",
+            &GrepOpts::default(),
+            &TraceLog::disabled(),
+            &crate::retrieve::rerank::Refresher {
+                worker: &worker,
+                budget: crate::index::worker::search_refresh_budget(),
+            },
+        );
+        assert!(
+            out.text.contains("gamma"),
+            "grep must serve the text on disk: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("beta"),
+            "and not the indexed text it replaced: {}",
+            out.text
+        );
+    }
+
     #[test]
     fn a_rejected_grep_pattern_stays_content_not_an_error() {
         let (d, i) = idx();
         let t = TraceLog::disabled();
 
         // An unbalanced group: no `fixed` flag, so it goes to the regex engine as written.
-        let out = grep(d.path(), &i, "(", &GrepOpts::default(), &t);
+        let out = grep(d.path(), &i, "(", &GrepOpts::default(), &t, &noref());
         assert!(!out.error, "a rewritable pattern is guidance: {}", out.text);
         assert!(out.text.contains("fixed:true"), "{}", out.text);
     }
@@ -340,7 +496,14 @@ mod tests {
         crate::index::store::index_dir(d.path(), true).unwrap();
         let i = DocIndex::open_or_create(d.path()).unwrap();
         let tlog = TraceLog::to_dir(d.path());
-        let _ = grep(d.path(), &i, "calibration", &GrepOpts::default(), &tlog);
+        let _ = grep(
+            d.path(),
+            &i,
+            "calibration",
+            &GrepOpts::default(),
+            &tlog,
+            &noref(),
+        );
         let tdir = d.path().join(".glossa").join("traces");
         let file = std::fs::read_dir(&tdir)
             .unwrap()
@@ -378,6 +541,7 @@ mod tests {
             "purple|elephant|rhinoceros",
             &GrepOpts::default(),
             &TraceLog::disabled(),
+            &noref(),
         )
         .text;
         assert!(out.contains("no matches"), "still reports the miss: {out}");
@@ -405,6 +569,7 @@ mod tests {
             "rhinoceros",
             &GrepOpts::default(),
             &TraceLog::disabled(),
+            &noref(),
         )
         .text;
         assert!(
@@ -436,6 +601,7 @@ mod tests {
             "quick.*elephant",
             &GrepOpts::default(),
             &TraceLog::disabled(),
+            &noref(),
         )
         .text;
         assert!(
@@ -456,6 +622,7 @@ mod tests {
                 ..GrepOpts::default()
             },
             &TraceLog::disabled(),
+            &noref(),
         )
         .text;
         assert!(
@@ -475,6 +642,7 @@ mod tests {
             "timeout",
             &crate::grep::GrepOpts::default(),
             &t,
+            &noref(),
         )
         .text;
         assert!(
@@ -492,6 +660,7 @@ mod tests {
             "nomatchzzz",
             &crate::grep::GrepOpts::default(),
             &t,
+            &noref(),
         )
         .text;
         assert!(
@@ -508,7 +677,8 @@ mod tests {
                 &i,
                 "nomatchzzz",
                 &crate::grep::GrepOpts::default(),
-                &t
+                &t,
+                &noref(),
             )
             .error,
             "zero matches is an answer, not a failure"
@@ -540,7 +710,15 @@ mod tests {
             path: Some("some_std.docx/sizes.csp".into()),
             ..Default::default()
         };
-        let out = grep(dir.path(), &idx, "63", &opts, &TraceLog::disabled()).text;
+        let out = grep(
+            dir.path(),
+            &idx,
+            "63",
+            &opts,
+            &TraceLog::disabled(),
+            &noref(),
+        )
+        .text;
         assert!(
             out.contains("63"),
             "notebook grep should find the line; got: {out}"
@@ -550,7 +728,14 @@ mod tests {
             "must not error on a notebook path"
         );
         // a non-matching pattern still renders "(no matches)", not an index error
-        let none = grep(dir.path(), &idx, "nomatchzzz", &opts, &TraceLog::disabled());
+        let none = grep(
+            dir.path(),
+            &idx,
+            "nomatchzzz",
+            &opts,
+            &TraceLog::disabled(),
+            &noref(),
+        );
         assert_eq!(none.text, "(no matches)");
         assert!(!none.error, "a notebook grep with no match is an answer");
     }
@@ -602,7 +787,7 @@ mod tests {
     fn the_pipe_rendering_is_hits_and_nothing_else() {
         let (d, i) = idx();
         let t = TraceLog::disabled();
-        let a = answer(d.path(), &i, "timeout", &GrepOpts::default(), &t);
+        let a = answer(d.path(), &i, "timeout", &GrepOpts::default(), &t, &noref());
         let body = render_for_pipe(&a);
         assert!(
             body.lines().all(|l| l.starts_with("MODULE.pdf#1")),
@@ -611,7 +796,14 @@ mod tests {
         assert_eq!(body.lines().count(), a.hits.len());
         assert_eq!(a.match_and_file_count(), (1, 1));
 
-        let empty = answer(d.path(), &i, "nomatchzzz", &GrepOpts::default(), &t);
+        let empty = answer(
+            d.path(),
+            &i,
+            "nomatchzzz",
+            &GrepOpts::default(),
+            &t,
+            &noref(),
+        );
         assert_eq!(
             render_for_pipe(&empty),
             "",
@@ -623,7 +815,7 @@ mod tests {
         );
         assert!(empty.rejection().is_none(), "nothing was refused");
 
-        let refused = answer(d.path(), &i, "(", &GrepOpts::default(), &t);
+        let refused = answer(d.path(), &i, "(", &GrepOpts::default(), &t, &noref());
         assert!(
             refused.rejection().is_some(),
             "a refused pattern is reportable out of band"

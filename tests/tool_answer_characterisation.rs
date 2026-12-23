@@ -118,8 +118,25 @@ fn mask_volatile(s: &str) -> String {
     out
 }
 
+/// A refresher that cannot wait, so grep's freshness sweep returns before any `stat`. This
+/// fixture indexes nothing on disk, so there is no staleness to find.
+fn noref() -> glossa::retrieve::rerank::Refresher<'static> {
+    static W: std::sync::OnceLock<glossa::index::worker::Worker> = std::sync::OnceLock::new();
+    let w = W.get_or_init(|| {
+        let p = std::path::Path::new(".");
+        glossa::index::worker::Worker::inline(
+            glossa::index::worker::single_root(p),
+            p.to_path_buf(),
+        )
+    });
+    glossa::retrieve::rerank::Refresher {
+        worker: w,
+        budget: std::time::Duration::ZERO,
+    }
+}
+
 fn grep_text(root: &std::path::Path, idx: &DocIndex, pattern: &str, opts: GrepOpts) -> String {
-    glossa::tools::grep(root, idx, pattern, &opts, &TraceLog::disabled()).text
+    glossa::tools::grep(root, idx, pattern, &opts, &TraceLog::disabled(), &noref()).text
 }
 
 /// The ORDER of grep's chunk blocks is deliberately NOT pinned, because it is not stable: two runs
@@ -201,6 +218,7 @@ fn grep_rejected_pattern_is_content_not_an_error() {
         "(unclosed",
         &GrepOpts::default(),
         &TraceLog::disabled(),
+        &noref(),
     );
     assert!(!out.error, "a rejected pattern must stay content");
     assert!(

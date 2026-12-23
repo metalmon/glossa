@@ -2566,6 +2566,7 @@ impl GlossaServer {
             &a.pattern,
             &opts.with_default_context(),
             &self.trace,
+            &self.refresher(),
         )))
     }
 

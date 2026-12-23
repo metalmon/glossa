@@ -2386,12 +2386,21 @@ fn main() -> anyhow::Result<()> {
             } else {
                 opts
             };
+            // An INLINE worker, exactly as `kb search` builds one: a matched document whose text
+            // has moved on disk is repaired before the answer goes out, rather than reported with
+            // text that no longer exists. No thread — the job runs on this one.
+            let worker =
+                glossa::index::worker::Worker::inline(rr.roots.clone(), rr.state_base.clone());
             let answer = glossa::tools::grep::answer(
                 &rr.state_base,
                 &idx,
                 &pattern,
                 &opts,
                 &glossa::trace::TraceLog::disabled(),
+                &glossa::retrieve::rerank::Refresher {
+                    worker: &worker,
+                    budget: glossa::index::worker::search_refresh_budget(),
+                },
             );
             // A broken store and a refused pattern are both failures HERE, even though the model
             // reads the refusal as content: a command line reports on stderr and exits non-zero,

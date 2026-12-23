@@ -352,8 +352,16 @@ pub fn run_grep(
     opts: glossa::grep::GrepOpts,
     trace: &TraceLog,
 ) -> (String, Vec<String>) {
+    // The same inline refresher `run_search` builds, for the same reason: a matched document whose
+    // text has moved on disk is repaired before the answer reaches the model, rather than evaluated
+    // against text that no longer exists.
+    let worker = inline_refresher(idx, root);
+    let refresher = glossa::retrieve::rerank::Refresher {
+        worker: &worker,
+        budget: glossa::index::worker::search_refresh_budget(),
+    };
     (
-        glossa::tools::grep(root, idx, pattern, &opts, trace).text,
+        glossa::tools::grep(root, idx, pattern, &opts, trace, &refresher).text,
         Vec::new(),
     )
 }
