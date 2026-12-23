@@ -114,7 +114,7 @@ pub fn render_for_agent(a: &SearchAnswer) -> String {
             // defect from omitting a caveat, and `mcp.rs` reads this case to suppress the
             // graph-recovery pointer.
             format!(
-                "(no results that could be served: {dropped} match(es) were found but their                  documents changed on disk and could not be re-indexed in time — try again)"
+                "(no results that could be served: {dropped} match(es) were found but their documents changed on disk and could not be re-indexed in time — try again)"
             )
         } else {
             "(no results)".to_string()

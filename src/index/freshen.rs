@@ -313,11 +313,19 @@ impl Freshener {
             //
             // `Scheduled`, because a pass is maintenance: if a PEER PROCESS holds the lock, report
             // contention and let the next tick retry rather than spinning.
-            Some(w) => match w.submit_and_wait(
-                crate::index::worker::Job::Pass,
-                crate::index::worker::Priority::Scheduled,
-                self.lock_timeout,
-            ) {
+            // `submit` + `wait_for_completion`, NOT `submit_and_wait(.., lock_timeout)`: this
+            // face sets `lock_timeout` to ZERO (it has nothing to gain from waiting on a peer), and
+            // using it as the RESULT wait returned `TimedOut` the instant the job was queued — so
+            // every pass reported cancelled while running, the statistics vanished, and
+            // `index_warm` never warmed. The deadline bounds the wait for a PEER's lock; it is not
+            // a bound on how long the work may take.
+            Some(w) => match w
+                .submit(
+                    crate::index::worker::Job::Pass,
+                    crate::index::worker::Priority::Scheduled,
+                )
+                .wait_for_completion()
+            {
                 crate::index::worker::Done::Passed(stats) => Outcome::Ran(stats),
                 crate::index::worker::Done::Contended => Outcome::Contended,
                 crate::index::worker::Done::Cancelled | crate::index::worker::Done::TimedOut => {

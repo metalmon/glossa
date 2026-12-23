@@ -299,19 +299,29 @@ fn fresh_pool(
     refresher: &Refresher<'_>,
     mut fetch: impl FnMut() -> anyhow::Result<Vec<RankedHit>>,
 ) -> anyhow::Result<(Vec<RankedHit>, Vec<String>)> {
+    let pool = fetch()?;
+    // No budget, no refresh — and no SWEEP either. Every pool document costs a `stat` (52 ms apiece
+    // on the measured share), so a caller that cannot wait must not pay for the measurement it
+    // could not act on. This is the recovery probe's path.
+    if refresher.budget.is_zero() {
+        return Ok((pool, Vec::new()));
+    }
     let deadline = std::time::Instant::now() + refresher.budget;
-    let mut pool = fetch()?;
+    let mut pool = pool;
+    // ONE sweep per round, carried out of the loop as the answer. Sweeping again afterwards made it
+    // four sweeps for three rounds — at the 200-document ceiling and 52 ms per stat that is ~41 s of
+    // filesystem work for a query whose whole budget is 3 s.
+    let mut stale = refresher.worker.stale_among(&pool_docs(&pool));
     for _ in 0..STALE_ROUNDS {
-        let stale = refresher.worker.stale_among(&pool_docs(&pool));
         if stale.is_empty() {
-            return Ok((pool, Vec::new()));
+            break;
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
         }
         refresher.worker.submit_and_wait(
-            crate::index::worker::Job::Documents(stale),
+            crate::index::worker::Job::Documents(std::mem::take(&mut stale)),
             crate::index::worker::Priority::Urgent,
             left,
         );
@@ -319,9 +329,9 @@ fn fresh_pool(
             break;
         }
         pool = fetch()?;
+        stale = refresher.worker.stale_among(&pool_docs(&pool));
     }
-    let still = refresher.worker.stale_among(&pool_docs(&pool));
-    Ok((pool, still))
+    Ok((pool, stale))
 }
 
 /// Fetch + (optionally) rerank. With `reranker = None` this is `search_filtered(limit)` verbatim

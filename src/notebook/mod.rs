@@ -441,6 +441,11 @@ fn write_note(
     // missed, and the next read's lazy reindex records it. Without this fallback, writing a note
     // while the lock is held would leave it on disk and absent from the index, SILENTLY — a
     // regression against the behaviour that shipped.
+    // The batch commits through its OWN index handle, so the caller's `idx` is a snapshot taken
+    // before it. The old write-through wrote through `idx` itself and reloaded its reader, so a
+    // note was searchable the moment `write_note` returned; without this reload it is not, and the
+    // caller — including the MCP `note` tool — hands back a note its own index cannot find.
+    let _ = idx.reload();
     if !matches!(done, crate::index::worker::Done::Ran(_)) {
         let _ = idx.write_chunks(&[crate::model::Chunk::labelled(
             std::path::PathBuf::from(&rel_path),

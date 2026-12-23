@@ -260,6 +260,25 @@ impl Ticket {
         d.clone().unwrap_or(Done::Cancelled)
     }
 
+    /// Wait until the job finishes, however long it takes.
+    ///
+    /// For a caller that must have the RESULT — the freshness pass reports its statistics, warms
+    /// `index_warm` and clears `last_pass_failure` from it — and whose own deadline bounds only how
+    /// long to wait for a PEER's lock, not how long the work may take. `stop()` fills every pending
+    /// slot with `Cancelled`, so a shutdown resolves this rather than hanging on it.
+    pub fn wait_for_completion(self) -> Done {
+        let mut d = self.slot.done.lock().unwrap_or_else(|e| e.into_inner());
+        while d.is_none() {
+            d = self
+                .slot
+                .cv
+                .wait_timeout(d, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        d.clone().unwrap_or(Done::Cancelled)
+    }
+
     pub fn done(&self) -> bool {
         self.slot
             .done
@@ -397,15 +416,32 @@ impl Worker {
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("glossa-index-worker".into())
-            .spawn(move || runner.drain(&s))
-            .ok();
-        Worker {
-            roots,
-            state_base,
-            shared: Some(shared),
-            thread,
-            cache,
-            on_commit,
+            .spawn(move || runner.drain(&s));
+        match thread {
+            Ok(t) => Worker {
+                roots,
+                state_base,
+                shared: Some(shared),
+                thread: Some(t),
+                cache,
+                on_commit,
+            },
+            // The thread could not start. Keeping `shared` would leave a worker that ACCEPTS work
+            // and never drains it, so every indexing call becomes a silent timeout; degrade to the
+            // inline form instead, which runs each job on its caller's thread.
+            Err(e) => {
+                tracing::warn!(
+                    "indexing worker thread could not start ({e}); running jobs inline instead"
+                );
+                Worker {
+                    roots,
+                    state_base,
+                    shared: None,
+                    thread: None,
+                    cache,
+                    on_commit,
+                }
+            }
         }
     }
 

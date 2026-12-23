@@ -3197,14 +3197,26 @@ pub fn index_one_file_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<Fil
 ///   root back on both of those (an unreadable root, and a previously-populated root whose walk
 ///   came back empty); without the same check here, an unmounted share answers `NotFound` for every
 ///   document under it and a single search would delete the whole corpus from the index.
-fn absence_is_confirmed(roots: &[crate::root::Root], key: &str, e: &anyhow::Error) -> bool {
+fn absence_is_confirmed(
+    roots: &[crate::root::Root],
+    key: &str,
+    abs: &Path,
+    e: &anyhow::Error,
+) -> bool {
     let not_found = e
         .chain()
         .any(|c| matches!(c.downcast_ref::<std::io::Error>(), Some(io) if io.kind() == std::io::ErrorKind::NotFound));
     if !not_found {
         return false;
     }
-    root_for_key(roots, key).is_some_and(root_still_holds_content)
+    if !root_for_key(roots, key).is_some_and(root_still_holds_content) {
+        return false;
+    }
+    // The ROOT being healthy is not enough. A junction or a DFS link partway down can point at an
+    // unavailable share while the root above it reads fine, and Windows maps `ERROR_BAD_NETPATH` to
+    // `NotFound` — so every document beneath it would answer "absent" and one search would delete
+    // the whole subtree from the index. The document's own parent has to be readable as well.
+    abs.parent().is_some_and(|d| std::fs::read_dir(d).is_ok())
 }
 
 /// The root a document key resolves against — the SAME selection [`doc_file_in`] makes, by label.
@@ -3358,7 +3370,7 @@ pub fn index_documents_locked_at(
         match file_sig(&abs) {
             Ok(sig) => todo.push((rel.clone(), Some(sig.size))),
             // `None` marks it for deletion; anything short of CONFIRMED absence is held instead.
-            Err(e) if absence_is_confirmed(roots, rel, &e) => todo.push((rel.clone(), None)),
+            Err(e) if absence_is_confirmed(roots, rel, &abs, &e) => todo.push((rel.clone(), None)),
             Err(_) => out.held.push(rel.clone()),
         }
     }
@@ -3394,7 +3406,7 @@ pub fn index_documents_locked_at(
             // a QUERY removing documents from the index, the one direction with no recovery.
             // `scan_delta_at` carries such a document forward too; so does this, and the next pass
             // re-stats it.
-            Err(e) if absence_is_confirmed(roots, rel, &e) => {
+            Err(e) if absence_is_confirmed(roots, rel, &idx.doc_file(rel), &e) => {
                 writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
                 out.removed.push(rel.clone());
             }
