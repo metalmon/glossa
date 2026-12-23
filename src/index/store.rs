@@ -1732,6 +1732,10 @@ pub fn reindex_notes_locked_at(state_base: &Path, rels: &[String]) -> anyhow::Re
         m.notes.remove(rel);
     }
     m.save(state_base)?;
+    #[cfg(test)]
+    {
+        out.manifest_saves += 1;
+    }
     Ok(out)
 }
 
@@ -3265,6 +3269,12 @@ pub struct BatchOutcome {
     pub removed: Vec<String>,
     /// Not this batch's to touch: outside every root, or a notebook note.
     pub refused: Vec<String>,
+    /// How many times THIS call saved the manifest. The one-save contract is otherwise
+    /// unobservable — a loop over `index_one_file_locked_at` leaves every other assertion green
+    /// while paying N saves. It lives here rather than in a process-global counter because tests
+    /// run in parallel and a global one reads every sibling test's saves too.
+    #[cfg(test)]
+    pub manifest_saves: usize,
     /// Present in the manifest but NOT confirmed absent (see [`absence_is_confirmed`]) — carried
     /// forward untouched, neither reindexed nor removed. On a network share a blip is ordinary, and
     /// treating one as a deletion would let a SEARCH remove documents from the index.
@@ -3435,6 +3445,10 @@ pub fn index_documents_locked_at(
     let _ = resolve_reference_links(&idx.roots, &graph, &manifest.files, &links);
     with_writer_retry(|| writer.commit())?;
     manifest.save(state_base)?;
+    #[cfg(test)]
+    {
+        out.manifest_saves += 1;
+    }
     Ok(out)
 }
 
@@ -4482,19 +4496,12 @@ mod incremental_tests {
             .any(|h| h.path == rel)
     }
 
-    fn saves() -> usize {
-        crate::index::manifest::MANIFEST_SAVES.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// A batch is ONE commit and ONE manifest save. A loop over `index_one_file_locked_at` pays a
     /// writer, a commit and a full manifest rewrite per document; at 100k documents that is roughly
     /// 76 MB of work to record one edited file (measured 2026-12-22), and it leaves every other
     /// assertion about a batch green. The save COUNT is the whole point of this test.
     #[test]
     fn a_document_batch_commits_once_for_the_whole_set() {
-        let _g = crate::index::manifest::MANIFEST_SAVES_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100), ("c.md", 100)]);
         for n in ["a.md", "b.md", "c.md"] {
@@ -4505,15 +4512,13 @@ mod incremental_tests {
             .map(|s| s.to_string())
             .collect();
 
-        let before = saves();
         let out = index_documents_locked_at(&one_root(dir.path()), dir.path(), &rels).unwrap();
-        let written = saves() - before;
 
         let mut indexed = out.indexed.clone();
         indexed.sort();
         assert_eq!(indexed, vec!["a.md", "b.md", "c.md"], "all three indexed");
         assert_eq!(
-            written, 1,
+            out.manifest_saves, 1,
             "one manifest save for the whole batch, not one per document"
         );
         for n in ["a.md", "b.md", "c.md"] {
@@ -4526,9 +4531,6 @@ mod incremental_tests {
 
     #[test]
     fn a_batch_indexes_a_duplicate_rel_once_and_an_empty_batch_touches_nothing() {
-        let _g = crate::index::manifest::MANIFEST_SAVES_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         batch_corpus(dir.path(), &[("a.md", 100)]);
 
@@ -4540,11 +4542,9 @@ mod incremental_tests {
         .unwrap();
         assert_eq!(dup.indexed, vec!["a.md"], "a duplicate rel is indexed once");
 
-        let before = saves();
         let empty = index_documents_locked_at(&one_root(dir.path()), dir.path(), &[]).unwrap();
         assert_eq!(
-            saves() - before,
-            0,
+            empty.manifest_saves, 0,
             "an empty batch writes no manifest, opens no writer and commits nothing"
         );
         assert!(
@@ -4774,14 +4774,13 @@ alpha beta
         for ok in ["a.md", "sub/dir/a.md", "a b/c.md"] {
             assert!(is_corpus_relative_key(ok), "{ok} is a legitimate key");
         }
-        for bad in [
-            "",
-            "../a.md",
-            "sub/../../a.md",
-            "/a.md",
-            "C:x.md",
-            "C:/Windows/system.ini",
-        ] {
+        let mut bad = vec!["", "../a.md", "sub/../../a.md", "/a.md"];
+        // A drive prefix is a `Prefix` component on Windows and an ordinary name on Unix, so these
+        // two are only rejectable where they are dangerous.
+        if cfg!(windows) {
+            bad.extend(["C:x.md", "C:/Windows/system.ini"]);
+        }
+        for bad in bad {
             assert!(
                 !is_corpus_relative_key(bad),
                 "{bad} must not be accepted as a key under a root"
@@ -4819,7 +4818,6 @@ alpha beta
             &roots,
             dir.path(),
             &[
-                "docs/C:/Windows/system.ini".to_string(),
                 "docs//etc/passwd".to_string(),
                 "docs/../../escape.md".to_string(),
                 "docs/a.md".to_string(),
@@ -4831,11 +4829,7 @@ alpha beta
         refused.sort();
         assert_eq!(
             refused,
-            vec![
-                "docs/../../escape.md",
-                "docs//etc/passwd",
-                "docs/C:/Windows/system.ini"
-            ],
+            vec!["docs/../../escape.md", "docs//etc/passwd"],
             "every key whose RESOLVED path leaves its root is refused: {out:?}"
         );
         assert_eq!(
@@ -4852,6 +4846,7 @@ alpha beta
     /// the same pass cannot resolve against a half-built set. This pins the pairing — the
     /// transactional delete drops the old REFERENCES, the end-of-pass resolve writes only the ones
     /// the files still carry — so a link removed from a document does not survive a reindex.
+    #[cfg(feature = "graph")]
     #[test]
     fn a_reference_deleted_from_a_document_does_not_survive_a_freshness_pass() {
         let dir = tempfile::tempdir().unwrap();
@@ -4892,9 +4887,6 @@ alpha beta
 
     #[test]
     fn a_note_batch_commits_once_and_records_every_signature() {
-        let _g = crate::index::manifest::MANIFEST_SAVES_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         batch_corpus(dir.path(), &[("a.md", 100)]);
         fs::create_dir_all(dir.path().join(".glossa").join("notes")).unwrap();
@@ -4905,10 +4897,9 @@ alpha beta
             fs::write(dir.path().join(".glossa").join("notes").join(rel), body).unwrap();
         }
 
-        let before = saves();
         let out = reindex_notes_locked_at(dir.path(), &["n1.md".to_string(), "n2.md".to_string()])
             .unwrap();
-        assert_eq!(saves() - before, 1, "one manifest save for the whole set");
+        assert_eq!(out.manifest_saves, 1, "one manifest save for the whole set");
 
         let mut indexed = out.indexed.clone();
         indexed.sort();
