@@ -2576,29 +2576,12 @@ pub fn index_file_into(
     //    buffered chunks. Everything below is unchanged from the prior per-chunk sink body, just
     //    replayed over `chunks` instead of running inside the extract callback.
     writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, doc_key));
-    graph.delete_auto_by_source(doc_key)?;
-    let mut doc_written = false;
-    let mut prev_sec: Option<String> = None;
     let mut file_links: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Index/graph write errors are intentionally not propagated here: one bad chunk must not
     // abort the whole run (matches the prior per-file behavior). The file is still recorded
     // in the manifest; a failed write is corrected on the next `reindex`.
-    for (i, c) in chunks.into_iter().enumerate() {
-        if !doc_written {
-            let _ = crate::graph::build::build_document(graph, doc_key, sig);
-            doc_written = true;
-        }
+    for (i, c) in chunks.iter().enumerate() {
         let ord = (i + 1) as u64;
-        // Section ids are always the ordinal now (see build_section), so `path#n`
-        // from resolve_section_ref/neighbors always matches. A heading-less chunk
-        // simply has an empty location — display-only, and RankedHit::display_line
-        // omits the label segment when it's empty.
-        // The graph's per-file `seen` key is still the RENDERED location: `nearest_ancestor`
-        // derives a parent by splitting it on `LOCATION_SEP`, which phase 2 replaces with the
-        // segments themselves. The index stores the structure instead; the two are separate now,
-        // so `loc` exists only for the graph's two uses below.
-        let loc = c.location.display();
         let _ = writer.add_document(doc!(
             idx.fields.body => c.text.clone(),
             idx.fields.body_trigrams => c.text.clone(),
@@ -2608,18 +2591,48 @@ pub fn index_file_into(
             idx.fields.ord => ord,
             idx.fields.gate_terms => c.text.clone(),
         ));
-        let _ = crate::graph::build::build_section(graph, &c, ord, sig);
-        let cur_id = crate::graph::build::section_id(doc_key, &ord.to_string());
-        if let Some(prev) = prev_sec.as_deref() {
-            let _ = crate::graph::build::link_sequential(graph, prev, &cur_id, sig, doc_key);
-        }
-        if let Some(parent) = crate::graph::build::nearest_ancestor(&seen, &loc) {
-            let _ = crate::graph::build::link_parent(graph, &cur_id, &parent, sig, doc_key);
-        }
         file_links.extend(crate::extract::links::extract_links(&c.text));
-        seen.insert(loc, cur_id.clone());
-        prev_sec = Some(cur_id);
     }
+
+    // The document's graph rows are dropped and rebuilt in ONE transaction. Before this, the delete
+    // was three bare autocommit statements and the rebuild followed them unwrapped, so between them
+    // the document had NO structural rows — on every routine reindex, nothing cancelled — and a
+    // reader on another connection saw `neighbors` answer short for it.
+    //
+    // The closure writes through the `_c` forms because it holds the transaction's connection:
+    // `GraphStore::conn` guards a non-reentrant mutex, so anything taking `&GraphStore` in here
+    // would deadlock rather than fail.
+    let _ = graph.rebuild_document_in_txn(doc_key, |conn| {
+        let mut prev_sec: Option<String> = None;
+        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if !chunks.is_empty() {
+            let _ = crate::graph::build::build_document_c(conn, doc_key, sig);
+        }
+        for (i, c) in chunks.iter().enumerate() {
+            let ord = (i + 1) as u64;
+            // Section ids are always the ordinal now (see build_section), so `path#n`
+            // from resolve_section_ref/neighbors always matches. A heading-less chunk
+            // simply has an empty location — display-only, and RankedHit::display_line
+            // omits the label segment when it's empty.
+            // The graph's per-file `seen` key is still the RENDERED location: `nearest_ancestor`
+            // derives a parent by splitting it on `LOCATION_SEP`, which phase 2 replaces with the
+            // segments themselves. The index stores the structure instead; the two are separate
+            // now, so `loc` exists only for the graph's two uses below.
+            let loc = c.location.display();
+            let _ = crate::graph::build::build_section_c(conn, c, ord, sig);
+            let cur_id = crate::graph::build::section_id(doc_key, &ord.to_string());
+            if let Some(prev) = prev_sec.as_deref() {
+                let _ = crate::graph::build::link_sequential_c(conn, prev, &cur_id, sig, doc_key);
+            }
+            if let Some(parent) = crate::graph::build::nearest_ancestor(&seen, &loc) {
+                let _ = crate::graph::build::link_parent_c(conn, &cur_id, &parent, sig, doc_key);
+            }
+            seen.insert(loc, cur_id.clone());
+            prev_sec = Some(cur_id);
+        }
+        Ok(())
+    });
+
     for t in file_links {
         links.push((doc_key.to_string(), t));
     }
@@ -4574,6 +4587,43 @@ mod incremental_tests {
             "the real labelled document still runs"
         );
         assert!(out.removed.is_empty(), "nothing was deleted: {out:?}");
+    }
+
+    /// A document's graph rebuild is now one transaction, and the document's outgoing `REFERENCES`
+    /// are deliberately NOT inside it: the pass resolves every document's links at its end, against
+    /// the complete post-pass file set (`next.files`), because a link to a document indexed later in
+    /// the same pass cannot resolve against a half-built set. This pins the pairing — the
+    /// transactional delete drops the old REFERENCES, the end-of-pass resolve writes only the ones
+    /// the files still carry — so a link removed from a document does not survive a reindex.
+    #[test]
+    fn a_reference_deleted_from_a_document_does_not_survive_a_freshness_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("b.md"), "# B\n\ntarget document\n").unwrap();
+        fs::write(dir.path().join("a.md"), "# A\n\nsee [B](b.md) for more\n").unwrap();
+        index_dir(dir.path(), true).unwrap();
+
+        let refs_from_a = |label: &str| -> usize {
+            let g = crate::graph::store::GraphStore::open(dir.path()).unwrap();
+            let n = g
+                .all_edges()
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.edge_type == "REFERENCES" && e.from == "a.md")
+                .count();
+            eprintln!("{label}: {n} REFERENCES from a.md");
+            n
+        };
+        assert_eq!(refs_from_a("before"), 1, "sanity: the link was resolved");
+
+        fs::write(dir.path().join("a.md"), "# A\n\nno link any more\n").unwrap();
+        index_dir(dir.path(), true).unwrap();
+
+        assert_eq!(
+            refs_from_a("after"),
+            0,
+            "the edge for a deleted link is gone — nothing else removes a REFERENCES edge, so a \
+             delete that leaked here would leak permanently"
+        );
     }
 
     /// Write a note under `.glossa/notes` and index it the single-note way.
