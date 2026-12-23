@@ -572,6 +572,19 @@ impl Worker {
         out
     }
 
+    /// Read the manifest through the worker's cache — one `stat`, a parse only when something
+    /// reindexed.
+    ///
+    /// The server's baseline lookups come through here rather than keeping a second cache of their
+    /// own: two caches over one file, each gated on the same mtime, parse the same manifest twice
+    /// for every change, and the spec asked for the cache to live on the worker handle "so every
+    /// caller shares it".
+    pub fn with_manifest<T>(&self, f: impl FnOnce(&crate::index::manifest::Manifest) -> T) -> T {
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_cache_if_advanced(&mut c);
+        f(&c.manifest)
+    }
+
     fn reload_cache_if_advanced(&self, c: &mut ManifestCache) {
         let cur = crate::index::manifest::manifest_mtime_nanos(&self.state_base);
         if Some(cur) != c.mtime_nanos {

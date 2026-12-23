@@ -714,6 +714,10 @@ mod tests {
         DocIndex::open_or_create(dir).unwrap()
     }
 
+    /// A real worker over `dir`. The chunk-only fixtures below pass one too: nothing in those
+    /// indexes was ever written to disk, so `manifest.files` holds no signature for them and
+    /// `stale_among` answers nothing — but the refresher is still real, because there is no opt-out
+    /// by design.
     fn inline_worker(dir: &std::path::Path) -> Worker {
         Worker::inline(crate::index::worker::single_root(dir), dir.to_path_buf())
     }
@@ -729,13 +733,6 @@ mod tests {
         retrieve_with(idx, q, limit, None, None, None, None, 0, r)
             .unwrap()
             .0
-    }
-
-    /// For the chunk-only fixtures: nothing in those indexes was ever written to disk, so
-    /// `manifest.files` holds no signature for them and `stale_among` answers nothing. The
-    /// refresher is still real — there is no opt-out, by design.
-    fn noop_refresher(dir: &std::path::Path) -> Worker {
-        inline_worker(dir)
     }
 
     /// Acceptance 1: serving a stale hit is wrong and refusing it is wrong. The text comes back
@@ -1210,7 +1207,7 @@ zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta
             None,
             Some(&FailingReranker),
             50,
-            &refresher(&noop_refresher(_d.path()), 0),
+            &refresher(&inline_worker(_d.path()), 0),
         )
         .unwrap();
         let base = idx.search_filtered("swap", 2, None, None, None).unwrap();
@@ -1238,7 +1235,7 @@ zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta
             None,
             Some(&ByPath),
             50,
-            &refresher(&noop_refresher(_d.path()), 0),
+            &refresher(&inline_worker(_d.path()), 0),
         )
         .unwrap();
         assert!(info.reranked);
@@ -1257,7 +1254,7 @@ zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta
             None,
             None,
             50,
-            &refresher(&noop_refresher(_d.path()), 0),
+            &refresher(&inline_worker(_d.path()), 0),
         )
         .unwrap();
         let base = idx.search_filtered("swap", 2, None, None, None).unwrap();
@@ -1281,7 +1278,7 @@ zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta
             None,
             Some(&ByPath),
             1,
-            &refresher(&noop_refresher(_d.path()), 0),
+            &refresher(&inline_worker(_d.path()), 0),
         )
         .unwrap();
         assert_eq!(out.len(), 3);
@@ -1388,7 +1385,7 @@ endpoint=\"http://gpu:8080\"
             None,
             None,
             None,
-            &refresher(&noop_refresher(dir.path()), 0),
+            &refresher(&inline_worker(dir.path()), 0),
         )
         .unwrap();
         let base = idx.search_filtered("swap", 2, None, None, None).unwrap();
@@ -1629,7 +1626,7 @@ endpoint=\"http://gpu:8080\"
             None,
             None,
             0,
-            &refresher(&noop_refresher(dir.path()), 0),
+            &refresher(&inline_worker(dir.path()), 0),
         )
         .unwrap();
 

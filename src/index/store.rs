@@ -1654,8 +1654,10 @@ pub(crate) mod deadline_fault {
 /// refused — notes and documents share this index and its `path` field, so neither batch may reach
 /// into the other's namespace.
 ///
-/// Removal is new here. [`reindex_note_locked`] returns `Ok(None)` for an absent note and never
-/// deletes, so a note deleted from disk stayed searchable until a full pass noticed.
+/// Removal is new here, and it is the one thing this function does that its single-note sibling does
+/// not: [`reindex_note_locked`] returns `Ok(None)` for an absent note and never deletes, so a note
+/// deleted from disk stayed searchable until a full pass noticed. A removal here still requires
+/// CONFIRMED absence — `NotFound` with `.glossa/notes` itself readable.
 pub fn reindex_notes_locked_at(state_base: &Path, rels: &[String]) -> anyhow::Result<BatchOutcome> {
     let mut out = BatchOutcome::default();
     if rels.is_empty() {
@@ -3263,9 +3265,9 @@ pub struct BatchOutcome {
     pub removed: Vec<String>,
     /// Not this batch's to touch: outside every root, or a notebook note.
     pub refused: Vec<String>,
-    /// Present in the manifest but unreadable TRANSIENTLY this attempt (per [`is_transient`]) —
-    /// carried forward untouched, neither reindexed nor removed. On a network share a blip is
-    /// ordinary, and treating one as a deletion would let a SEARCH remove documents from the index.
+    /// Present in the manifest but NOT confirmed absent (see [`absence_is_confirmed`]) — carried
+    /// forward untouched, neither reindexed nor removed. On a network share a blip is ordinary, and
+    /// treating one as a deletion would let a SEARCH remove documents from the index.
     pub held: Vec<String>,
 }
 
