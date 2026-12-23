@@ -2382,6 +2382,15 @@ pub fn ensure_fresh_at(
     // the lock (this pre-scan is lock-free and only decides whether to bother): reusing this delta
     // across the lock boundary would be unsound — a concurrent indexer could land between, and our
     // stale file set would then delete what it just added.
+    //
+    // WHY THIS IS STILL A PER-FILE WALK, after an attempt to put it on the server's `Freshener`
+    // (see `docs/superpowers/specs/2026-12-23-cli-freshness-design.md` and the commit that reverted
+    // it): the server's cheap path is gated on the directory-mtime map, and an in-place EDIT does
+    // not move a directory's mtime — the map catches additions, deletions and renames only. The
+    // server covers that gap twice over, with `lazy_reindex_if_changed` on `read`/`get_source_file`
+    // and a background pass that re-stats on a schedule. `kb search`, `grep`, `fd`, `glob` and the
+    // graph commands have neither, so for them the per-file stat IS the detection, and
+    // `ensure_fresh_noop_then_picks_up_change` is the test that says so.
     match index_dir_at(roots, state_base, false) {
         Ok(s) => Ok(s),
         Err(e) if is_lock_busy(&e) => Ok(IndexStats::default()),
@@ -4269,11 +4278,34 @@ pub fn reindex_dirs_at_locked(
     // Carry the schema version forward as-is: this is not a schema-migrating path (that's
     // `index_dir_at_locked`'s job), so resetting it to `Manifest::default()`'s value would make
     // the NEXT `kb index` think a migration is still pending and force a full rebuild.
-    next.index_schema_version = manifest.index_schema_version;
+    //
+    // EXCEPT on a first indexing, where there is nothing to migrate FROM. `Manifest::default()`
+    // records version 1, so a corpus whose first pass came through here — which is what a server's
+    // startup freshen does for a corpus never touched by `kb index` — was left populated at 1 while
+    // `INDEX_SCHEMA_VERSION` is 9, and `index_is_stale` therefore answered true for it forever:
+    // every `DocIndex::open_or_create_at` logged "written at an older schema version", and (once
+    // the CLI reads staleness too) every command took the migrating path. This pass wrote the index
+    // at the CURRENT schema, so on a first indexing that is what it records.
+    //
+    // "First indexing" needs BOTH tests, and an empty manifest alone is not it: `manifest.json` and
+    // `.glossa/dirsig` are separate files, and `Manifest::load` answers `default()` for an
+    // unparseable one as readily as for a missing one. An index written at an older schema whose
+    // manifest was lost but whose dirsig survived would then have this pass rebuild only the
+    // directories that moved and certify the WHOLE index at the current schema — every other
+    // document keeps the old schema's bytes, `index_is_stale` answers false forever, and both the
+    // warning and its only cure (`kb index`) are suppressed. A genuine first pass has no dirsig
+    // either, so that is the second test.
+    let dirsig_before = read_dirsig(state_base).unwrap_or_default();
+    next.index_schema_version =
+        if manifest.files.is_empty() && manifest.notes.is_empty() && dirsig_before.is_empty() {
+            INDEX_SCHEMA_VERSION
+        } else {
+            manifest.index_schema_version
+        };
     next.save(state_base)?;
     // Advance dirsig, but hold back any dir whose file changed under us (still being written): the
     // lock is held, so the on-disk dirsig is still the value we diffed against (`stored`).
-    let stored = read_dirsig(state_base).unwrap_or_default();
+    let stored = dirsig_before;
     // The map the CALLER diffed against, not a second one read after the writes. Nothing this pass
     // writes can move a key in it (`collect_dir_mtimes` excludes `.glossa`), so a fresh read could
     // differ in exactly one way: a directory changed EXTERNALLY while the pass ran. Settling at
@@ -4413,11 +4445,20 @@ pub enum PassOutcome {
 ///
 /// `cur` is the directory map the caller observed BEFORE taking the lock — the walk is deliberately
 /// outside, so a cancellation there costs only the walk.
+/// `discovery_deadline` of `None` is an UNBOUNDED walk, for a one-shot face where an unfinished
+/// walk has no background pass to finish it (the CLI). `Some(_)` is the serve-stale path: the
+/// scoped per-dir walk stops between dirs once it passes and holds back what it did not reach.
+///
+/// That choice also sets the retry split, rather than a second parameter a caller must remember to
+/// keep consistent with it: an unbounded pass spends the configured `read_retries()`, a bounded one
+/// `read_retries().min(1)`, because full retries would multiply the wall cost a slow network read
+/// already threatens the deadline with. `reindex_dirs_at_locked`'s own parameter doc states that
+/// rule for its two caller kinds; deriving it here keeps one source of truth.
 pub(crate) fn freshen_pass_locked_at(
     roots: &[crate::root::Root],
     state_base: &Path,
     cur: &BTreeMap<String, u128>,
-    discovery_deadline: std::time::Instant,
+    discovery_deadline: Option<std::time::Instant>,
     cancel: CancelCheck<'_>,
 ) -> anyhow::Result<IndexStats> {
     // Compute the dir-map diff against the last-indexed state and reindex only the changed/added/
@@ -4435,17 +4476,39 @@ pub(crate) fn freshen_pass_locked_at(
         &added,
         &removed,
         notes_touched,
-        Some(discovery_deadline),
-        read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
+        discovery_deadline,
+        match discovery_deadline {
+            // The retry split, derived from the budget — see this function's doc comment.
+            None => read_retries(),
+            Some(_) => read_retries().min(1),
+        },
         cancel,
     )
+}
+
+/// How long discovery may keep taking directories before it leaves the rest to the next pass.
+///
+/// Three states rather than `Option<Duration>`, because the absent case was already taken: `None`
+/// meant "read `GLOSSA_FRESHEN_DEADLINE_MS`", leaving no way to say "no budget at all". A sentinel
+/// `Duration::MAX` was rejected — it reads as a timeout at every site that compares against it, and
+/// a reader cannot tell "effectively never" from "the author meant a deadline here".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryBudget {
+    /// `GLOSSA_FRESHEN_DEADLINE_MS` (3 s). Freshness before serving, where somebody waits.
+    EnvDefault,
+    /// An explicit budget. The first collection of a newly added folder takes a long one: nobody
+    /// waits on it, and a short budget turns a large folder into "indexing forever".
+    Fixed(std::time::Duration),
+    /// No budget. For a ONE-SHOT face, where an unfinished walk has no background pass to finish
+    /// it — see `docs/superpowers/specs/2026-12-23-cli-freshness-design.md`.
+    Unbounded,
 }
 
 pub fn freshen_blocking_reporting_at(
     roots: &[crate::root::Root],
     state_base: &Path,
     timeout: std::time::Duration,
-    discovery_budget: Option<std::time::Duration>,
+    budget: DiscoveryBudget,
     cancel: CancelCheck<'_>,
 ) -> anyhow::Result<PassOutcome> {
     // The FIRST map, and the only one inside a freshen pass. It runs before the lock is taken, so
@@ -4457,9 +4520,15 @@ pub fn freshen_blocking_reporting_at(
     // Task 10 (D1): the wall budget for DISCOVERY (checked between directory keys inside
     // `scan_scoped_delta_at`'s loop) — separate from `lock_deadline` below, which only bounds how
     // long we spin waiting for a PEER to release `index.lock`.
-    let deadline = std::time::Instant::now()
-        + discovery_budget
-            .unwrap_or_else(|| std::time::Duration::from_millis(freshen_deadline_ms()));
+    // Built HERE, after the map walk and the fast path above, so the walk stays outside the budget
+    // exactly as it was before this became an enum.
+    let deadline = match budget {
+        DiscoveryBudget::Unbounded => None,
+        DiscoveryBudget::Fixed(d) => Some(std::time::Instant::now() + d),
+        DiscoveryBudget::EnvDefault => Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(freshen_deadline_ms()),
+        ),
+    };
     let lock_deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(_guard) = crate::index::lock::try_index_lock(state_base) {
@@ -4497,11 +4566,13 @@ pub fn freshen_blocking_at_with_budget(
     // `Fresh` and `Contended` both flatten to all-zero statistics here, which is exactly the
     // conflation `freshen_blocking_reporting_at` exists to undo. Callers that must decide whether
     // to retry use that function instead of this one.
-    freshen_blocking_reporting_at(roots, state_base, timeout, discovery_budget, None).map(|o| {
-        match o {
-            PassOutcome::Ran(s) => s,
-            PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
-        }
+    let budget = match discovery_budget {
+        None => DiscoveryBudget::EnvDefault,
+        Some(d) => DiscoveryBudget::Fixed(d),
+    };
+    freshen_blocking_reporting_at(roots, state_base, timeout, budget, None).map(|o| match o {
+        PassOutcome::Ran(s) => s,
+        PassOutcome::Fresh | PassOutcome::Contended => IndexStats::default(),
     })
 }
 
@@ -4511,6 +4582,196 @@ mod incremental_tests {
     use std::fs;
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
+    /// A corpus whose FIRST indexing came through the freshen path must not be left recorded at a
+    /// schema version it was never written at.
+    ///
+    /// `Manifest::default()` records version 1 and `reindex_dirs_at_locked` carried the loaded
+    /// version forward as-is, so such a corpus ended up populated at 1 against an
+    /// `INDEX_SCHEMA_VERSION` of 9 — `index_is_stale` answered true for it forever, every
+    /// `DocIndex::open_or_create_at` logged "written at an older schema version", and nothing ever
+    /// cleared it but an explicit `kb index`. A server's startup freshen is exactly this path.
+    #[test]
+    fn a_first_indexing_through_freshen_records_the_current_schema_version() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, PassOutcome::Ran(ref s) if s.added == 1),
+            "precondition: the freshen pass is what indexed this corpus: {out:?}"
+        );
+        let m = Manifest::load(state.path());
+        assert_eq!(
+            m.index_schema_version, INDEX_SCHEMA_VERSION,
+            "the pass wrote the index at the current schema, so that is what it records"
+        );
+        assert!(
+            !index_is_stale(&m),
+            "and the corpus is therefore not flagged stale forever"
+        );
+    }
+
+    /// The other side of that fix, and the case review found: an EMPTY MANIFEST is not the same
+    /// question as an EMPTY INDEX. `manifest.json` and `.glossa/dirsig` are separate files, and
+    /// `Manifest::load` answers `default()` for an unparseable one as readily as for a missing one.
+    ///
+    /// So: an index written at an older schema, a surviving dirsig, and a manifest deleted or
+    /// corrupted. The scoped pass diffs against that dirsig and reindexes only the directories that
+    /// moved — and if "first indexing" were keyed on the manifest alone it would then stamp the
+    /// CURRENT schema on a manifest holding only those directories. Every other document stays at
+    /// the old schema's bytes, `index_is_stale` answers false forever, and both the warning and its
+    /// only cure (`kb index`) are suppressed. Before the fix this corpus recorded 1, read as stale,
+    /// and migrated.
+    #[test]
+    fn a_lost_manifest_with_a_surviving_dirsig_is_not_a_first_indexing() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::create_dir_all(c.path().join("a")).unwrap();
+        fs::create_dir_all(c.path().join("b")).unwrap();
+        fs::write(c.path().join("a").join("one.md"), "alpha").unwrap();
+        fs::write(c.path().join("b").join("two.md"), "bravo").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        assert!(
+            read_dirsig(state.path()).is_some_and(|d| !d.is_empty()),
+            "precondition: a dirsig exists"
+        );
+
+        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
+        fs::write(c.path().join("a").join("late.md"), "late").unwrap();
+
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, PassOutcome::Ran(_)),
+            "precondition: the pass ran: {out:?}"
+        );
+
+        let m = Manifest::load(state.path());
+        assert!(
+            !m.files.is_empty(),
+            "precondition: the pass repopulated part of the manifest"
+        );
+        assert_ne!(
+            m.index_schema_version, INDEX_SCHEMA_VERSION,
+            "a pass that rebuilt only part of the corpus must not certify the whole index at the \
+             current schema"
+        );
+        assert!(
+            index_is_stale(&m),
+            "so the corpus still reads as stale and `kb index` is still offered"
+        );
+    }
+
+    /// The owner's decision: a stale-schema corpus still migrates unattended from any CLI command,
+    /// exactly as it did before freshness moved. Ending that is defensible and is not this change.
+    #[test]
+    fn a_stale_schema_corpus_still_migrates_from_the_cli() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        let mut m = Manifest::load(state.path());
+        m.index_schema_version = INDEX_SCHEMA_VERSION - 1;
+        m.save(state.path()).unwrap();
+
+        fs::write(c.path().join("late.md"), "late").unwrap();
+        ensure_fresh_at(&roots, state.path()).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).index_schema_version,
+            INDEX_SCHEMA_VERSION,
+            "a delta on a stale-schema corpus still rebuilds it at the current schema"
+        );
+    }
+
+    /// The other half of that decision, and the one a naive wrapper gets wrong: today the migration
+    /// is only reached BECAUSE a delta sends the call into `index_dir_at`. A quiescent stale corpus
+    /// is left alone, and must stay left alone — otherwise `kb grep` on an untouched corpus starts
+    /// wiping and rebuilding the index.
+    #[test]
+    fn a_stale_schema_corpus_with_no_delta_is_left_alone() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        let mut m = Manifest::load(state.path());
+        m.index_schema_version = INDEX_SCHEMA_VERSION - 1;
+        m.save(state.path()).unwrap();
+
+        ensure_fresh_at(&roots, state.path()).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).index_schema_version,
+            INDEX_SCHEMA_VERSION - 1,
+            "nothing changed on disk, so nothing is rebuilt"
+        );
+    }
+
+    /// An unmounted share answers `NotFound` for every document under it. The guard that turns that
+    /// into a HOLD rather than a mass delete lives in the locked pass, so the wrapper must still
+    /// reach it — and must not record that it looked, because a hold expects a next pass.
+    #[test]
+    fn an_empty_mount_hold_still_reaches_the_locked_pass() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        fs::write(c.path().join("two.md"), "bravo").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        assert_eq!(Manifest::load(state.path()).files.len(), 2);
+
+        let gone = tempfile::tempdir().unwrap();
+        let empty_roots = [Root {
+            label: String::new(),
+            path: gone.path().into(),
+        }];
+        let stats = ensure_fresh_at(&empty_roots, state.path()).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).files.len(),
+            2,
+            "an unmounted root removes NOTHING: {stats:?}"
+        );
+        assert!(
+            stats.unsettled_holds > 0,
+            "the root is HELD, which is what keeps the next pass re-diffing it: {stats:?}"
+        );
+    }
+
     fn one_root(dir: &std::path::Path) -> Vec<crate::root::Root> {
         vec![crate::root::Root {
             label: String::new(),
@@ -5450,7 +5711,7 @@ alpha beta
             &roots,
             state.path(),
             std::time::Duration::from_secs(5),
-            Some(std::time::Duration::from_secs(60)),
+            DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
             None,
         )
         .unwrap();
@@ -5461,6 +5722,59 @@ alpha beta
             ),
             other => panic!("expected a pass that indexes `late.md`, got {other:?}"),
         }
+    }
+
+    /// What the budget choice actually BUYS, and the only difference a tiny corpus can show: the
+    /// retry split. `with_read_retry` wraps `index_file_into`, so a bounded pass spends one retry
+    /// on a transient read and an unbounded one spends the configured `read_retries()`. Two armed
+    /// failures sit between the two answers.
+    ///
+    /// The fault is armed on a NEW file rather than an in-place edit on purpose: an edit does not
+    /// move the directory's mtime, so the dirsig fast path would answer `Fresh` and no pass would
+    /// run at all.
+    #[test]
+    fn an_unbounded_pass_takes_the_full_read_retry_budget() {
+        fn pass_with(budget: DiscoveryBudget) -> IndexStats {
+            let a = tempfile::tempdir().unwrap();
+            std::fs::write(a.path().join("doc.md"), "# D\nfirst body\n").unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let roots = [crate::root::Root {
+                label: String::new(),
+                path: a.path().into(),
+            }];
+            index_dir_at(&roots, state.path(), true).unwrap();
+
+            std::fs::write(a.path().join("late.md"), "late body").unwrap();
+            let abs = abs_root(a.path()).join("late.md");
+            read_fault::arm_read(&abs, 2, std::io::ErrorKind::TimedOut, None);
+            let out = freshen_blocking_reporting_at(
+                &roots,
+                state.path(),
+                std::time::Duration::from_secs(5),
+                budget,
+                None,
+            )
+            .unwrap();
+            read_fault::clear();
+            match out {
+                PassOutcome::Ran(s) => s,
+                other => panic!("expected a pass that ran, got {other:?}"),
+            }
+        }
+
+        let bounded = pass_with(DiscoveryBudget::EnvDefault);
+        assert_eq!(
+            (bounded.added, bounded.transient_failures),
+            (0, 1),
+            "one retry cannot get past two failures: the document is held, not indexed"
+        );
+
+        let unbounded = pass_with(DiscoveryBudget::Unbounded);
+        assert_eq!(
+            (unbounded.added, unbounded.transient_failures),
+            (1, 0),
+            "the full retry budget gets past both failures"
+        );
     }
 
     /// The dirsig a pass writes must be derived from the map the CALLER diffed against, not from a
@@ -5506,7 +5820,7 @@ alpha beta
             &roots,
             state.path(),
             std::time::Duration::from_secs(5),
-            Some(std::time::Duration::from_secs(60)),
+            DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
             None,
         )
         .unwrap();
@@ -5710,7 +6024,7 @@ alpha beta
                 &roots,
                 state.path(),
                 std::time::Duration::from_secs(5),
-                Some(std::time::Duration::from_secs(60)),
+                DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
                 Some(&check as &(dyn Fn() -> bool + Sync)),
             );
             match out {
@@ -5761,7 +6075,7 @@ alpha beta
             &roots,
             state.path(),
             std::time::Duration::from_secs(5),
-            Some(std::time::Duration::from_secs(60)),
+            DiscoveryBudget::Fixed(std::time::Duration::from_secs(60)),
             None,
         )
         .expect("an uncancellable pass does not unwind");

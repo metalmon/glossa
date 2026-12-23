@@ -152,13 +152,18 @@ pub struct Freshener {
     /// How long to wait for a PEER's index lock before giving up — not the discovery budget below.
     lock_timeout: Duration,
     /// Budget for DISCOVERY, not for the call: how long the scan may keep taking directories
-    /// before it leaves the rest to the next pass. `None` reads
+    /// before it leaves the rest to the next pass. `EnvDefault` reads
     /// `GLOSSA_FRESHEN_DEADLINE_MS` (3 s), which is right for freshness before serving — somebody
     /// is waiting on that answer. It is wrong for the first collection of a newly added folder,
     /// where nobody waits and a short budget turns a large folder into "indexing forever": each
     /// call grabs three seconds of directories and hands the rest back. One index, two jobs, and a
     /// process-wide environment variable cannot express both — hence a field.
-    discovery_budget: Option<Duration>,
+    ///
+    /// `Unbounded` is the third job: a ONE-SHOT face, where an unfinished walk has no background
+    /// pass to finish it, so leaving directories for "the next pass" leaves them for nobody. It
+    /// also takes the full `read_retries()` rather than the one-retry split — see
+    /// [`crate::index::store::freshen_pass_locked_at`].
+    discovery_budget: crate::index::store::DiscoveryBudget,
     /// Asked between directory keys, per document, and per directory entry of the map walk — the
     /// three points a pass can unwind having written nothing. `None` means a pass that cannot be
     /// stopped, which is right for every face where nobody is waiting to shut down.
@@ -182,7 +187,7 @@ impl Freshener {
             roots,
             state_base: state_base.to_path_buf(),
             lock_timeout: Duration::from_secs(3),
-            discovery_budget: None,
+            discovery_budget: crate::index::store::DiscoveryBudget::EnvDefault,
             cancel: None,
             last_ms: AtomicU64::new(0),
             last_manifest_nanos: AtomicU64::new(0),
@@ -219,9 +224,19 @@ impl Freshener {
     }
 
     /// Set the DISCOVERY budget (see the field). Pass a long one — or
-    /// [`Freshener::until_converged`] — for first collection; leave it alone for serving.
+    /// [`Freshener::without_discovery_budget`] — for first collection; leave it alone for serving.
     pub fn with_discovery_budget(mut self, t: Duration) -> Self {
-        self.discovery_budget = Some(t);
+        self.discovery_budget = crate::index::store::DiscoveryBudget::Fixed(t);
+        self
+    }
+
+    /// No discovery budget at all: the walk runs to completion, and the pass takes the full
+    /// `read_retries()` rather than the one-retry split (see the field).
+    ///
+    /// For a face where leaving directories to "the next pass" leaves them to nobody — a one-shot
+    /// CLI process — and for the job nobody is waiting on, first collection.
+    pub fn without_discovery_budget(mut self) -> Self {
+        self.discovery_budget = crate::index::store::DiscoveryBudget::Unbounded;
         self
     }
 
@@ -234,9 +249,12 @@ impl Freshener {
 
     /// Let discovery run to convergence: no budget at all, for the job nobody is waiting on.
     /// Honest about what it costs — the pass returns when the corpus is swept, not sooner.
-    pub fn until_converged(mut self) -> Self {
-        self.discovery_budget = Some(Duration::from_secs(u32::MAX as u64));
-        self
+    ///
+    /// The same thing as [`Freshener::without_discovery_budget`], kept as the name its three
+    /// callers read well with. It used to set a sentinel of `u32::MAX` seconds, which was
+    /// "unbounded" only in the sense that 136 years is a long deadline; it now says so in the type.
+    pub fn until_converged(self) -> Self {
+        self.without_discovery_budget()
     }
 
     /// When the last pass started, in `trace::now_ms` units; `0` until the first one. Exposed
@@ -767,6 +785,57 @@ beta
             f.freshen(None),
             Outcome::Skipped,
             "the window must swallow the immediate second call"
+        );
+    }
+
+    /// The builder the one-shot CLI face needs, proved through the same retry split Task 1 pinned
+    /// on the free function: a bounded pass spends one retry on a transient read, an unbounded one
+    /// spends the configured `read_retries()`, and two armed failures sit between the answers.
+    ///
+    /// `arm_read`, not `arm_stat`: the retry count wraps `index_file_into`, so it is the BODY read
+    /// it governs. And the fault is armed on a NEW file, because an in-place edit does not move the
+    /// directory's mtime and the dirsig fast path would answer `Fresh` with no pass at all.
+    #[test]
+    fn a_freshener_without_a_discovery_budget_passes_unbounded_down() {
+        fn pass_with(unbounded: bool) -> crate::index::store::IndexStats {
+            let a = tempfile::tempdir().unwrap();
+            std::fs::write(a.path().join("doc.md"), "# D\nfirst body\n").unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let roots = vec![Root {
+                label: String::new(),
+                path: a.path().into(),
+            }];
+            crate::index::store::index_dir_at(&roots, state.path(), true).unwrap();
+
+            std::fs::write(a.path().join("late.md"), "late body").unwrap();
+            let abs = crate::index::store::abs_root(a.path()).join("late.md");
+            crate::index::store::read_fault::arm_read(&abs, 2, std::io::ErrorKind::TimedOut, None);
+            let f = Freshener::new(roots, state.path());
+            let f = if unbounded {
+                f.without_discovery_budget()
+            } else {
+                f
+            };
+            let out = f.freshen(None);
+            crate::index::store::read_fault::clear();
+            match out {
+                Outcome::Ran(s) => s,
+                other => panic!("expected a pass that ran, got {other:?}"),
+            }
+        }
+
+        let bounded = pass_with(false);
+        assert_eq!(
+            (bounded.added, bounded.transient_failures),
+            (0, 1),
+            "the default budget keeps the one-retry split: two failures hold the document"
+        );
+
+        let unbounded = pass_with(true);
+        assert_eq!(
+            (unbounded.added, unbounded.transient_failures),
+            (1, 0),
+            "without a budget the pass spends the full retry count and indexes it"
         );
     }
 }
