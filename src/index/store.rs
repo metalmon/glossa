@@ -1671,11 +1671,17 @@ pub fn reindex_notes_locked_at(state_base: &Path, rels: &[String]) -> anyhow::Re
         if !seen.insert(rel.clone()) {
             continue;
         }
-        if manifest_files.contains_key(rel) || !key_stays_under_its_root(rel) {
+        // A note key has no label to split, so the shape check is sufficient here — but the
+        // resolved path is checked anyway, for the same reason the document batch does it: the
+        // guard should test what is joined, not what was inspected.
+        let abs = notes_dir.join(rel);
+        if manifest_files.contains_key(rel)
+            || !is_corpus_relative_key(rel)
+            || !abs.starts_with(&notes_dir)
+        {
             out.refused.push(rel.clone());
             continue;
         }
-        let abs = notes_dir.join(rel);
         match (std::fs::read_to_string(&abs), file_sig(&abs)) {
             (Ok(body), Ok(sig)) => {
                 chunks.push(crate::model::Chunk::labelled(
@@ -3157,25 +3163,49 @@ pub struct BatchOutcome {
     pub refused: Vec<String>,
 }
 
-/// A document key is always a forward relative path under a root — the walk builds every legitimate
-/// one with `doc_key` — so any other shape did not come from the walk. `doc_file_in` only JOINS
-/// (`store.rs:265-277`), so such a key would address a file outside the corpus, and a batch would
-/// then index or delete it.
+/// Is `key` shaped like a document key — a plain relative path that cannot escape a corpus root?
 ///
-/// An ALLOWLIST, not a denylist. On Windows — this project's primary platform — `C:x.md` is
-/// drive-relative: it carries a `Prefix` but no `RootDir`, so `is_absolute()` is false and there is
-/// no `..` to spot, yet `Path::join` discards the base whenever the joined path has a prefix, so
-/// `root.join("C:x.md")` is `C:x.md`. `\x.md` escapes the same way. Requiring every component to be
-/// `Normal` (or `CurDir`) rejects `Prefix`, `RootDir` and `ParentDir` together, and every key the
-/// walk produces is a chain of plain components.
-fn key_stays_under_its_root(key: &str) -> bool {
+/// [`doc_file_in`] resolves a key with `root.join(key)`, and `Path::join` REPLACES the base when the
+/// argument is absolute. A key reaching us from a tool argument is attacker-controlled, so without
+/// this guard `C:\Windows\win.ini` or `/etc/shadow` would be joined to nothing and statted as-is —
+/// an existence oracle for the whole filesystem. On Windows a UNC key (`\\host\share\x`) is worse
+/// than an oracle: merely statting it opens an SMB connection to `host`, which hands that host an
+/// NTLM handshake.
+///
+/// Keeping only `Component::Normal` rejects all of it at once — absolute paths (`RootDir`), drive
+/// and UNC prefixes (`Prefix`), and `..` (`ParentDir`) — and that is exactly the shape a real doc
+/// key has. An empty key has no components at all, so it is rejected explicitly.
+pub(crate) fn is_corpus_relative_key(key: &str) -> bool {
+    let p = Path::new(key);
     !key.is_empty()
-        && Path::new(key).components().all(|c| {
-            matches!(
-                c,
-                std::path::Component::Normal(_) | std::path::Component::CurDir
-            )
-        })
+        && !p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Resolve `key` to the corpus file it names, or `None` when it names anything outside the corpus.
+///
+/// The shape check above is necessary but NOT sufficient, because it validates a different string
+/// from the one that gets joined. [`doc_file_in`] splits a labelled key at its first `/` and joins
+/// only the remainder, so `lab/C:/Windows/win.ini` passes as a whole — a drive letter is a `Prefix`
+/// only at the START of a path, and mid-path it is an ordinary component — while its remainder
+/// `C:/Windows/win.ini` is drive-absolute and replaces the root. `lab//etc/passwd` is the same
+/// trick without a drive: `components()` collapses the doubled separator, so the whole key looks
+/// plain, and the remainder `/etc/passwd` is rooted.
+///
+/// Checking the RESOLVED path against the roots closes that gap, because it tests what was
+/// actually consumed rather than what was inspected. `starts_with` is lexical, which is exactly
+/// right here: the shape check has already removed `..`, so no surviving key can climb back out,
+/// and nothing has to exist on disk for the test to be sound.
+pub(crate) fn resolved_corpus_file(idx: &DocIndex, key: &str) -> Option<PathBuf> {
+    if !is_corpus_relative_key(key) {
+        return None;
+    }
+    let f = doc_file_in(&idx.roots, key);
+    idx.roots
+        .iter()
+        .any(|r| f.starts_with(&r.path))
+        .then_some(f)
 }
 
 /// Order `index_documents_locked_at` extracted in, for `a_batch_extracts_in_ascending_file_size`.
@@ -3220,11 +3250,15 @@ pub fn index_documents_locked_at(
         if !seen.insert(rel.clone()) {
             continue;
         }
-        if manifest_notes.contains_key(rel) || !key_stays_under_its_root(rel) {
+        // `resolved_corpus_file` validates what is actually JOINED, not just the key's shape: a
+        // labelled key's remainder is what reaches `root.join`, and `docs/C:/Windows/system.ini`
+        // looks plain as a whole while its remainder replaces the root entirely.
+        let Some(abs) =
+            resolved_corpus_file(&idx, rel).filter(|_| !manifest_notes.contains_key(rel))
+        else {
             out.refused.push(rel.clone());
             continue;
-        }
-        let abs = idx.doc_file(rel);
+        };
         todo.push((rel.clone(), file_sig(&abs).ok().map(|s| s.size)));
     }
     if todo.is_empty() {
@@ -4467,8 +4501,8 @@ mod incremental_tests {
     /// Every legitimate key is a chain of plain components, so the test is an allowlist.
     #[test]
     fn a_document_key_must_be_plain_components_all_the_way_down() {
-        for ok in ["a.md", "sub/dir/a.md", "./a.md", "a b/c.md"] {
-            assert!(key_stays_under_its_root(ok), "{ok} is a legitimate key");
+        for ok in ["a.md", "sub/dir/a.md", "a b/c.md"] {
+            assert!(is_corpus_relative_key(ok), "{ok} is a legitimate key");
         }
         for bad in [
             "",
@@ -4479,10 +4513,67 @@ mod incremental_tests {
             "C:/Windows/system.ini",
         ] {
             assert!(
-                !key_stays_under_its_root(bad),
+                !is_corpus_relative_key(bad),
                 "{bad} must not be accepted as a key under a root"
             );
         }
+    }
+
+    /// The shape check alone validates a DIFFERENT string from the one that gets joined.
+    /// `doc_file_in` splits a labelled key at its first `/` and joins only the remainder, so
+    /// `docs/C:/Windows/system.ini` passes as a whole — a drive letter is a `Prefix` only at the
+    /// start of a path and an ordinary component mid-path — while its remainder replaces the root.
+    /// `docs//etc/passwd` is the same trick without a drive, since `components()` collapses the
+    /// doubled separator. The batch must therefore validate the RESOLVED path, the way
+    /// `tools::resolved_corpus_file` already does.
+    #[test]
+    fn a_batch_refuses_a_labelled_key_whose_remainder_escapes_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("a.md"), "# A\n\nalpha beta\n").unwrap();
+        let roots = vec![
+            crate::root::Root {
+                label: "docs".into(),
+                path: docs.clone(),
+            },
+            crate::root::Root {
+                label: "other".into(),
+                path: dir.path().join("other"),
+            },
+        ];
+        fs::create_dir_all(dir.path().join("other")).unwrap();
+        index_dir_at(&roots, dir.path(), true).unwrap();
+
+        let out = index_documents_locked_at(
+            &roots,
+            dir.path(),
+            &[
+                "docs/C:/Windows/system.ini".to_string(),
+                "docs//etc/passwd".to_string(),
+                "docs/../../escape.md".to_string(),
+                "docs/a.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let mut refused = out.refused.clone();
+        refused.sort();
+        assert_eq!(
+            refused,
+            vec![
+                "docs/../../escape.md",
+                "docs//etc/passwd",
+                "docs/C:/Windows/system.ini"
+            ],
+            "every key whose RESOLVED path leaves its root is refused: {out:?}"
+        );
+        assert_eq!(
+            out.indexed,
+            vec!["docs/a.md"],
+            "the real labelled document still runs"
+        );
+        assert!(out.removed.is_empty(), "nothing was deleted: {out:?}");
     }
 
     /// Write a note under `.glossa/notes` and index it the single-note way.
