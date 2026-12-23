@@ -1693,7 +1693,22 @@ pub fn reindex_notes_locked_at(state_base: &Path, rels: &[String]) -> anyhow::Re
                 sigs.push((rel.clone(), sig));
                 out.indexed.push(rel.clone());
             }
-            _ => out.removed.push(rel.clone()),
+            // Same allowlist as the document batch: a note is removed only when it is CONFIRMED
+            // gone. Anything else — a lock, a permission blip, a reader holding it — holds it.
+            (read, sig) => {
+                let gone = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    || sig.as_ref().err().is_some_and(|e| {
+                        e.chain().any(|c| {
+                            matches!(c.downcast_ref::<std::io::Error>(),
+                                Some(io) if io.kind() == std::io::ErrorKind::NotFound)
+                        })
+                    });
+                if gone {
+                    out.removed.push(rel.clone());
+                } else {
+                    out.held.push(rel.clone());
+                }
+            }
         }
     }
     if out.indexed.is_empty() && out.removed.is_empty() {
@@ -3165,6 +3180,35 @@ pub fn index_one_file_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<Fil
 /// SECONDARY root reindexes from that root's disk, not `roots[0]`. State (index/graph/manifest)
 /// lives under `state_base`, exactly like `index_dir_at`. Used by `kb index --file` and the MCP
 /// `read`/`index` tools' lazy single-file reindex.
+/// Is a stat/read failure for `abs` CONFIRMED absence — the one case a batch may turn into a delete?
+///
+/// An allowlist, like `is_corpus_relative_key`, and for the same reason: written the other way round
+/// (transient is held, everything else deletes) the SAFE case has to be enumerated, and anything the
+/// enumeration misses removes documents from the index. A query now submits `Documents` jobs for
+/// whatever looks stale, so an unclassified error there is a query deleting data.
+///
+/// Two conditions, both required:
+/// * the error chain carries `io::ErrorKind::NotFound` — not merely "unreadable";
+/// * the document's ROOT is readable and not suspiciously empty. `scan_delta_at` already holds a
+///   root back on both of those (an unreadable root, and a previously-populated root whose walk
+///   came back empty); without the same check here, an unmounted share answers `NotFound` for every
+///   document under it and a single search would delete the whole corpus from the index.
+fn absence_is_confirmed(roots: &[crate::root::Root], abs: &Path, e: &anyhow::Error) -> bool {
+    let not_found = e
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<std::io::Error>(), Some(io) if io.kind() == std::io::ErrorKind::NotFound));
+    if !not_found {
+        return false;
+    }
+    let Some(root) = roots.iter().find(|r| abs.starts_with(&r.path)) else {
+        return false;
+    };
+    match std::fs::read_dir(&root.path) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(_) => false,
+    }
+}
+
 /// What a batch did to each document it was given.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BatchOutcome {
@@ -3280,8 +3324,9 @@ pub fn index_documents_locked_at(
         // never attempted for it — and a document that fails this probe is not stat'd twice.
         match file_sig(&abs) {
             Ok(sig) => todo.push((rel.clone(), Some(sig.size))),
-            Err(e) if is_transient(&e) => out.held.push(rel.clone()),
-            Err(_) => todo.push((rel.clone(), None)),
+            // `None` marks it for deletion; anything short of CONFIRMED absence is held instead.
+            Err(e) if absence_is_confirmed(roots, &abs, &e) => todo.push((rel.clone(), None)),
+            Err(_) => out.held.push(rel.clone()),
         }
     }
     if todo.is_empty() {
@@ -3310,18 +3355,17 @@ pub fn index_documents_locked_at(
                 writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
                 out.removed.push(rel.clone());
             }
-            // A TRANSIENT failure is not a delete. On a network share a blip is ordinary — the
-            // measured environment for this product — and treating one as a deletion would let a
-            // SEARCH remove documents from the index, which is the direction with no recovery.
-            // `scan_delta_at` already carries such a document forward rather than dropping it; this
-            // does the same, and the next pass re-stats it.
-            Err(e) if is_transient(&e) => out.held.push(rel.clone()),
-            // A permanent failure (NotFound, a path that is no longer a file) IS a delete: the
-            // commonest stale hit of all is a rename or a deletion.
-            Err(_) => {
+            // Anything short of CONFIRMED absence is HELD, never deleted. On a network share a
+            // blip is ordinary — the measured environment for this product — and since a search now
+            // submits `Documents` jobs for whatever looks stale, an unclassified error here would be
+            // a QUERY removing documents from the index, the one direction with no recovery.
+            // `scan_delta_at` carries such a document forward too; so does this, and the next pass
+            // re-stats it.
+            Err(e) if absence_is_confirmed(roots, &abs, &e) => {
                 writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
                 out.removed.push(rel.clone());
             }
+            Err(_) => out.held.push(rel.clone()),
         }
     }
 
@@ -4496,6 +4540,59 @@ mod incremental_tests {
     /// measured target environment: a blip is ordinary there, and since a SEARCH now submits
     /// `Documents` jobs for whatever looks stale, treating a blip as a deletion would let a query
     /// remove documents from the index — the one direction with no recovery. `scan_delta_at`
+    /// The case that would have cost a whole corpus: an unmounted share answers `NotFound` for
+    /// every document under it, and a single search submits them all as a `Documents` job. Without
+    /// the root check, that one query empties the index. `scan_delta_at` holds a root back on
+    /// exactly this; so does the batch.
+    #[test]
+    fn an_unreadable_root_holds_every_document_instead_of_deleting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        std::fs::create_dir_all(&root).unwrap();
+        for n in ["a.md", "b.md"] {
+            fs::write(
+                root.join(n),
+                format!(
+                    "# {n}
+
+alpha beta
+"
+                ),
+            )
+            .unwrap();
+        }
+        let roots = vec![crate::root::Root {
+            label: String::new(),
+            path: root.clone(),
+        }];
+        index_dir_at(&roots, dir.path(), true).unwrap();
+
+        // Stand in for an unmounted share: the root is gone, so every document under it reads as
+        // NotFound — and the root itself is unreadable, which is the signal that distinguishes this
+        // from two genuine deletions.
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let out = index_documents_locked_at(
+            &roots,
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        let mut held = out.held.clone();
+        held.sort();
+        assert_eq!(held, vec!["a.md", "b.md"], "both held: {out:?}");
+        assert!(
+            out.removed.is_empty(),
+            "an unavailable root removes NOTHING: {out:?}"
+        );
+        let m = crate::index::manifest::Manifest::load(dir.path());
+        assert!(
+            m.files.contains_key("a.md") && m.files.contains_key("b.md"),
+            "and both keep their manifest signatures"
+        );
+    }
+
     /// already carries such a document forward; so does this.
     #[test]
     fn a_transient_stat_failure_holds_the_document_instead_of_deleting_it() {

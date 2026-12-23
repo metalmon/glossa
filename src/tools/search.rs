@@ -186,6 +186,48 @@ mod tests {
         )
     }
 
+    /// The last row of the drop rule. A result emptied by DROPPING must not render "(no results)":
+    /// `mcp.rs` fires the graph-recovery pointer on an empty result, so that text would tell the
+    /// agent the corpus holds nothing on a query where matches were found and discarded. Telling an
+    /// agent a falsehood is a different defect from omitting a caveat.
+    #[test]
+    fn a_result_emptied_by_dropping_says_so_instead_of_reporting_no_results() {
+        let emptied = SearchAnswer {
+            hits: Vec::new(),
+            match_profile: None,
+            rerank: Some(crate::retrieve::rerank::RerankInfo {
+                reranked: false,
+                pool: 0,
+                fallback: None,
+                dropped_stale: 2,
+            }),
+            failed: None,
+        };
+        let body = render_for_agent(&emptied);
+        assert!(
+            body.contains("2 match(es) were found") && body.contains("changed on disk"),
+            "it says WHY it is empty: {body}"
+        );
+        assert!(
+            !body.starts_with("(no results)"),
+            "and does not claim the corpus is silent: {body}"
+        );
+
+        let genuinely_empty = SearchAnswer {
+            rerank: Some(crate::retrieve::rerank::RerankInfo {
+                reranked: false,
+                pool: 0,
+                fallback: None,
+                dropped_stale: 0,
+            }),
+            ..emptied
+        };
+        assert!(
+            render_for_agent(&genuinely_empty).starts_with("(no results)"),
+            "a genuinely empty result is unchanged"
+        );
+    }
+
     /// Zero results is an ANSWER: the agent asked whether the corpus holds something and learned
     /// that it does not. The regression guard for the line above — the `isError` flag must not
     /// leak from the broken arms onto the empty ones.
