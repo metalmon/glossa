@@ -2371,14 +2371,24 @@ pub fn ensure_fresh_at(
     // pre-scan plus `index_dir_at` — the owner's decision, because ending that is a defensible
     // change and not this one. It stays `index_dir_at_locked`'s job.
     //
-    // The dirsig comparison is here and not later because today's behaviour depends on it: the
-    // migration was only ever reached BECAUSE a delta sent the call into `index_dir_at`, so a
-    // quiescent stale corpus was left alone. Routing on staleness alone would start wiping and
-    // rebuilding the index from `kb grep` on an untouched corpus. The extra map walk is paid only
-    // on a stale-schema corpus, where a full rebuild may well follow it.
+    // The delta check is here and not later because today's behaviour depends on it: the migration
+    // was only ever reached BECAUSE a delta sent the call into `index_dir_at`, so a quiescent stale
+    // corpus was left alone. Routing on staleness alone would start wiping and rebuilding the index
+    // from `kb grep` on an untouched corpus.
+    //
+    // It is the per-FILE `scan_delta_at`, not the per-directory dirsig, and that is the point: a
+    // corpus carrying a stale schema is often one indexed before `dirsig` existed, so there is no
+    // dirsig to compare and a dir-level gate reads "everything changed". The full stat walk is paid
+    // only on a stale-schema corpus — where a full rebuild may well follow it anyway — and it is
+    // exactly what this path paid before.
     if index_is_stale(&manifest) {
-        let cur = dir_mtime_map_at(roots, state_base)?;
-        if read_dirsig(state_base).as_ref() == Some(&cur) {
+        let delta = scan_delta_at(roots, state_base, &manifest)?;
+        if delta.changed.is_empty()
+            && delta.removed.is_empty()
+            && delta.notes_changed.is_empty()
+            && delta.notes_removed.is_empty()
+            && delta.empty_mount_roots.is_empty()
+        {
             return Ok(nothing_done());
         }
         return match index_dir_at(roots, state_base, false) {
@@ -2407,7 +2417,14 @@ pub fn ensure_fresh_at(
         .with_lock_timeout(std::time::Duration::ZERO)
         .freshen(None);
     match out {
-        crate::index::freshen::Outcome::Ran(s) => {
+        crate::index::freshen::Outcome::Ran(mut s) => {
+            // A pass that took the dirsig fast path reports all-zero statistics, and `unchanged`
+            // then reads as "no documents" where this function has always answered "all of them,
+            // untouched". The two cases the `Freshener` folds together — fast path, and a walk that
+            // found nothing — mean the same thing here, so both fill it from the manifest.
+            if s.added == 0 && s.removed == 0 && s.unchanged == 0 {
+                s.unchanged = manifest.files.len() + manifest.notes.len();
+            }
             // Only a pass that settled everything records that it looked. A hold — a dir whose file
             // moved under the pass, a transient read, an empty mount — expects a NEXT pass, and
             // suppressing that for the window is the opposite of what the hold is for.
@@ -4345,7 +4362,19 @@ pub fn reindex_dirs_at_locked(
     // Carry the schema version forward as-is: this is not a schema-migrating path (that's
     // `index_dir_at_locked`'s job), so resetting it to `Manifest::default()`'s value would make
     // the NEXT `kb index` think a migration is still pending and force a full rebuild.
-    next.index_schema_version = manifest.index_schema_version;
+    //
+    // EXCEPT on a first indexing, where there is nothing to migrate FROM. `Manifest::default()`
+    // records version 1, so a corpus whose first pass came through here — which is what a server's
+    // startup freshen does for a corpus never touched by `kb index` — was left populated at 1 while
+    // `INDEX_SCHEMA_VERSION` is 9, and `index_is_stale` therefore answered true for it forever:
+    // every `DocIndex::open_or_create_at` logged "written at an older schema version", and (once
+    // the CLI reads staleness too) every command took the migrating path. This pass wrote the index
+    // at the CURRENT schema, so on a first indexing that is what it records.
+    next.index_schema_version = if manifest.files.is_empty() && manifest.notes.is_empty() {
+        INDEX_SCHEMA_VERSION
+    } else {
+        manifest.index_schema_version
+    };
     next.save(state_base)?;
     // Advance dirsig, but hold back any dir whose file changed under us (still being written): the
     // lock is held, so the on-disk dirsig is still the value we diffed against (`stored`).
@@ -4669,6 +4698,47 @@ mod incremental_tests {
             read_last_scan_ms(&state),
             None,
             "nothing was written, and nothing panicked"
+        );
+    }
+
+    /// A corpus whose FIRST indexing came through the freshen path must not be left recorded at a
+    /// schema version it was never written at.
+    ///
+    /// `Manifest::default()` records version 1 and `reindex_dirs_at_locked` carried the loaded
+    /// version forward as-is, so such a corpus ended up populated at 1 against an
+    /// `INDEX_SCHEMA_VERSION` of 9 — `index_is_stale` answered true for it forever, every
+    /// `DocIndex::open_or_create_at` logged "written at an older schema version", and nothing ever
+    /// cleared it but an explicit `kb index`. A server's startup freshen is exactly this path.
+    #[test]
+    fn a_first_indexing_through_freshen_records_the_current_schema_version() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, PassOutcome::Ran(ref s) if s.added == 1),
+            "precondition: the freshen pass is what indexed this corpus: {out:?}"
+        );
+        let m = Manifest::load(state.path());
+        assert_eq!(
+            m.index_schema_version, INDEX_SCHEMA_VERSION,
+            "the pass wrote the index at the current schema, so that is what it records"
+        );
+        assert!(
+            !index_is_stale(&m),
+            "and the corpus is therefore not flagged stale forever"
         );
     }
 
