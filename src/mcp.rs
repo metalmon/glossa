@@ -315,13 +315,6 @@ impl GlossaServer {
         // visible change -- "forcing a freshen" now answers "busy" at once instead of after 3 s --
         // and it is the better answer: against a peer holding the lock for minutes the wait failed
         // too, and the operator can press again.
-        let freshener = Arc::new(
-            crate::index::freshen::Freshener::new(roots.clone(), &state_base)
-                .until_converged()
-                .with_lock_timeout(std::time::Duration::ZERO)
-                .with_cancel(stop.clone()),
-        );
-        // Built before the literal below moves `roots` and `state_base` into it.
         let dirty = Arc::new(AtomicBool::new(false));
         let last_change = Arc::new(AtomicU64::new(0));
         let cell: Arc<arc_swap::ArcSwapOption<crate::graph::handle::GraphHandle>> =
@@ -354,6 +347,18 @@ impl GlossaServer {
                 }
             }));
         }
+        let freshener = Arc::new(
+            crate::index::freshen::Freshener::new(roots.clone(), &state_base)
+                .until_converged()
+                .with_lock_timeout(std::time::Duration::ZERO)
+                .with_cancel(stop.clone())
+                // Route the pass through the worker: it then holds `index.lock` for the pass AND
+                // for a search's urgent refresh, so the refresh cancels the pass instead of
+                // spinning against it. Without this the two are separate lock-takers in one
+                // process and the waiting search loses.
+                .with_worker(worker.clone()),
+        );
+        // Built before the literal below moves `roots` and `state_base` into it.
         Self {
             roots,
             state_base,
@@ -1646,7 +1651,15 @@ impl GlossaServer {
         description = "Read material by reference. Usually a document chunk: pass the copy-ready `path#n` token exactly as a search/grep/read result showed it (or `path` plus chunk number `n` separately; for PDFs `n` is the page). It returns the chunk's WHOLE text — for a large chunk that is a lot, and a table in its middle is easy to under-read; when you only need a value or its table, `grep` that value with `context` and read just the window instead. If a PDF table page is hard to read as text, call read again with `page_image: true` to return a 200 DPI JPEG instead (requires the server started with --vision). Returns the full text plus prev/next chunk references, also `path#n`; if `n` is out of range the reply states the valid range. That same `path#n` token is what a node's `source_path` takes to ground it — an ungrounded query-side node should OMIT `source_path` entirely. You may ALSO pass a graph NODE id (e.g. a Resolution id like `res:4506ffa9` from a `glossary` line) as `path` on its own — it returns that node plus every evidence chunk it and its 1-hop chain MENTION, each labelled with where it came from. The `#n` after a document path is a page number (PDF) or a heading from a search/grep result; a node handle goes in `path` by itself rather than appended after a `#`. If you do append a node handle to a document path, read still resolves it to that node's grounded chunk."
     )]
     async fn read(&self, Parameters(a): Parameters<ReadArgs>) -> Result<CallToolResult, McpError> {
-        self.lazy_reindex_if_changed(&a.path);
+        // Off the async task: `lazy_reindex_if_changed` now SUBMITS AND WAITS (up to the search
+        // budget) so `read` cannot serve the stale chunk it just queued — and a wait on a tokio
+        // task is the mistake `mcp.rs` already names a few lines below. On the Windows-service
+        // CURRENT-THREAD runtime it would stall the whole server.
+        {
+            let me = self.clone();
+            let path = a.path.clone();
+            let _ = tokio::task::spawn_blocking(move || me.lazy_reindex_if_changed(&path)).await;
+        }
         let h = self.handle().map_err(internal)?;
         let page_image = !self.no_image && a.page_image.unwrap_or(false);
         let include_images = !self.no_image && a.include_images.unwrap_or(true);
@@ -1755,7 +1768,15 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<SourceFileArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.lazy_reindex_if_changed(&a.path);
+        // Off the async task: `lazy_reindex_if_changed` now SUBMITS AND WAITS (up to the search
+        // budget) so `read` cannot serve the stale chunk it just queued — and a wait on a tokio
+        // task is the mistake `mcp.rs` already names a few lines below. On the Windows-service
+        // CURRENT-THREAD runtime it would stall the whole server.
+        {
+            let me = self.clone();
+            let path = a.path.clone();
+            let _ = tokio::task::spawn_blocking(move || me.lazy_reindex_if_changed(&path)).await;
+        }
         let h = self.handle().map_err(internal)?;
         let max = a
             .max_bytes
@@ -1935,7 +1956,7 @@ impl GlossaServer {
                     crate::index::worker::Done::Contended
                     | crate::index::worker::Done::TimedOut
                     | crate::index::worker::Done::Cancelled => Ok(OneFile::Busy(rel)),
-                    crate::index::worker::Done::Passed => Ok(OneFile::Done(rel)),
+                    crate::index::worker::Done::Passed(_) => Ok(OneFile::Done(rel)),
                     crate::index::worker::Done::Failed(e) => Err(anyhow::anyhow!(e)),
                 }
             })
@@ -1969,8 +1990,27 @@ impl GlossaServer {
         // worker, and `run_generalize` below already knew that.
         let roots = self.roots.clone();
         let base = self.state_base.clone();
+        // Through the worker, like every other write: it is the only lock-taker on a server path,
+        // so a rebuild and a search's urgent refresh queue against each other instead of fighting
+        // over `index.lock`. `Urgent` because somebody asked for this one explicitly.
+        let worker = self.worker.clone();
         let s = tokio::task::spawn_blocking(move || {
-            crate::index::store::index_dir_at(&roots, &base, forced)
+            let _ = (&roots, &base);
+            match worker.submit_and_wait(
+                crate::index::worker::Job::Rebuild { force: forced },
+                crate::index::worker::Priority::Urgent,
+                crate::index::worker::search_refresh_budget(),
+            ) {
+                crate::index::worker::Done::Passed(stats) => Ok(stats),
+                crate::index::worker::Done::Contended | crate::index::worker::Done::TimedOut => {
+                    Ok(crate::index::store::IndexStats {
+                        contended: true,
+                        ..Default::default()
+                    })
+                }
+                crate::index::worker::Done::Failed(e) => Err(anyhow::anyhow!(e)),
+                other => Err(anyhow::anyhow!("rebuild did not complete: {other:?}")),
+            }
         })
         .await
         .map_err(|e| internal(anyhow::anyhow!("index task failed to run: {e}")))?

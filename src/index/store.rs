@@ -1696,13 +1696,17 @@ pub fn reindex_notes_locked_at(state_base: &Path, rels: &[String]) -> anyhow::Re
             // Same allowlist as the document batch: a note is removed only when it is CONFIRMED
             // gone. Anything else — a lock, a permission blip, a reader holding it — holds it.
             (read, sig) => {
-                let gone = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                let not_found = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                     || sig.as_ref().err().is_some_and(|e| {
                         e.chain().any(|c| {
                             matches!(c.downcast_ref::<std::io::Error>(),
                                 Some(io) if io.kind() == std::io::ErrorKind::NotFound)
                         })
                     });
+                // The same second condition the document batch applies: `.glossa/notes` itself must
+                // still be readable. Momentarily unreachable, it answers `NotFound` for every note
+                // in the job, and without this one call would remove them all.
+                let gone = not_found && std::fs::read_dir(&notes_dir).is_ok();
                 if gone {
                     out.removed.push(rel.clone());
                 } else {
@@ -3193,18 +3197,47 @@ pub fn index_one_file_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<Fil
 ///   root back on both of those (an unreadable root, and a previously-populated root whose walk
 ///   came back empty); without the same check here, an unmounted share answers `NotFound` for every
 ///   document under it and a single search would delete the whole corpus from the index.
-fn absence_is_confirmed(roots: &[crate::root::Root], abs: &Path, e: &anyhow::Error) -> bool {
+fn absence_is_confirmed(roots: &[crate::root::Root], key: &str, e: &anyhow::Error) -> bool {
     let not_found = e
         .chain()
         .any(|c| matches!(c.downcast_ref::<std::io::Error>(), Some(io) if io.kind() == std::io::ErrorKind::NotFound));
     if !not_found {
         return false;
     }
-    let Some(root) = roots.iter().find(|r| abs.starts_with(&r.path)) else {
-        return false;
-    };
+    root_for_key(roots, key).is_some_and(root_still_holds_content)
+}
+
+/// The root a document key resolves against — the SAME selection [`doc_file_in`] makes, by label.
+///
+/// Not a path-prefix search: with nested roots (`C:\x` and `C:\x\y`) a prefix match returns
+/// whichever comes first, which may be a different root than the one the path was built from, and
+/// then a readability check would consult the wrong directory.
+fn root_for_key<'a>(roots: &'a [crate::root::Root], key: &str) -> Option<&'a crate::root::Root> {
+    if roots.len() == 1 && roots[0].label.is_empty() {
+        return roots.first();
+    }
+    let label = key.split_once('/').map(|(l, _)| l)?;
+    // NO fallback to `roots[0]`. `doc_file_in` has one, and its own comment promises that fallback
+    // is never a corpus write path — but it IS the path a stat takes, so a key whose label matches
+    // no root resolves under the first root, stats `NotFound` there, and would be confirmed absent.
+    // A root dropped or relabelled in config would then have its documents deleted by one search.
+    // Unresolvable means no opinion, which means no deletion.
+    roots.iter().find(|r| r.label == label)
+}
+
+/// Does `root` still hold something a corpus walk would see?
+///
+/// `.glossa` does not count, and that exclusion is the whole point: in the co-located default the
+/// state directory lives INSIDE the single root, so "the directory has at least one entry" is true
+/// of an emptied corpus too — and the guard it was meant to be would never fire. A share that mounts
+/// empty, or a corpus directory whose contents vanished, must hold its documents rather than have a
+/// single search delete every one of them.
+fn root_still_holds_content(root: &crate::root::Root) -> bool {
     match std::fs::read_dir(&root.path) {
-        Ok(mut entries) => entries.next().is_some(),
+        Ok(entries) => entries
+            .flatten()
+            .any(|e| e.file_name() != std::ffi::OsStr::new(".glossa")),
+        // Unreadable: no opinion, so no deletion.
         Err(_) => false,
     }
 }
@@ -3325,7 +3358,7 @@ pub fn index_documents_locked_at(
         match file_sig(&abs) {
             Ok(sig) => todo.push((rel.clone(), Some(sig.size))),
             // `None` marks it for deletion; anything short of CONFIRMED absence is held instead.
-            Err(e) if absence_is_confirmed(roots, &abs, &e) => todo.push((rel.clone(), None)),
+            Err(e) if absence_is_confirmed(roots, rel, &e) => todo.push((rel.clone(), None)),
             Err(_) => out.held.push(rel.clone()),
         }
     }
@@ -3361,7 +3394,7 @@ pub fn index_documents_locked_at(
             // a QUERY removing documents from the index, the one direction with no recovery.
             // `scan_delta_at` carries such a document forward too; so does this, and the next pass
             // re-stats it.
-            Err(e) if absence_is_confirmed(roots, &abs, &e) => {
+            Err(e) if absence_is_confirmed(roots, rel, &e) => {
                 writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
                 out.removed.push(rel.clone());
             }
@@ -3369,6 +3402,13 @@ pub fn index_documents_locked_at(
         }
     }
 
+    // Nothing to record: every document was held. Committing anyway would write an empty tantivy
+    // commit AND re-save the manifest, and the manifest's mtime is both the cache gate and the
+    // peer-commit signal — so a single unreadable document in a search pool would turn read traffic
+    // into write traffic, three times per query, and invalidate the cache each round.
+    if sigs.is_empty() && out.removed.is_empty() {
+        return Ok(out);
+    }
     let mut manifest = Manifest::load(state_base);
     for (rel, sig) in &sigs {
         manifest.files.insert(rel.clone(), *sig);
@@ -4539,6 +4579,36 @@ mod incremental_tests {
     /// A TRANSIENT stat failure must not delete. This is the network-share case, which is the
     /// measured target environment: a blip is ordinary there, and since a SEARCH now submits
     /// `Documents` jobs for whatever looks stale, treating a blip as a deletion would let a query
+    /// The co-located default is the case the FIRST version of this guard missed: `state_base`
+    /// equals the single root, so `.glossa` sits inside the corpus and "the root has at least one
+    /// entry" stays true of a corpus whose documents have all gone. The guard has to ignore
+    /// `.glossa`, or it never fires in the configuration almost everyone runs.
+    #[test]
+    fn an_emptied_co_located_corpus_holds_its_documents_instead_of_deleting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100)]);
+        // The documents are gone but `.glossa` remains, exactly as an emptied share would look.
+        for n in ["a.md", "b.md"] {
+            fs::remove_file(dir.path().join(n)).unwrap();
+        }
+        assert!(
+            dir.path().join(".glossa").is_dir(),
+            "sanity: the state dir is inside the root, which is what makes this the hard case"
+        );
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        let mut held = out.held.clone();
+        held.sort();
+        assert_eq!(held, vec!["a.md", "b.md"], "both held: {out:?}");
+        assert!(out.removed.is_empty(), "nothing deleted: {out:?}");
+    }
+
     /// remove documents from the index — the one direction with no recovery. `scan_delta_at`
     /// The case that would have cost a whole corpus: an unmounted share answers `NotFound` for
     /// every document under it, and a single search submits them all as a `Documents` job. Without

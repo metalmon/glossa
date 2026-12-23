@@ -168,6 +168,12 @@ pub struct Freshener {
     /// served reader must follow the COMMITTED state, not merely this pass's own work, and those
     /// are different things the moment a second process indexes the same corpus.
     last_manifest_nanos: AtomicU64,
+    /// Submit the pass through this worker instead of taking `index.lock` here.
+    ///
+    /// `Some` for the SERVER, where a search can be waiting on a document while a pass runs: the
+    /// worker then holds the lock for both, and an urgent refresh cancels the pass instead of
+    /// spinning against it. `None` for the CLI and the eval harness, where nothing else contends.
+    worker: Option<Arc<crate::index::worker::Worker>>,
 }
 
 impl Freshener {
@@ -180,7 +186,17 @@ impl Freshener {
             cancel: None,
             last_ms: AtomicU64::new(0),
             last_manifest_nanos: AtomicU64::new(0),
+            worker: None,
         }
+    }
+
+    /// Submit the pass through `worker` rather than taking `index.lock` here.
+    ///
+    /// The server sets this. Without it a background pass and a waiting search are two lock-takers
+    /// in one process, and the search loses — the failure the worker exists to remove.
+    pub fn with_worker(mut self, worker: Arc<crate::index::worker::Worker>) -> Self {
+        self.worker = Some(worker);
+        self
     }
 
     /// Did the committed state advance since this instance last looked? Records the new value
@@ -288,24 +304,53 @@ impl Freshener {
         self.last_ms
             .store(crate::trace::now_ms(), Ordering::Relaxed);
 
-        // The closure form is what makes each check point reachable from a test (one that trips on
-        // the Nth call); production hands it an atomic.
-        let flag = self.cancel.clone();
-        let check = flag.map(|f| move || f.load(Ordering::Relaxed));
-        let outcome = match crate::index::store::freshen_blocking_reporting_at(
-            &self.roots,
-            &self.state_base,
-            self.lock_timeout,
-            self.discovery_budget,
-            check.as_ref().map(|c| c as &(dyn Fn() -> bool + Sync)),
-        ) {
-            Ok(crate::index::store::PassOutcome::Ran(stats)) => Outcome::Ran(stats),
-            // `Fresh` carries no statistics of its own and owes the caller nothing, so it reads as
-            // a pass that ran and moved nothing — the shape every current caller already handles.
-            Ok(crate::index::store::PassOutcome::Fresh) => Outcome::Ran(IndexStats::default()),
-            Ok(crate::index::store::PassOutcome::Contended) => Outcome::Contended,
-            Err(e) if crate::index::store::is_cancelled(&e) => Outcome::Cancelled,
-            Err(e) => Outcome::Failed(format!("{e:#}")),
+        let outcome = match self.worker.as_ref() {
+            // THE point of the worker: a pass submitted through it holds `index.lock` as the
+            // worker, so an urgent document refresh raised by a SEARCH cancels this pass and runs
+            // instead of spinning out its budget against it. Taking the lock here directly — which
+            // is what this did before — made the spec's first acceptance criterion unreachable: a
+            // background pass and a waiting search were two processes fighting over one lock.
+            //
+            // `Scheduled`, because a pass is maintenance: if a PEER PROCESS holds the lock, report
+            // contention and let the next tick retry rather than spinning.
+            Some(w) => match w.submit_and_wait(
+                crate::index::worker::Job::Pass,
+                crate::index::worker::Priority::Scheduled,
+                self.lock_timeout,
+            ) {
+                crate::index::worker::Done::Passed(stats) => Outcome::Ran(stats),
+                crate::index::worker::Done::Contended => Outcome::Contended,
+                crate::index::worker::Done::Cancelled | crate::index::worker::Done::TimedOut => {
+                    Outcome::Cancelled
+                }
+                crate::index::worker::Done::Failed(e) => Outcome::Failed(e),
+                crate::index::worker::Done::Ran(_) => Outcome::Ran(IndexStats::default()),
+            },
+            // No worker: the CLI and the eval harness, where nothing else contends for the lock.
+            // The closure form is what makes each check point reachable from a test (one that trips
+            // on the Nth call); production hands it an atomic.
+            None => {
+                let flag = self.cancel.clone();
+                let check = flag.map(|f| move || f.load(Ordering::Relaxed));
+                match crate::index::store::freshen_blocking_reporting_at(
+                    &self.roots,
+                    &self.state_base,
+                    self.lock_timeout,
+                    self.discovery_budget,
+                    check.as_ref().map(|c| c as &(dyn Fn() -> bool + Sync)),
+                ) {
+                    Ok(crate::index::store::PassOutcome::Ran(stats)) => Outcome::Ran(stats),
+                    // `Fresh` carries no statistics of its own and owes the caller nothing, so it
+                    // reads as a pass that ran and moved nothing — the shape every current caller
+                    // already handles.
+                    Ok(crate::index::store::PassOutcome::Fresh) => {
+                        Outcome::Ran(IndexStats::default())
+                    }
+                    Ok(crate::index::store::PassOutcome::Contended) => Outcome::Contended,
+                    Err(e) if crate::index::store::is_cancelled(&e) => Outcome::Cancelled,
+                    Err(e) => Outcome::Failed(format!("{e:#}")),
+                }
+            }
         };
 
         // `corpus_changed()` answers "did THIS pass move documents", and that is not the question
@@ -339,6 +384,51 @@ impl Freshener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wiring the branch shipped without, and the reason its whole cancel machinery was
+    /// unreachable: a server Freshener must submit its pass TO THE WORKER, not take `index.lock`
+    /// itself. With two lock-takers in one process a background pass and a waiting search fight
+    /// over it and the search loses — the spec's first acceptance criterion.
+    #[test]
+    fn a_freshener_with_a_worker_submits_its_pass_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.md"),
+            "# A
+
+alpha
+",
+        )
+        .unwrap();
+        crate::index::store::index_dir(dir.path(), true).unwrap();
+        std::fs::write(
+            dir.path().join("b.md"),
+            "# B
+
+beta
+",
+        )
+        .unwrap();
+
+        let worker = std::sync::Arc::new(crate::index::worker::Worker::spawn(
+            crate::index::worker::single_root(dir.path()),
+            dir.path().to_path_buf(),
+        ));
+        let f = Freshener::new(crate::index::worker::single_root(dir.path()), dir.path())
+            .until_converged()
+            .with_worker(worker.clone());
+
+        let (outcome, _) = f.freshen_reporting_refresh(None);
+        assert!(
+            matches!(outcome, Outcome::Ran(_)),
+            "the pass ran: {outcome:?}"
+        );
+        assert!(
+            worker.completed_for_test().contains(&"Pass".to_string()),
+            "and it ran THROUGH the worker: {:?}",
+            worker.completed_for_test()
+        );
+    }
 
     /// A commit made by ANOTHER PROCESS must reach our served reader, and before this test nothing
     /// made it.

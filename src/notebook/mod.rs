@@ -426,16 +426,29 @@ fn write_note(
     // An inline worker: `write_note` is called from the CLI and from the MCP note tool alike, and
     // neither hands a worker down. The job is one small note, so running it on this thread is what
     // the previous code did anyway.
-    let _ = idx; // the batch opens its own index handle
     let worker = crate::index::worker::Worker::inline(
         crate::index::worker::single_root(root),
         root.to_path_buf(),
     );
-    worker.submit_and_wait(
+    let done = worker.submit_and_wait(
         crate::index::worker::Job::Notes(vec![rel_path.clone()]),
         crate::index::worker::Priority::Urgent,
         crate::index::worker::search_refresh_budget(),
     );
+    // If the job did not run — a peer process holds `index.lock` — fall back to the write-through
+    // this replaced. It never needed `index.lock` (it rides tantivy's own writer lock), so the note
+    // stays searchable exactly as it did before the worker existed; only the manifest baseline is
+    // missed, and the next read's lazy reindex records it. Without this fallback, writing a note
+    // while the lock is held would leave it on disk and absent from the index, SILENTLY — a
+    // regression against the behaviour that shipped.
+    if !matches!(done, crate::index::worker::Done::Ran(_)) {
+        let _ = idx.write_chunks(&[crate::model::Chunk::labelled(
+            std::path::PathBuf::from(&rel_path),
+            "note".into(),
+            "note".into(),
+            full.clone(),
+        )]);
+    }
     let lines = full.lines().count();
     // For `schema.toml`, flag any file listed in `[order].files` that is not yet
     // in the document's notebook — so the agent gets actionable feedback.

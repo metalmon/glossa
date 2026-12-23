@@ -203,8 +203,9 @@ impl Gate {
 pub enum Done {
     /// A `Documents` or `Notes` batch ran.
     Ran(BatchOutcome),
-    /// A `Pass` or `Rebuild` ran.
-    Passed,
+    /// A `Pass` or `Rebuild` ran, with what it moved. The statistics travel because `freshen_now`
+    /// reports transient failures, permanent skips and empty-mount holds from them as metrics.
+    Passed(crate::index::store::IndexStats),
     /// The lock was held by another process and this job's priority does not wait for it.
     Contended,
     /// The caller stopped waiting. The job stays queued or running — a timeout ends the WAIT, not
@@ -270,6 +271,10 @@ impl Ticket {
 
 struct Pending {
     job: Job,
+    /// The priority it was QUEUED with. Carried because the thread decides how long to wait for a
+    /// peer's lock from it: `Urgent` spins to the budget, `Scheduled` reports `Contended` at once
+    /// and lets the next tick retry.
+    priority: Priority,
     slot: Arc<Slot>,
 }
 
@@ -451,6 +456,7 @@ impl Worker {
         let slot = Arc::new(Slot::default());
         lane.push_back(Pending {
             job,
+            priority,
             slot: slot.clone(),
         });
         drop(q);
@@ -552,7 +558,7 @@ impl Worker {
     fn committed(d: &Done) -> bool {
         match d {
             Done::Ran(o) => !o.indexed.is_empty() || !o.removed.is_empty(),
-            Done::Passed => true,
+            Done::Passed(_) => true,
             _ => false,
         }
     }
@@ -651,11 +657,11 @@ impl Worker {
                     .pass_running
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            // The worker thread owns the lock for the job it took off the queue, so it waits for
-            // a PEER process as an urgent caller would: up to one search budget, then `Contended`.
+            // Waits for a PEER process as the job's own priority says: `Urgent` spins to the
+            // budget, `Scheduled` reports `Contended` and leaves the retry to the next tick.
             let d = self.run_job_guarded(
                 p.job,
-                Priority::Urgent,
+                p.priority,
                 std::time::Instant::now() + search_refresh_budget(),
             );
             if is_pass {
@@ -681,6 +687,7 @@ impl Worker {
                 if !q.stopping && !q.scheduled.iter().any(|p| p.job.label() == "Pass") {
                     q.scheduled.push_back(Pending {
                         job: Job::Pass,
+                        priority: Priority::Scheduled,
                         slot: Arc::new(Slot::default()),
                     });
                     #[cfg(test)]
@@ -765,12 +772,12 @@ impl Worker {
             }
             Job::Rebuild { force } => {
                 crate::index::store::index_dir_at_locked(&self.roots, &self.state_base, force)
-                    .map(|_| Done::Passed)
+                    .map(Done::Passed)
             }
             #[cfg(test)]
             Job::Block(g) => {
                 g.enter_and_wait();
-                Ok(Done::Passed)
+                Ok(Done::Passed(crate::index::store::IndexStats::default()))
             }
             #[cfg(test)]
             Job::Panic => panic!("deliberate test panic"),
@@ -778,7 +785,7 @@ impl Worker {
             Job::PassThatBlocks(g) => {
                 let flag = self.shared.as_ref().expect("a spawned worker");
                 if g.wait_until_released_or_cancelled(&flag.cancel) {
-                    Ok(Done::Passed)
+                    Ok(Done::Passed(crate::index::store::IndexStats::default()))
                 } else {
                     Err(crate::index::store::Cancelled.into())
                 }
@@ -815,7 +822,8 @@ impl Worker {
             cancel,
         )?;
         if crate::index::store::read_dirsig(&self.state_base).as_ref() == Some(&cur) {
-            return Ok(Done::Passed);
+            // Already at the state we observed: nothing moved, and that is a pass that ran.
+            return Ok(Done::Passed(crate::index::store::IndexStats::default()));
         }
         let deadline = std::time::Instant::now()
             + Duration::from_millis(crate::index::store::freshen_deadline_ms());
@@ -826,7 +834,7 @@ impl Worker {
             deadline,
             cancel,
         )
-        .map(|_| Done::Passed)
+        .map(Done::Passed)
     }
 }
 
@@ -914,7 +922,10 @@ mod tests {
         let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
         let done = w.submit_and_wait(Job::Pass, Priority::Urgent, Duration::from_secs(10));
 
-        assert_eq!(done, Done::Passed, "the pass ran under our own lock");
+        assert!(
+            matches!(done, Done::Passed(_)),
+            "the pass ran under our own lock: {done:?}"
+        );
         assert!(
             searchable(dir.path(), "zeta", "b.md"),
             "and picked up the new document"
@@ -986,7 +997,10 @@ mod tests {
         let urgent = w.submit(Job::Documents(vec!["c.md".into()]), Priority::Urgent);
         g.release();
 
-        assert!(matches!(held.wait(Duration::from_secs(10)), Done::Passed));
+        assert!(matches!(
+            held.wait(Duration::from_secs(10)),
+            Done::Passed(_)
+        ));
         assert!(matches!(urgent.wait(Duration::from_secs(10)), Done::Ran(_)));
         assert!(matches!(sched.wait(Duration::from_secs(10)), Done::Ran(_)));
         let order = w.completed_for_test();
@@ -1134,6 +1148,42 @@ mod tests {
     /// cancelled pass discards its discovery and advances no dirsig, so that work is paid again.
     /// Pinned so a later change cannot quietly start advancing it — which would make the next pass
     /// skip the directories this one never finished.
+    /// Acceptance 1, end to end, and the test whose absence let the branch ship a worker that
+    /// nothing submitted a pass to: a pass is RUNNING and holding `index.lock`, and a search's
+    /// urgent document refresh must still get through. Before the freshen path was routed through
+    /// the worker, the pass held the lock as a separate taker and this returned `Contended`.
+    #[test]
+    fn an_urgent_refresh_gets_through_while_a_pass_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        fs::write(
+            dir.path().join("a.md"),
+            "# A
+
+delta
+",
+        )
+        .unwrap();
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+
+        // A pass that is inside the worker, holding the lock, and will only give way on cancel.
+        let g = gate();
+        let pass = w.submit(Job::PassThatBlocks(g.clone()), Priority::Scheduled);
+        g.wait_until_entered();
+
+        let done = w.submit_and_wait(
+            Job::Documents(vec!["a.md".into()]),
+            Priority::Urgent,
+            Duration::from_secs(10),
+        );
+        assert!(
+            matches!(done, Done::Ran(_)),
+            "the refresh ran rather than losing the lock to the pass: {done:?}"
+        );
+        assert!(searchable(dir.path(), "delta", "a.md"));
+        pass.wait(Duration::from_secs(10));
+    }
+
     #[test]
     fn a_cancelled_pass_advances_no_dirsig_so_its_work_is_paid_again() {
         let dir = tempfile::tempdir().unwrap();
