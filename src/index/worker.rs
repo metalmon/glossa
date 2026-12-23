@@ -37,6 +37,29 @@ pub fn search_refresh_budget() -> Duration {
     )
 }
 
+/// How long a call that must have the FRESH text — `read`, `get_source_file`, the `index` tool —
+/// waits for its own refresh.
+///
+/// Much larger than [`search_refresh_budget`] because the two bound different things. A search
+/// drops a stale hit and still answers from the others, so three seconds is a sensible ceiling on
+/// how long one hit may hold up a result set. A read returns exactly the chunk it was asked for and
+/// has nothing else to hand back, so the same three seconds bought a caveat instead of an answer
+/// the moment a commit ran slow — which is what it did on a loaded CI runner.
+///
+/// It is still a bound, and deliberately: each waiter holds a blocking thread, so an unbounded wait
+/// behind a long `Job::Rebuild` (which has no cancellation checkpoint) would let waiters accumulate
+/// for as long as the rebuild runs. A minute is an order of magnitude above a one-document extract
+/// and commit, so the normal case never reaches it; past it, the stale-with-a-caveat answer is the
+/// honest one, and the job still finishes in the background for the next call.
+pub fn read_refresh_budget() -> Duration {
+    Duration::from_millis(
+        std::env::var("GLOSSA_READ_REFRESH_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60_000),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     /// Somebody is waiting on this answer: spin for the lock to the caller's deadline.

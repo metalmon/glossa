@@ -560,19 +560,18 @@ impl GlossaServer {
             // take their index snapshot, so an early return would have `read` serve the stale chunk
             // it had just queued. The worker fires `mark_dirty` through `on_committed`.
             //
-            // Not `wait(search_refresh_budget())`: that bounds the wait for the RESULT, so a slow
-            // commit made `read` answer from the index with a caveat while the job landed moments
-            // later. `search` can drop one stale hit because it has others; `read` returns exactly
-            // the chunk it was asked for. `Urgent` already bounds the one thing a budget is for
-            // here — how long the worker spins for a PEER process's `index.lock` — so this cannot
-            // hang on a peer, and `stop()` fills every pending slot on shutdown.
+            // On `read_refresh_budget`, not the SEARCH budget: the three seconds of the latter are
+            // a ceiling on how long one hit may hold up a result set, and applying them here made
+            // `read` answer from the index with a caveat whenever a commit ran slow. It stays
+            // bounded, though — this waiter holds a blocking thread — so a wait behind a long
+            // rebuild still ends in the caveat rather than accumulating waiters.
             let done = self
                 .worker
                 .submit(
                     crate::index::worker::Job::Notes(vec![rel.clone()]),
                     crate::index::worker::Priority::Urgent,
                 )
-                .wait_for_completion();
+                .wait(crate::index::worker::read_refresh_budget());
             return Freshness::from_refresh(&done, &rel);
         }
         let abs = idx.doc_file(&rel);
@@ -582,14 +581,14 @@ impl GlossaServer {
         if self.baseline_sig(&rel) == Some(cur) {
             return Freshness::Fresh; // unchanged
         }
-        // Waits for the work, for the reason spelled out in the note branch above.
+        // The read budget, for the reason spelled out in the note branch above.
         let done = self
             .worker
             .submit(
                 crate::index::worker::Job::Documents(vec![rel.clone()]),
                 crate::index::worker::Priority::Urgent,
             )
-            .wait_for_completion();
+            .wait(crate::index::worker::read_refresh_budget());
         Freshness::from_refresh(&done, &rel)
     }
 
@@ -1994,22 +1993,20 @@ impl GlossaServer {
                     return Ok(OneFile::NotIndexed);
                 };
                 // The hand-rolled lock loop that used to live here is gone: the worker owns the
-                // lock and answers contention ONE way. `Urgent` spins for a peer's lock; the wait
-                // for the WORK is unbounded, because the caller asked for this exact file to be
-                // indexed and there is nothing else to hand back. Bounding it by the search budget
-                // made a busy worker answer "ask again" after 3 s while the job it was asked for
-                // was already running.
+                // lock and answers contention ONE way. The wait is the READ budget, not the search
+                // one: the caller asked for this exact file to be indexed, and three seconds made a
+                // busy worker answer "ask again" while the job it was asked for was already
+                // running.
                 match worker
                     .submit(
                         crate::index::worker::Job::Documents(vec![rel.clone()]),
                         crate::index::worker::Priority::Urgent,
                     )
-                    .wait_for_completion()
+                    .wait(crate::index::worker::read_refresh_budget())
                 {
                     crate::index::worker::Done::Ran(_) => Ok(OneFile::Done(rel)),
-                    // `Contended` is a peer PROCESS holding the lock — ask again. `TimedOut` named
-                    // our own worker still being busy and `wait_for_completion` no longer produces
-                    // it; it stays in the arm because it remains a variant of `Done`.
+                    // `Contended` is a peer PROCESS holding the lock; `TimedOut` is our own worker
+                    // still busy with it. Both mean the same thing to the caller: ask again.
                     crate::index::worker::Done::Contended
                     | crate::index::worker::Done::TimedOut
                     | crate::index::worker::Done::Cancelled => Ok(OneFile::Busy(rel)),
@@ -5893,6 +5890,58 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
         assert!(
             !text.contains("original"),
             "and the indexed text is not served with a caveat instead: {text}"
+        );
+    }
+
+    /// The other half of the same contract: `read`'s wait IS bounded, by its own budget. Each
+    /// waiter holds a blocking thread, so an unbounded wait behind a long `Job::Rebuild` — which
+    /// has no cancellation checkpoint — would let waiters pile up for as long as the rebuild runs.
+    /// Past the budget the stale-with-a-caveat answer is the honest one.
+    ///
+    /// Without this, nothing proves the budget is wired at all: the test above passes just as well
+    /// against a wait that ignores every budget there is.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn read_says_so_rather_than_waiting_past_its_own_budget() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        // A queued job cannot be picked up, run and committed inside one millisecond.
+        std::env::set_var("GLOSSA_READ_REFRESH_MS", "1");
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        srv.freshen_now().await;
+
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
+
+        let out = srv
+            .read(Parameters(ReadArgs {
+                path: "a.md".into(),
+                n: 1,
+                include_images: Some(false),
+                page_image: Some(false),
+                raw: Some(true),
+            }))
+            .await
+            .expect("read answers");
+        std::env::remove_var("GLOSSA_READ_REFRESH_MS");
+        let text = format!("{:?}", out.content);
+        assert!(
+            text.contains("could not be re-indexed in time"),
+            "past its budget read says so instead of waiting on: {text}"
         );
     }
 }
