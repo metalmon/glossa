@@ -480,13 +480,30 @@ impl RankedHit {
 
 impl DocIndex {
     pub fn write_chunks(&self, chunks: &[Chunk]) -> anyhow::Result<()> {
+        self.write_chunks_and_delete(chunks, &[])
+    }
+
+    /// Write `chunks` and drop `also_delete`'s paths in ONE commit.
+    ///
+    /// A batch that both reindexes and removes needs this: `write_chunks` deletes only the paths its
+    /// own chunks name, so calling it and then [`DocIndex::delete_path`] would be two writers and
+    /// two commits for one logical unit. Both of those are wrappers over this.
+    pub fn write_chunks_and_delete(
+        &self,
+        chunks: &[Chunk],
+        also_delete: &[String],
+    ) -> anyhow::Result<()> {
         // Delete existing docs for every distinct path so re-calling is idempotent.
         let mut distinct_paths: Vec<String> = chunks
             .iter()
             .map(|c| c.doc_path.to_string_lossy().to_string())
+            .chain(also_delete.iter().cloned())
             .collect();
         distinct_paths.sort();
         distinct_paths.dedup();
+        if distinct_paths.is_empty() {
+            return Ok(());
+        }
         // The whole write (open writer → delete → add → commit) runs under a transient-IO retry:
         // on Windows a just-created index file is briefly locked (Defender scan, lingering reader)
         // and opening the writer can fail with "Access is denied (os error 5)". The transaction is
@@ -1531,23 +1548,60 @@ pub(crate) mod read_fault {
     use std::collections::HashMap;
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     #[derive(Clone)]
     struct Armed {
         remaining: u32,
         kind: io::ErrorKind,
         errno: Option<i32>,
     }
+    // Process-global, not thread-local: a batch computes signatures and extracts on a pool, so the
+    // stat a test arms is taken on a thread the test never touched. Thread-local maps made every
+    // injected fault a coin flip on whether the work item happened to stay on the calling thread —
+    // which is why the blip tests passed on one CI platform and failed on another.
+    //
+    // Tests run in parallel against this map, and that is safe only because an armed key is an
+    // ABSOLUTE path inside the test's own tempdir: two tests cannot name the same one. `clear()`
+    // keeps that property by removing only what the calling thread armed.
+    static STAT: Mutex<Option<HashMap<PathBuf, Armed>>> = Mutex::new(None);
+    static READ: Mutex<Option<HashMap<PathBuf, Armed>>> = Mutex::new(None);
     thread_local! {
-        static STAT: RefCell<HashMap<PathBuf, Armed>> = RefCell::new(HashMap::new());
-        static READ: RefCell<HashMap<PathBuf, Armed>> = RefCell::new(HashMap::new());
+        static MINE: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     }
-    fn take(
-        map: &'static std::thread::LocalKey<RefCell<HashMap<PathBuf, Armed>>>,
-        abs: &Path,
-    ) -> Option<io::Error> {
-        map.with(|m| {
-            let mut m = m.borrow_mut();
-            let a = m.get_mut(abs)?;
+    fn with<T>(
+        map: &'static Mutex<Option<HashMap<PathBuf, Armed>>>,
+        f: impl FnOnce(&mut HashMap<PathBuf, Armed>) -> T,
+    ) -> T {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert_with(HashMap::new))
+    }
+    /// The path shape production will stat: `DocIndex::open_or_create_at` canonicalizes each root
+    /// through `abs_root`, so it stats `<canonical root>/<rel>` while a test arms the path it built
+    /// from `tempdir()`. On a Windows runner those differ — `TEMP` comes back with an 8.3 short
+    /// component (`RUNNER~1`) and canonicalization returns the long one — so an unnormalized key
+    /// was never found and the fault never fired. On Linux the two spellings coincide, which is why
+    /// only one platform showed it.
+    ///
+    /// The parent is normalized rather than the file: a fault may be armed for a path that does not
+    /// exist (that is the point of the absence tests), and `abs_root` falls back to its input when
+    /// canonicalization fails.
+    fn key(abs: &Path) -> PathBuf {
+        match (abs.parent(), abs.file_name()) {
+            (Some(p), Some(n)) => super::abs_root(p).join(n),
+            _ => abs.to_path_buf(),
+        }
+    }
+    fn take(map: &'static Mutex<Option<HashMap<PathBuf, Armed>>>, abs: &Path) -> Option<io::Error> {
+        with(map, |m| {
+            // Nothing armed is the overwhelmingly common case: answer it without the canonicalize
+            // syscall `key` would cost on every stat of every test.
+            if m.is_empty() {
+                return None;
+            }
+            let a = match m.contains_key(abs) {
+                true => m.get_mut(abs)?,
+                false => m.get_mut(&key(abs))?,
+            };
             if a.remaining == 0 {
                 return None;
             }
@@ -1558,11 +1612,17 @@ pub(crate) mod read_fault {
             })
         })
     }
-    /// Arm the next `k` STATs of `abs` to fail (consulted in `file_sig`).
-    pub fn arm_stat(abs: &Path, k: u32, kind: io::ErrorKind, errno: Option<i32>) {
-        STAT.with(|m| {
-            m.borrow_mut().insert(
-                abs.to_path_buf(),
+    fn arm(
+        map: &'static Mutex<Option<HashMap<PathBuf, Armed>>>,
+        abs: &Path,
+        k: u32,
+        kind: io::ErrorKind,
+        errno: Option<i32>,
+    ) {
+        let k_path = key(abs);
+        with(map, |m| {
+            m.insert(
+                k_path.clone(),
                 Armed {
                     remaining: k,
                     kind,
@@ -1570,19 +1630,15 @@ pub(crate) mod read_fault {
                 },
             );
         });
+        MINE.with(|v| v.borrow_mut().push(k_path));
+    }
+    /// Arm the next `k` STATs of `abs` to fail (consulted in `file_sig`).
+    pub fn arm_stat(abs: &Path, k: u32, kind: io::ErrorKind, errno: Option<i32>) {
+        arm(&STAT, abs, k, kind, errno);
     }
     /// Arm the next `k` body READs of `abs` to fail (consulted in `extract_file`).
     pub fn arm_read(abs: &Path, k: u32, kind: io::ErrorKind, errno: Option<i32>) {
-        READ.with(|m| {
-            m.borrow_mut().insert(
-                abs.to_path_buf(),
-                Armed {
-                    remaining: k,
-                    kind,
-                    errno,
-                },
-            );
-        });
+        arm(&READ, abs, k, kind, errno);
     }
     pub fn take_stat(abs: &Path) -> Option<io::Error> {
         take(&STAT, abs)
@@ -1590,10 +1646,14 @@ pub(crate) mod read_fault {
     pub fn take_read(abs: &Path) -> Option<io::Error> {
         take(&READ, abs)
     }
-    /// Clear all armed faults (call at end of each test — the maps are thread-local + reused).
+    /// Disarm what THIS thread armed (call at end of each test). It cannot wipe the whole map: a
+    /// sibling test running in parallel may have a fault armed and not yet consumed.
     pub fn clear() {
-        STAT.with(|m| m.borrow_mut().clear());
-        READ.with(|m| m.borrow_mut().clear());
+        let mine = MINE.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        for p in mine {
+            with(&STAT, |m| m.remove(&p));
+            with(&READ, |m| m.remove(&p));
+        }
     }
 }
 
@@ -1630,6 +1690,98 @@ pub(crate) mod deadline_fault {
 /// idempotent `write_chunks` (delete-by-path → add → commit) plus a `manifest.notes` sig update.
 /// `None` if the note file is gone/unreadable — the manifest is left untouched (deletion changes the
 /// notes dir mtime and is handled by the freshen notes pass, which drops the chunk).
+/// Reindex a SET of notebook notes as one unit, assuming the caller already holds `index.lock`.
+///
+/// [`index_documents_locked_at`]'s contract against `manifest.notes`: one commit, one manifest save,
+/// absent is a DELETE, and a `rel` that escapes `.glossa/notes` or names a corpus DOCUMENT is
+/// refused — notes and documents share this index and its `path` field, so neither batch may reach
+/// into the other's namespace.
+///
+/// Removal is new here, and it is the one thing this function does that its single-note sibling does
+/// not: [`reindex_note_locked`] returns `Ok(None)` for an absent note and never deletes, so a note
+/// deleted from disk stayed searchable until a full pass noticed. A removal here still requires
+/// CONFIRMED absence — `NotFound` with `.glossa/notes` itself readable.
+pub fn reindex_notes_locked_at(state_base: &Path, rels: &[String]) -> anyhow::Result<BatchOutcome> {
+    let mut out = BatchOutcome::default();
+    if rels.is_empty() {
+        return Ok(out);
+    }
+    let manifest_files = Manifest::load(state_base).files;
+    let notes_dir = state_base.join(".glossa").join("notes");
+
+    let mut chunks: Vec<crate::model::Chunk> = Vec::new();
+    let mut sigs: Vec<(String, FileSig)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for rel in rels {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        // A note key has no label to split, so the shape check is sufficient here — but the
+        // resolved path is checked anyway, for the same reason the document batch does it: the
+        // guard should test what is joined, not what was inspected.
+        let abs = notes_dir.join(rel);
+        if manifest_files.contains_key(rel)
+            || !is_corpus_relative_key(rel)
+            || !abs.starts_with(&notes_dir)
+        {
+            out.refused.push(rel.clone());
+            continue;
+        }
+        match (std::fs::read_to_string(&abs), file_sig(&abs)) {
+            (Ok(body), Ok(sig)) => {
+                chunks.push(crate::model::Chunk::labelled(
+                    std::path::PathBuf::from(rel),
+                    "note".into(),
+                    "note".into(),
+                    body,
+                ));
+                sigs.push((rel.clone(), sig));
+                out.indexed.push(rel.clone());
+            }
+            // Same allowlist as the document batch: a note is removed only when it is CONFIRMED
+            // gone. Anything else — a lock, a permission blip, a reader holding it — holds it.
+            (read, sig) => {
+                let not_found = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    || sig.as_ref().err().is_some_and(|e| {
+                        e.chain().any(|c| {
+                            matches!(c.downcast_ref::<std::io::Error>(),
+                                Some(io) if io.kind() == std::io::ErrorKind::NotFound)
+                        })
+                    });
+                // The same second condition the document batch applies: `.glossa/notes` itself must
+                // still be readable. Momentarily unreachable, it answers `NotFound` for every note
+                // in the job, and without this one call would remove them all.
+                let gone = not_found && std::fs::read_dir(&notes_dir).is_ok();
+                if gone {
+                    out.removed.push(rel.clone());
+                } else {
+                    out.held.push(rel.clone());
+                }
+            }
+        }
+    }
+    if out.indexed.is_empty() && out.removed.is_empty() {
+        return Ok(out);
+    }
+
+    let idx = DocIndex::open_or_create(state_base)?;
+    idx.write_chunks_and_delete(&chunks, &out.removed)?;
+
+    let mut m = Manifest::load(state_base);
+    for (rel, sig) in &sigs {
+        m.notes.insert(rel.clone(), *sig);
+    }
+    for rel in &out.removed {
+        m.notes.remove(rel);
+    }
+    m.save(state_base)?;
+    #[cfg(test)]
+    {
+        out.manifest_saves += 1;
+    }
+    Ok(out)
+}
+
 pub fn reindex_note_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<FileSig>> {
     let abs = dir.join(".glossa").join("notes").join(rel);
     let body = match std::fs::read_to_string(&abs) {
@@ -1718,24 +1870,7 @@ impl DocIndex {
     }
 
     pub fn delete_path(&self, path: &str) -> anyhow::Result<()> {
-        // Collects garbage on every attempt after the first, for the reason spelled out in
-        // `write_chunks`: this closure opens a NEW writer each attempt, so its stamper reloads the
-        // committed opstamp and a half-written commit's `.del` collides with the retry's own. (A
-        // reused writer would get a fresh opstamp per attempt and never collide — that is why the
-        // commit-only retries elsewhere skip the collect.)
-        let mut attempt = 0u32;
-        with_writer_retry(|| {
-            let mut writer = self.index.writer::<TantivyDocument>(50_000_000)?;
-            attempt += 1;
-            if attempt > 1 {
-                writer.garbage_collect_files().wait()?;
-            }
-            writer.delete_term(tantivy::Term::from_field_text(self.fields.path, path));
-            writer.commit()?;
-            Ok(())
-        })?;
-        self.reader.reload()?;
-        Ok(())
+        self.write_chunks_and_delete(&[], &[path.to_string()])
     }
 }
 
@@ -2333,7 +2468,7 @@ fn read_retry_backoff_ms() -> u64 {
 /// (Task 10, D1). Bounds `reindex_dirs_at_locked`'s scoped per-dir walk on the latency-bounded
 /// `freshen_blocking_at` path only; `kb index` (`index_dir_at_locked`) is unbounded (`deadline:
 /// None`) and always uses the full `read_retries()` budget, never this one.
-fn freshen_deadline_ms() -> u64 {
+pub(crate) fn freshen_deadline_ms() -> u64 {
     std::env::var("GLOSSA_FRESHEN_DEADLINE_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -2509,29 +2644,12 @@ pub fn index_file_into(
     //    buffered chunks. Everything below is unchanged from the prior per-chunk sink body, just
     //    replayed over `chunks` instead of running inside the extract callback.
     writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, doc_key));
-    graph.delete_auto_by_source(doc_key)?;
-    let mut doc_written = false;
-    let mut prev_sec: Option<String> = None;
     let mut file_links: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Index/graph write errors are intentionally not propagated here: one bad chunk must not
     // abort the whole run (matches the prior per-file behavior). The file is still recorded
     // in the manifest; a failed write is corrected on the next `reindex`.
-    for (i, c) in chunks.into_iter().enumerate() {
-        if !doc_written {
-            let _ = crate::graph::build::build_document(graph, doc_key, sig);
-            doc_written = true;
-        }
+    for (i, c) in chunks.iter().enumerate() {
         let ord = (i + 1) as u64;
-        // Section ids are always the ordinal now (see build_section), so `path#n`
-        // from resolve_section_ref/neighbors always matches. A heading-less chunk
-        // simply has an empty location — display-only, and RankedHit::display_line
-        // omits the label segment when it's empty.
-        // The graph's per-file `seen` key is still the RENDERED location: `nearest_ancestor`
-        // derives a parent by splitting it on `LOCATION_SEP`, which phase 2 replaces with the
-        // segments themselves. The index stores the structure instead; the two are separate now,
-        // so `loc` exists only for the graph's two uses below.
-        let loc = c.location.display();
         let _ = writer.add_document(doc!(
             idx.fields.body => c.text.clone(),
             idx.fields.body_trigrams => c.text.clone(),
@@ -2541,18 +2659,48 @@ pub fn index_file_into(
             idx.fields.ord => ord,
             idx.fields.gate_terms => c.text.clone(),
         ));
-        let _ = crate::graph::build::build_section(graph, &c, ord, sig);
-        let cur_id = crate::graph::build::section_id(doc_key, &ord.to_string());
-        if let Some(prev) = prev_sec.as_deref() {
-            let _ = crate::graph::build::link_sequential(graph, prev, &cur_id, sig, doc_key);
-        }
-        if let Some(parent) = crate::graph::build::nearest_ancestor(&seen, &loc) {
-            let _ = crate::graph::build::link_parent(graph, &cur_id, &parent, sig, doc_key);
-        }
         file_links.extend(crate::extract::links::extract_links(&c.text));
-        seen.insert(loc, cur_id.clone());
-        prev_sec = Some(cur_id);
     }
+
+    // The document's graph rows are dropped and rebuilt in ONE transaction. Before this, the delete
+    // was three bare autocommit statements and the rebuild followed them unwrapped, so between them
+    // the document had NO structural rows — on every routine reindex, nothing cancelled — and a
+    // reader on another connection saw `neighbors` answer short for it.
+    //
+    // The closure writes through the `_c` forms because it holds the transaction's connection:
+    // `GraphStore::conn` guards a non-reentrant mutex, so anything taking `&GraphStore` in here
+    // would deadlock rather than fail.
+    let _ = graph.rebuild_document_in_txn(doc_key, |conn| {
+        let mut prev_sec: Option<String> = None;
+        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if !chunks.is_empty() {
+            let _ = crate::graph::build::build_document_c(conn, doc_key, sig);
+        }
+        for (i, c) in chunks.iter().enumerate() {
+            let ord = (i + 1) as u64;
+            // Section ids are always the ordinal now (see build_section), so `path#n`
+            // from resolve_section_ref/neighbors always matches. A heading-less chunk
+            // simply has an empty location — display-only, and RankedHit::display_line
+            // omits the label segment when it's empty.
+            // The graph's per-file `seen` key is still the RENDERED location: `nearest_ancestor`
+            // derives a parent by splitting it on `LOCATION_SEP`, which phase 2 replaces with the
+            // segments themselves. The index stores the structure instead; the two are separate
+            // now, so `loc` exists only for the graph's two uses below.
+            let loc = c.location.display();
+            let _ = crate::graph::build::build_section_c(conn, c, ord, sig);
+            let cur_id = crate::graph::build::section_id(doc_key, &ord.to_string());
+            if let Some(prev) = prev_sec.as_deref() {
+                let _ = crate::graph::build::link_sequential_c(conn, prev, &cur_id, sig, doc_key);
+            }
+            if let Some(parent) = crate::graph::build::nearest_ancestor(&seen, &loc) {
+                let _ = crate::graph::build::link_parent_c(conn, &cur_id, &parent, sig, doc_key);
+            }
+            seen.insert(loc, cur_id.clone());
+            prev_sec = Some(cur_id);
+        }
+        Ok(())
+    });
+
     for t in file_links {
         links.push((doc_key.to_string(), t));
     }
@@ -3085,6 +3233,268 @@ pub fn index_one_file_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<Fil
 /// SECONDARY root reindexes from that root's disk, not `roots[0]`. State (index/graph/manifest)
 /// lives under `state_base`, exactly like `index_dir_at`. Used by `kb index --file` and the MCP
 /// `read`/`index` tools' lazy single-file reindex.
+/// Is a stat/read failure for `abs` CONFIRMED absence — the one case a batch may turn into a delete?
+///
+/// An allowlist, like `is_corpus_relative_key`, and for the same reason: written the other way round
+/// (transient is held, everything else deletes) the SAFE case has to be enumerated, and anything the
+/// enumeration misses removes documents from the index. A query now submits `Documents` jobs for
+/// whatever looks stale, so an unclassified error there is a query deleting data.
+///
+/// Two conditions, both required:
+/// * the error chain carries `io::ErrorKind::NotFound` — not merely "unreadable";
+/// * the document's ROOT is readable and not suspiciously empty. `scan_delta_at` already holds a
+///   root back on both of those (an unreadable root, and a previously-populated root whose walk
+///   came back empty); without the same check here, an unmounted share answers `NotFound` for every
+///   document under it and a single search would delete the whole corpus from the index.
+fn absence_is_confirmed(
+    roots: &[crate::root::Root],
+    key: &str,
+    abs: &Path,
+    e: &anyhow::Error,
+) -> bool {
+    let not_found = e
+        .chain()
+        .any(|c| matches!(c.downcast_ref::<std::io::Error>(), Some(io) if io.kind() == std::io::ErrorKind::NotFound));
+    if !not_found {
+        return false;
+    }
+    if !root_for_key(roots, key).is_some_and(root_still_holds_content) {
+        return false;
+    }
+    // The ROOT being healthy is not enough. A junction or a DFS link partway down can point at an
+    // unavailable share while the root above it reads fine, and Windows maps `ERROR_BAD_NETPATH` to
+    // `NotFound` — so every document beneath it would answer "absent" and one search would delete
+    // the whole subtree from the index. The document's own parent has to be readable as well.
+    abs.parent().is_some_and(|d| std::fs::read_dir(d).is_ok())
+}
+
+/// The root a document key resolves against — the SAME selection [`doc_file_in`] makes, by label.
+///
+/// Not a path-prefix search: with nested roots (`C:\x` and `C:\x\y`) a prefix match returns
+/// whichever comes first, which may be a different root than the one the path was built from, and
+/// then a readability check would consult the wrong directory.
+fn root_for_key<'a>(roots: &'a [crate::root::Root], key: &str) -> Option<&'a crate::root::Root> {
+    if roots.len() == 1 && roots[0].label.is_empty() {
+        return roots.first();
+    }
+    let label = key.split_once('/').map(|(l, _)| l)?;
+    // NO fallback to `roots[0]`. `doc_file_in` has one, and its own comment promises that fallback
+    // is never a corpus write path — but it IS the path a stat takes, so a key whose label matches
+    // no root resolves under the first root, stats `NotFound` there, and would be confirmed absent.
+    // A root dropped or relabelled in config would then have its documents deleted by one search.
+    // Unresolvable means no opinion, which means no deletion.
+    roots.iter().find(|r| r.label == label)
+}
+
+/// Does `root` still hold something a corpus walk would see?
+///
+/// `.glossa` does not count, and that exclusion is the whole point: in the co-located default the
+/// state directory lives INSIDE the single root, so "the directory has at least one entry" is true
+/// of an emptied corpus too — and the guard it was meant to be would never fire. A share that mounts
+/// empty, or a corpus directory whose contents vanished, must hold its documents rather than have a
+/// single search delete every one of them.
+fn root_still_holds_content(root: &crate::root::Root) -> bool {
+    match std::fs::read_dir(&root.path) {
+        Ok(entries) => entries
+            .flatten()
+            .any(|e| e.file_name() != std::ffi::OsStr::new(".glossa")),
+        // Unreadable: no opinion, so no deletion.
+        Err(_) => false,
+    }
+}
+
+/// What a batch did to each document it was given.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BatchOutcome {
+    /// Reindexed from disk, in the order they were extracted (ascending size).
+    pub indexed: Vec<String>,
+    /// Absent from disk, so dropped from the index and the manifest.
+    pub removed: Vec<String>,
+    /// Not this batch's to touch: outside every root, or a notebook note.
+    pub refused: Vec<String>,
+    /// How many times THIS call saved the manifest. The one-save contract is otherwise
+    /// unobservable — a loop over `index_one_file_locked_at` leaves every other assertion green
+    /// while paying N saves. It lives here rather than in a process-global counter because tests
+    /// run in parallel and a global one reads every sibling test's saves too.
+    #[cfg(test)]
+    pub manifest_saves: usize,
+    /// Present in the manifest but NOT confirmed absent (see [`absence_is_confirmed`]) — carried
+    /// forward untouched, neither reindexed nor removed. On a network share a blip is ordinary, and
+    /// treating one as a deletion would let a SEARCH remove documents from the index.
+    pub held: Vec<String>,
+}
+
+/// Is `key` shaped like a document key — a plain relative path that cannot escape a corpus root?
+///
+/// [`doc_file_in`] resolves a key with `root.join(key)`, and `Path::join` REPLACES the base when the
+/// argument is absolute. A key reaching us from a tool argument is attacker-controlled, so without
+/// this guard `C:\Windows\win.ini` or `/etc/shadow` would be joined to nothing and statted as-is —
+/// an existence oracle for the whole filesystem. On Windows a UNC key (`\\host\share\x`) is worse
+/// than an oracle: merely statting it opens an SMB connection to `host`, which hands that host an
+/// NTLM handshake.
+///
+/// Keeping only `Component::Normal` rejects all of it at once — absolute paths (`RootDir`), drive
+/// and UNC prefixes (`Prefix`), and `..` (`ParentDir`) — and that is exactly the shape a real doc
+/// key has. An empty key has no components at all, so it is rejected explicitly.
+pub(crate) fn is_corpus_relative_key(key: &str) -> bool {
+    let p = Path::new(key);
+    !key.is_empty()
+        && !p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Resolve `key` to the corpus file it names, or `None` when it names anything outside the corpus.
+///
+/// The shape check above is necessary but NOT sufficient, because it validates a different string
+/// from the one that gets joined. [`doc_file_in`] splits a labelled key at its first `/` and joins
+/// only the remainder, so `lab/C:/Windows/win.ini` passes as a whole — a drive letter is a `Prefix`
+/// only at the START of a path, and mid-path it is an ordinary component — while its remainder
+/// `C:/Windows/win.ini` is drive-absolute and replaces the root. `lab//etc/passwd` is the same
+/// trick without a drive: `components()` collapses the doubled separator, so the whole key looks
+/// plain, and the remainder `/etc/passwd` is rooted.
+///
+/// Checking the RESOLVED path against the roots closes that gap, because it tests what was
+/// actually consumed rather than what was inspected. `starts_with` is lexical, which is exactly
+/// right here: the shape check has already removed `..`, so no surviving key can climb back out,
+/// and nothing has to exist on disk for the test to be sound.
+pub(crate) fn resolved_corpus_file(idx: &DocIndex, key: &str) -> Option<PathBuf> {
+    if !is_corpus_relative_key(key) {
+        return None;
+    }
+    let f = doc_file_in(&idx.roots, key);
+    idx.roots
+        .iter()
+        .any(|r| f.starts_with(&r.path))
+        .then_some(f)
+}
+
+/// Order `index_documents_locked_at` extracted in, for `a_batch_extracts_in_ascending_file_size`.
+/// A test-only sink rather than a parameter: the ordering is an internal decision and no caller
+/// should be able to observe or override it.
+#[cfg(test)]
+pub(crate) static BATCH_ORDER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Reindex a SET of corpus documents as one unit, assuming the caller already holds `index.lock`.
+///
+/// One writer, one commit, one manifest save for the whole set — the difference between this and a
+/// loop over [`index_one_file_locked_at`], which pays all three per document (roughly 76 MB of work
+/// to record one edited file at 100k documents, measured 2026-12-22).
+///
+/// - **Absent is a DELETE, not an error.** The commonest stale hit is a rename or a deletion, so
+///   `stat` fails; such a document is dropped from the index and the manifest, and never fails the
+///   batch around it.
+/// - **A `rel` outside every root, or naming a notebook note, is REFUSED.** `rel` arrives here from
+///   the agent-facing `index` tool and from `lazy_reindex_if_changed`, so this is a trust boundary.
+///   Notes share this index and its `path` field, so a note reaching a document batch would be
+///   removed by the absent-is-a-DELETE rule — the guard sits here rather than at each of the eight
+///   callers.
+/// - **Extraction runs smallest-first.** Per-file extraction is linear in size, so with one large
+///   document among several an arbitrary order can spend a whole search budget on it and refresh
+///   nothing.
+pub fn index_documents_locked_at(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    rels: &[String],
+) -> anyhow::Result<BatchOutcome> {
+    let mut out = BatchOutcome::default();
+    if rels.is_empty() {
+        return Ok(out);
+    }
+    let manifest_notes = Manifest::load(state_base).notes;
+    let idx = DocIndex::open_or_create_at(roots, state_base)?;
+
+    // Partition before opening a writer, so a batch of nothing but refusals costs no commit.
+    let mut todo: Vec<(String, Option<u64>)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for rel in rels {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        // `resolved_corpus_file` validates what is actually JOINED, not just the key's shape: a
+        // labelled key's remainder is what reaches `root.join`, and `docs/C:/Windows/system.ini`
+        // looks plain as a whole while its remainder replaces the root entirely.
+        let Some(abs) =
+            resolved_corpus_file(&idx, rel).filter(|_| !manifest_notes.contains_key(rel))
+        else {
+            out.refused.push(rel.clone());
+            continue;
+        };
+        // Classify at the FIRST stat. A transient failure is held here, so `index_file_into` is
+        // never attempted for it — and a document that fails this probe is not stat'd twice.
+        match file_sig(&abs) {
+            Ok(sig) => todo.push((rel.clone(), Some(sig.size))),
+            // `None` marks it for deletion; anything short of CONFIRMED absence is held instead.
+            Err(e) if absence_is_confirmed(roots, rel, &abs, &e) => todo.push((rel.clone(), None)),
+            Err(_) => out.held.push(rel.clone()),
+        }
+    }
+    if todo.is_empty() {
+        return Ok(out);
+    }
+    // Ascending size; absent files (no signature) last — they are a `delete_term` and cost nothing.
+    todo.sort_by_key(|(rel, size)| (size.is_none(), *size, rel.clone()));
+
+    let graph = crate::graph::store::GraphStore::open(state_base)?;
+    let mut writer = with_writer_retry(|| idx.index.writer(50_000_000))?;
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut sigs: Vec<(String, FileSig)> = Vec::new();
+    for (rel, _) in &todo {
+        let abs = idx.doc_file(rel);
+        #[cfg(test)]
+        BATCH_ORDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(rel.clone());
+        match index_file_into(&idx, &graph, &writer, rel, &abs, &mut links) {
+            Ok(Some(sig)) => {
+                sigs.push((rel.clone(), sig));
+                out.indexed.push(rel.clone());
+            }
+            Ok(None) => {
+                writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
+                out.removed.push(rel.clone());
+            }
+            // Anything short of CONFIRMED absence is HELD, never deleted. On a network share a
+            // blip is ordinary — the measured environment for this product — and since a search now
+            // submits `Documents` jobs for whatever looks stale, an unclassified error here would be
+            // a QUERY removing documents from the index, the one direction with no recovery.
+            // `scan_delta_at` carries such a document forward too; so does this, and the next pass
+            // re-stats it.
+            Err(e) if absence_is_confirmed(roots, rel, &idx.doc_file(rel), &e) => {
+                writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
+                out.removed.push(rel.clone());
+            }
+            Err(_) => out.held.push(rel.clone()),
+        }
+    }
+
+    // Nothing to record: every document was held. Committing anyway would write an empty tantivy
+    // commit AND re-save the manifest, and the manifest's mtime is both the cache gate and the
+    // peer-commit signal — so a single unreadable document in a search pool would turn read traffic
+    // into write traffic, three times per query, and invalidate the cache each round.
+    if sigs.is_empty() && out.removed.is_empty() {
+        return Ok(out);
+    }
+    let mut manifest = Manifest::load(state_base);
+    for (rel, sig) in &sigs {
+        manifest.files.insert(rel.clone(), *sig);
+    }
+    for rel in &out.removed {
+        manifest.files.remove(rel);
+    }
+    // `out.held` is deliberately absent from both loops: a transiently unreadable document keeps
+    // the signature it had, so the next pass still sees it as needing a look.
+    let _ = resolve_reference_links(&idx.roots, &graph, &manifest.files, &links);
+    with_writer_retry(|| writer.commit())?;
+    manifest.save(state_base)?;
+    #[cfg(test)]
+    {
+        out.manifest_saves += 1;
+    }
+    Ok(out)
+}
+
 pub fn index_one_file_locked_at(
     roots: &[crate::root::Root],
     state_base: &Path,
@@ -3995,6 +4405,42 @@ pub enum PassOutcome {
 ///
 /// The flattening delegate below is kept for the callers that only ever ask "what moved"; anything
 /// that has to decide whether to retry must use this one.
+/// The body of a freshness pass, with `index.lock` ALREADY HELD by the caller.
+///
+/// Split out of [`freshen_blocking_reporting_at`] so `index::Worker` can run a pass under the lock
+/// it holds for the whole job. Calling the lock-taking form from in there would ask `fs4` for a lock
+/// this process already owns and get `Contended` back from itself.
+///
+/// `cur` is the directory map the caller observed BEFORE taking the lock — the walk is deliberately
+/// outside, so a cancellation there costs only the walk.
+pub(crate) fn freshen_pass_locked_at(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    cur: &BTreeMap<String, u128>,
+    discovery_deadline: std::time::Instant,
+    cancel: CancelCheck<'_>,
+) -> anyhow::Result<IndexStats> {
+    // Compute the dir-map diff against the last-indexed state and reindex only the changed/added/
+    // removed corpus dirs (scoped, sublinear pass). On first run / migration `stored` is empty, so
+    // every dir is `added` and the scoped pass reindexes everything — equivalent to a full pass,
+    // self-healing.
+    let stored = read_dirsig(state_base).unwrap_or_default();
+    let (changed, added, removed) = diff_corpus_dirs(&stored, cur);
+    let notes_touched = notes_submap_changed(&stored, cur);
+    reindex_dirs_at_locked(
+        roots,
+        state_base,
+        cur,
+        &changed,
+        &added,
+        &removed,
+        notes_touched,
+        Some(discovery_deadline),
+        read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
+        cancel,
+    )
+}
+
 pub fn freshen_blocking_reporting_at(
     roots: &[crate::root::Root],
     state_base: &Path,
@@ -4017,26 +4463,8 @@ pub fn freshen_blocking_reporting_at(
     let lock_deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(_guard) = crate::index::lock::try_index_lock(state_base) {
-            // We own the lock: compute the dir-map diff against the last-indexed state and
-            // reindex only the changed/added/removed corpus dirs (scoped, sublinear pass).
-            // On first run / migration `stored` is empty, so every dir is `added` and the
-            // scoped pass reindexes everything -- equivalent to a full pass, self-healing.
-            let stored = read_dirsig(state_base).unwrap_or_default();
-            let (changed, added, removed) = diff_corpus_dirs(&stored, &cur);
-            let notes_touched = notes_submap_changed(&stored, &cur);
-            return reindex_dirs_at_locked(
-                roots,
-                state_base,
-                &cur,
-                &changed,
-                &added,
-                &removed,
-                notes_touched,
-                Some(deadline),
-                read_retries().min(1), // 0-1 retry on the latency-bounded freshen path (D1 retry split)
-                cancel,
-            )
-            .map(PassOutcome::Ran);
+            return freshen_pass_locked_at(roots, state_base, &cur, deadline, cancel)
+                .map(PassOutcome::Ran);
         }
         // Another process is indexing. If it already reached our observed state, we are fresh.
         if read_dirsig(state_base).as_ref() == Some(&cur) {
@@ -4081,6 +4509,560 @@ pub fn freshen_blocking_at_with_budget(
 mod incremental_tests {
     use super::*;
     use std::fs;
+
+    /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
+    fn one_root(dir: &std::path::Path) -> Vec<crate::root::Root> {
+        vec![crate::root::Root {
+            label: String::new(),
+            path: dir.to_path_buf(),
+        }]
+    }
+
+    /// A corpus of `(name, approximate byte size)` documents, indexed so a batch has prior state to
+    /// replace.
+    fn batch_corpus(dir: &std::path::Path, docs: &[(&str, usize)]) {
+        for (name, size) in docs {
+            let body = format!(
+                "# {name}\n\n{}\n",
+                "alpha beta gamma ".repeat(size / 17 + 1)
+            );
+            fs::write(dir.join(name), body).unwrap();
+        }
+        index_dir(dir, true).unwrap();
+    }
+
+    fn searchable(dir: &std::path::Path, needle: &str, rel: &str) -> bool {
+        let idx = DocIndex::open_or_create(dir).unwrap();
+        idx.search(needle, 50)
+            .unwrap()
+            .iter()
+            .any(|h| h.path == rel)
+    }
+
+    /// A batch is ONE commit and ONE manifest save. A loop over `index_one_file_locked_at` pays a
+    /// writer, a commit and a full manifest rewrite per document; at 100k documents that is roughly
+    /// 76 MB of work to record one edited file (measured 2026-12-22), and it leaves every other
+    /// assertion about a batch green. The save COUNT is the whole point of this test.
+    #[test]
+    fn a_document_batch_commits_once_for_the_whole_set() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100), ("c.md", 100)]);
+        for n in ["a.md", "b.md", "c.md"] {
+            fs::write(dir.path().join(n), format!("# {n}\n\ndelta epsilon\n")).unwrap();
+        }
+        let rels: Vec<String> = ["a.md", "b.md", "c.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let out = index_documents_locked_at(&one_root(dir.path()), dir.path(), &rels).unwrap();
+
+        let mut indexed = out.indexed.clone();
+        indexed.sort();
+        assert_eq!(indexed, vec!["a.md", "b.md", "c.md"], "all three indexed");
+        assert_eq!(
+            out.manifest_saves, 1,
+            "one manifest save for the whole batch, not one per document"
+        );
+        for n in ["a.md", "b.md", "c.md"] {
+            assert!(
+                searchable(dir.path(), "delta", n),
+                "{n} carries its new text"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_indexes_a_duplicate_rel_once_and_an_empty_batch_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+
+        let dup = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "a.md".to_string()],
+        )
+        .unwrap();
+        assert_eq!(dup.indexed, vec!["a.md"], "a duplicate rel is indexed once");
+
+        let empty = index_documents_locked_at(&one_root(dir.path()), dir.path(), &[]).unwrap();
+        assert_eq!(
+            empty.manifest_saves, 0,
+            "an empty batch writes no manifest, opens no writer and commits nothing"
+        );
+        assert!(
+            empty.indexed.is_empty() && empty.removed.is_empty() && empty.refused.is_empty(),
+            "an empty batch reports nothing: {empty:?}"
+        );
+    }
+
+    /// The commonest stale hit is a rename or a deletion, so `stat` fails. Absent is a DELETE, and
+    /// one absent file never fails the batch around it.
+    #[test]
+    fn an_absent_file_in_a_batch_is_removed_and_does_not_fail_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100)]);
+        fs::remove_file(dir.path().join("b.md")).unwrap();
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(out.indexed, vec!["a.md"], "the present file is indexed");
+        assert_eq!(
+            out.removed,
+            vec!["b.md"],
+            "the absent one is removed, not an error"
+        );
+        assert!(
+            searchable(dir.path(), "alpha", "a.md"),
+            "its neighbour survives"
+        );
+        assert!(
+            !searchable(dir.path(), "alpha", "b.md"),
+            "the absent one is gone from the index"
+        );
+        assert!(
+            !crate::index::manifest::Manifest::load(dir.path())
+                .files
+                .contains_key("b.md"),
+            "and gone from the manifest"
+        );
+    }
+
+    /// A TRANSIENT stat failure must not delete. This is the network-share case, which is the
+    /// measured target environment: a blip is ordinary there, and since a SEARCH now submits
+    /// `Documents` jobs for whatever looks stale, treating a blip as a deletion would let a query
+    /// The co-located default is the case the FIRST version of this guard missed: `state_base`
+    /// equals the single root, so `.glossa` sits inside the corpus and "the root has at least one
+    /// entry" stays true of a corpus whose documents have all gone. The guard has to ignore
+    /// `.glossa`, or it never fires in the configuration almost everyone runs.
+    #[test]
+    fn an_emptied_co_located_corpus_holds_its_documents_instead_of_deleting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100)]);
+        // The documents are gone but `.glossa` remains, exactly as an emptied share would look.
+        for n in ["a.md", "b.md"] {
+            fs::remove_file(dir.path().join(n)).unwrap();
+        }
+        assert!(
+            dir.path().join(".glossa").is_dir(),
+            "sanity: the state dir is inside the root, which is what makes this the hard case"
+        );
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        let mut held = out.held.clone();
+        held.sort();
+        assert_eq!(held, vec!["a.md", "b.md"], "both held: {out:?}");
+        assert!(out.removed.is_empty(), "nothing deleted: {out:?}");
+    }
+
+    /// remove documents from the index — the one direction with no recovery. `scan_delta_at`
+    /// The case that would have cost a whole corpus: an unmounted share answers `NotFound` for
+    /// every document under it, and a single search submits them all as a `Documents` job. Without
+    /// the root check, that one query empties the index. `scan_delta_at` holds a root back on
+    /// exactly this; so does the batch.
+    #[test]
+    fn an_unreadable_root_holds_every_document_instead_of_deleting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        std::fs::create_dir_all(&root).unwrap();
+        for n in ["a.md", "b.md"] {
+            fs::write(
+                root.join(n),
+                format!(
+                    "# {n}
+
+alpha beta
+"
+                ),
+            )
+            .unwrap();
+        }
+        let roots = vec![crate::root::Root {
+            label: String::new(),
+            path: root.clone(),
+        }];
+        index_dir_at(&roots, dir.path(), true).unwrap();
+
+        // Stand in for an unmounted share: the root is gone, so every document under it reads as
+        // NotFound — and the root itself is unreadable, which is the signal that distinguishes this
+        // from two genuine deletions.
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let out = index_documents_locked_at(
+            &roots,
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        let mut held = out.held.clone();
+        held.sort();
+        assert_eq!(held, vec!["a.md", "b.md"], "both held: {out:?}");
+        assert!(
+            out.removed.is_empty(),
+            "an unavailable root removes NOTHING: {out:?}"
+        );
+        let m = crate::index::manifest::Manifest::load(dir.path());
+        assert!(
+            m.files.contains_key("a.md") && m.files.contains_key("b.md"),
+            "and both keep their manifest signatures"
+        );
+    }
+
+    /// already carries such a document forward; so does this.
+    #[test]
+    fn a_transient_stat_failure_holds_the_document_instead_of_deleting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100)]);
+        let abs = dir.path().join("b.md");
+        read_fault::arm_stat(&abs, 1, std::io::ErrorKind::TimedOut, None);
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.held,
+            vec!["b.md"],
+            "the blip is held, not a delete: {out:?}"
+        );
+        assert!(out.removed.is_empty(), "nothing was removed: {out:?}");
+        assert!(
+            searchable(dir.path(), "alpha", "b.md"),
+            "it is still in the index"
+        );
+        assert!(
+            crate::index::manifest::Manifest::load(dir.path())
+                .files
+                .contains_key("b.md"),
+            "and still in the manifest, so the next pass re-stats it"
+        );
+    }
+
+    /// `rel` reaches this function from the agent-facing `index` tool and from
+    /// `lazy_reindex_if_changed`, so it is a trust boundary. Notes share this index and its `path`
+    /// field, so a note reaching a DOCUMENT batch would be deleted by the absent-is-a-DELETE rule
+    /// above — the guard belongs here, at the primitive, not at each of the eight callers.
+    #[test]
+    fn a_batch_refuses_a_rel_that_escapes_the_corpus_or_names_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        let outside = dir.path().parent().unwrap().join("outside-the-corpus.md");
+        fs::write(&outside, "# Outside\n\nalpha\n").unwrap();
+
+        fs::create_dir_all(dir.path().join(".glossa").join("notes")).unwrap();
+        fs::write(
+            dir.path().join(".glossa").join("notes").join("n1.md"),
+            "a note mentioning gamma\n",
+        )
+        .unwrap();
+        reindex_note_locked(dir.path(), "n1.md").unwrap();
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &[
+                "../outside-the-corpus.md".to_string(),
+                "n1.md".to_string(),
+                "a.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let mut refused = out.refused.clone();
+        refused.sort();
+        assert_eq!(
+            refused,
+            vec!["../outside-the-corpus.md", "n1.md"],
+            "the escaping path and the note are refused: {out:?}"
+        );
+        assert_eq!(
+            out.indexed,
+            vec!["a.md"],
+            "the legitimate document still runs"
+        );
+        assert!(out.removed.is_empty(), "nothing was deleted: {out:?}");
+        assert!(
+            searchable(dir.path(), "gamma", "n1.md"),
+            "the note is still in the index"
+        );
+        assert!(
+            outside.exists(),
+            "the file outside the corpus was not touched"
+        );
+    }
+
+    /// A denylist here is wrong on Windows, which is this project's primary platform. `C:x.md` is
+    /// drive-RELATIVE: it carries a `Prefix` but no `RootDir`, so `is_absolute()` is false and it
+    /// has no `..` — yet `Path::join` discards the base when the joined path has a prefix, so
+    /// `notes_dir.join("C:x.md")` is `C:x.md`. `\x.md` escapes the same way (a `RootDir` with no
+    /// prefix is not absolute on Windows either, and joining it yields the base's drive root).
+    /// Every legitimate key is a chain of plain components, so the test is an allowlist.
+    #[test]
+    fn a_document_key_must_be_plain_components_all_the_way_down() {
+        for ok in ["a.md", "sub/dir/a.md", "a b/c.md"] {
+            assert!(is_corpus_relative_key(ok), "{ok} is a legitimate key");
+        }
+        let mut bad = vec!["", "../a.md", "sub/../../a.md", "/a.md"];
+        // A drive prefix is a `Prefix` component on Windows and an ordinary name on Unix, so these
+        // two are only rejectable where they are dangerous.
+        if cfg!(windows) {
+            bad.extend(["C:x.md", "C:/Windows/system.ini"]);
+        }
+        for bad in bad {
+            assert!(
+                !is_corpus_relative_key(bad),
+                "{bad} must not be accepted as a key under a root"
+            );
+        }
+    }
+
+    /// The shape check alone validates a DIFFERENT string from the one that gets joined.
+    /// `doc_file_in` splits a labelled key at its first `/` and joins only the remainder, so
+    /// `docs/C:/Windows/system.ini` passes as a whole — a drive letter is a `Prefix` only at the
+    /// start of a path and an ordinary component mid-path — while its remainder replaces the root.
+    /// `docs//etc/passwd` is the same trick without a drive, since `components()` collapses the
+    /// doubled separator. The batch must therefore validate the RESOLVED path, the way
+    /// `tools::resolved_corpus_file` already does.
+    #[test]
+    fn a_batch_refuses_a_labelled_key_whose_remainder_escapes_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("a.md"), "# A\n\nalpha beta\n").unwrap();
+        let roots = vec![
+            crate::root::Root {
+                label: "docs".into(),
+                path: docs.clone(),
+            },
+            crate::root::Root {
+                label: "other".into(),
+                path: dir.path().join("other"),
+            },
+        ];
+        fs::create_dir_all(dir.path().join("other")).unwrap();
+        index_dir_at(&roots, dir.path(), true).unwrap();
+
+        let out = index_documents_locked_at(
+            &roots,
+            dir.path(),
+            &[
+                "docs//etc/passwd".to_string(),
+                "docs/../../escape.md".to_string(),
+                "docs/a.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let mut refused = out.refused.clone();
+        refused.sort();
+        assert_eq!(
+            refused,
+            vec!["docs/../../escape.md", "docs//etc/passwd"],
+            "every key whose RESOLVED path leaves its root is refused: {out:?}"
+        );
+        assert_eq!(
+            out.indexed,
+            vec!["docs/a.md"],
+            "the real labelled document still runs"
+        );
+        assert!(out.removed.is_empty(), "nothing was deleted: {out:?}");
+    }
+
+    /// A document's graph rebuild is now one transaction, and the document's outgoing `REFERENCES`
+    /// are deliberately NOT inside it: the pass resolves every document's links at its end, against
+    /// the complete post-pass file set (`next.files`), because a link to a document indexed later in
+    /// the same pass cannot resolve against a half-built set. This pins the pairing — the
+    /// transactional delete drops the old REFERENCES, the end-of-pass resolve writes only the ones
+    /// the files still carry — so a link removed from a document does not survive a reindex.
+    #[cfg(feature = "graph")]
+    #[test]
+    fn a_reference_deleted_from_a_document_does_not_survive_a_freshness_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("b.md"), "# B\n\ntarget document\n").unwrap();
+        fs::write(dir.path().join("a.md"), "# A\n\nsee [B](b.md) for more\n").unwrap();
+        index_dir(dir.path(), true).unwrap();
+
+        let refs_from_a = |label: &str| -> usize {
+            let g = crate::graph::store::GraphStore::open(dir.path()).unwrap();
+            let n = g
+                .all_edges()
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.edge_type == "REFERENCES" && e.from == "a.md")
+                .count();
+            eprintln!("{label}: {n} REFERENCES from a.md");
+            n
+        };
+        assert_eq!(refs_from_a("before"), 1, "sanity: the link was resolved");
+
+        fs::write(dir.path().join("a.md"), "# A\n\nno link any more\n").unwrap();
+        index_dir(dir.path(), true).unwrap();
+
+        assert_eq!(
+            refs_from_a("after"),
+            0,
+            "the edge for a deleted link is gone — nothing else removes a REFERENCES edge, so a \
+             delete that leaked here would leak permanently"
+        );
+    }
+
+    /// Write a note under `.glossa/notes` and index it the single-note way.
+    fn seed_note(dir: &std::path::Path, rel: &str, body: &str) {
+        fs::create_dir_all(dir.join(".glossa").join("notes")).unwrap();
+        fs::write(dir.join(".glossa").join("notes").join(rel), body).unwrap();
+        reindex_note_locked(dir, rel).unwrap();
+    }
+
+    #[test]
+    fn a_note_batch_commits_once_and_records_every_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        fs::create_dir_all(dir.path().join(".glossa").join("notes")).unwrap();
+        for (rel, body) in [
+            ("n1.md", "note one about zeta\n"),
+            ("n2.md", "note two about zeta\n"),
+        ] {
+            fs::write(dir.path().join(".glossa").join("notes").join(rel), body).unwrap();
+        }
+
+        let out = reindex_notes_locked_at(dir.path(), &["n1.md".to_string(), "n2.md".to_string()])
+            .unwrap();
+        assert_eq!(out.manifest_saves, 1, "one manifest save for the whole set");
+
+        let mut indexed = out.indexed.clone();
+        indexed.sort();
+        assert_eq!(indexed, vec!["n1.md", "n2.md"], "both notes indexed");
+        let m = crate::index::manifest::Manifest::load(dir.path());
+        for rel in ["n1.md", "n2.md"] {
+            assert!(m.notes.contains_key(rel), "{rel} has a recorded signature");
+            assert!(searchable(dir.path(), "zeta", rel), "{rel} is searchable");
+        }
+    }
+
+    /// Removal is NEW behaviour: `reindex_note_locked` returns `Ok(None)` for an absent note and
+    /// never deletes, so a note deleted from disk stayed in the index until a full pass.
+    #[test]
+    fn an_absent_note_in_a_batch_is_removed_from_the_index_and_from_manifest_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        seed_note(dir.path(), "n1.md", "note one about zeta\n");
+        seed_note(dir.path(), "n2.md", "note two about zeta\n");
+        fs::remove_file(dir.path().join(".glossa").join("notes").join("n2.md")).unwrap();
+
+        let out = reindex_notes_locked_at(dir.path(), &["n1.md".to_string(), "n2.md".to_string()])
+            .unwrap();
+
+        assert_eq!(out.indexed, vec!["n1.md"], "the present note is reindexed");
+        assert_eq!(out.removed, vec!["n2.md"], "the absent one is removed");
+        assert!(
+            searchable(dir.path(), "zeta", "n1.md"),
+            "its neighbour survives"
+        );
+        assert!(
+            !searchable(dir.path(), "zeta", "n2.md"),
+            "the absent note is gone from the index"
+        );
+        assert!(
+            !crate::index::manifest::Manifest::load(dir.path())
+                .notes
+                .contains_key("n2.md"),
+            "and gone from manifest.notes"
+        );
+    }
+
+    /// The mirror of the document batch's guard: notes and documents share this index and its
+    /// `path` field, so neither batch may reach into the other's namespace.
+    #[test]
+    fn a_note_batch_refuses_a_rel_that_names_a_corpus_document() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100)]);
+        seed_note(dir.path(), "n1.md", "note one about zeta\n");
+
+        let out = reindex_notes_locked_at(
+            dir.path(),
+            &[
+                "a.md".to_string(),
+                "../escape.md".to_string(),
+                "n1.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let mut refused = out.refused.clone();
+        refused.sort();
+        assert_eq!(
+            refused,
+            vec!["../escape.md", "a.md"],
+            "the corpus document and the escaping path are refused: {out:?}"
+        );
+        assert_eq!(out.indexed, vec!["n1.md"], "the real note still runs");
+        assert!(
+            searchable(dir.path(), "alpha", "a.md"),
+            "the corpus document is untouched"
+        );
+    }
+
+    /// Per-file extraction is linear in size (380 ms at 1 MiB, 8.4 s at 16 MiB, measured
+    /// 2026-11-10). With one large document among several, an arbitrary order can spend a whole
+    /// search budget on it and refresh NOTHING; ascending order refreshes the rest and leaves the
+    /// large one to finish just after the deadline. Same work, same commit, a different number of
+    /// hits saved.
+    #[test]
+    fn a_batch_extracts_in_ascending_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(
+            dir.path(),
+            &[("big.md", 64000), ("small.md", 1000), ("mid.md", 8000)],
+        );
+
+        BATCH_ORDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &[
+                "big.md".to_string(),
+                "small.md".to_string(),
+                "mid.md".to_string(),
+            ],
+        )
+        .unwrap();
+
+        // Filtered to this test's own documents. `BATCH_ORDER` is process-global and tests run in
+        // parallel, so a sibling batch's documents land in it between the `clear` above and this
+        // read. The property under test is the order of THESE three, not that nothing else ran.
+        let mine = ["small.md", "mid.md", "big.md"];
+        let seen: Vec<String> = BATCH_ORDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            // `String::as_str` by its full path: `tantivy::schema::Value` is in scope in this file
+            // and its own `as_str` (returning `Option<&str>`) wins plain method resolution here.
+            .filter(|r| mine.contains(&String::as_str(r)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            seen, mine,
+            "extraction runs smallest-first regardless of the order asked for"
+        );
+    }
 
     #[test]
     fn index_dir_writes_dirsig_matching_current_tree() {

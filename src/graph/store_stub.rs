@@ -95,6 +95,11 @@ pub enum ResolveKind {
 
 /// Holds only the `.glossa` path, computed (never created) so [`GraphStore::gdir`] keeps working
 /// for callers that locate the sibling `ontology.toml` from it (`ppr::sim_weight`/`spine_weight`,
+/// Stands in for `rusqlite::Connection`, which does not exist in a build without the `graph`
+/// feature. The `_c` write forms in `graph::build` are written against it so ONE body serves both
+/// builds.
+pub type Connection = ();
+
 /// `ppr::bridge_mode`) — the one piece of state this build still needs, despite having no store.
 pub struct GraphStore {
     gdir: std::path::PathBuf,
@@ -132,6 +137,43 @@ impl GraphStore {
 
     pub fn put_node(&self, _node: &Node) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// `graph::build`'s writes exist in a `_c` form over a borrowed connection, so a document's
+    /// rebuild can run inside one transaction (`GraphStore::conn` guards a NON-reentrant mutex in
+    /// the real store, so a function taking `&GraphStore` cannot be called from inside one). With
+    /// the feature off there is no connection and nothing to guard, so [`Connection`] is the unit
+    /// type and these answer the emptiest value their return type allows, like every other stub.
+    pub(crate) fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        f(&())
+    }
+
+    pub(crate) fn put_node_c(_c: &Connection, _node: &Node) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn put_edge_c(_c: &Connection, _edge: &Edge) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn delete_auto_by_source_c(
+        _c: &Connection,
+        _source_path: &str,
+    ) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
+    pub fn rebuild_document_in_txn(
+        &self,
+        doc_key: &str,
+        build: impl FnOnce(&Connection) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        // Mirrors the real one: delete the document's auto rows, then rebuild them. Both are no-ops
+        // here, but calling the delete keeps the stub's SHAPE the same as the store it stands in
+        // for — and it is what makes `delete_auto_by_source_c` reachable in this build rather than
+        // dead code the no-server clippy gate rejects.
+        Self::delete_auto_by_source_c(&(), doc_key)?;
+        build(&())
     }
 
     pub fn get_node(&self, _id: &str) -> anyhow::Result<Option<Node>> {

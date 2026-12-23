@@ -95,49 +95,14 @@ fn token_overlap_hints(idx: &DocIndex, base: &str) -> Vec<String> {
     scored.into_iter().take(3).map(|(_, p)| p).collect()
 }
 
-/// Is `key` shaped like a document key — a plain relative path that cannot escape a corpus root?
-///
-/// `doc_file_in` resolves a key with `root.join(key)`, and `Path::join` REPLACES the base when the
-/// argument is absolute. A key reaching us from a tool argument is attacker-controlled, so without
-/// this guard `C:\Windows\win.ini` or `/etc/shadow` would be joined to nothing and statted as-is —
-/// an existence oracle for the whole filesystem. On Windows a UNC key (`\\host\share\x`) is worse
-/// than an oracle: merely statting it opens an SMB connection to `host`, which hands that host an
-/// NTLM handshake.
-///
-/// Keeping only `Component::Normal` rejects all of it at once — absolute paths (`RootDir`), drive
-/// and UNC prefixes (`Prefix`), and `..` (`ParentDir`) — and that is exactly the shape a real doc
-/// key has. Callers that fail this check fall back to the path-agnostic message.
-fn is_corpus_relative_key(key: &str) -> bool {
-    let p = std::path::Path::new(key);
-    !p.is_absolute()
-        && p.components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-}
-
-/// Resolve `key` to the corpus file it names, or `None` when it names anything outside the corpus.
-///
-/// The shape check above is necessary but NOT sufficient, because it validates a different string
-/// from the one that gets joined. `doc_file_in` splits a labelled key at its first `/` and joins
-/// only the remainder, so `lab/C:/Windows/win.ini` passes as a whole — a drive letter is a `Prefix`
-/// only at the START of a path, and mid-path it is an ordinary component — while its remainder
-/// `C:/Windows/win.ini` is drive-absolute and replaces the root. `lab//etc/passwd` is the same
-/// trick without a drive: `components()` collapses the doubled separator, so the whole key looks
-/// plain, and the remainder `/etc/passwd` is rooted.
-///
-/// Checking the RESOLVED path against the roots closes that gap, because it tests what was
-/// actually consumed rather than what was inspected. `starts_with` is lexical, which is exactly
-/// right here: the shape check has already removed `..`, so no surviving key can climb back out,
-/// and nothing has to exist on disk for the test to be sound.
-fn resolved_corpus_file(idx: &DocIndex, key: &str) -> Option<std::path::PathBuf> {
-    if !is_corpus_relative_key(key) {
-        return None;
-    }
-    let f = crate::index::store::doc_file_in(&idx.roots, key);
-    idx.roots
-        .iter()
-        .any(|r| f.starts_with(&r.path))
-        .then_some(f)
-}
+// The document-key guards live beside `doc_file_in`, the function whose behaviour they guard
+// against — the indexing batches need the identical check and `index::store` cannot depend upward
+// on `tools`. Re-exported here so this module and `tools::read`'s tests keep naming them unchanged.
+pub(crate) use crate::index::store::resolved_corpus_file;
+// Only `tools::read`'s tests name the shape check directly; the production paths all go through
+// `resolved_corpus_file`, which applies it first.
+#[cfg(test)]
+pub(crate) use crate::index::store::is_corpus_relative_key;
 
 /// The not-found message for `read`/`get_source_file`.
 ///
@@ -194,7 +159,7 @@ pub struct ToolOut {
 /// content it reads exactly like an answer — the failure mode [`gather_mentions`] already names,
 /// where a thin-but-confident result is the worst of the three outcomes. The text is unchanged;
 /// only the flag is new.
-fn tool_failure(text: String) -> ToolOut {
+pub(crate) fn tool_failure(text: String) -> ToolOut {
     ToolOut {
         text,
         images: Vec::new(),
@@ -204,7 +169,7 @@ fn tool_failure(text: String) -> ToolOut {
 
 /// Text the tool actually produced — a hit list, an empty-result note, a rewrite hint. Everything
 /// that is not [`tool_failure`] goes back through here, so the two are read side by side.
-fn tool_answer(text: String) -> ToolOut {
+pub(crate) fn tool_answer(text: String) -> ToolOut {
     ToolOut {
         text,
         images: Vec::new(),

@@ -1807,6 +1807,16 @@ fn main() -> anyhow::Result<()> {
                 // recomputed the profile beside it — two call sites that agreed by hand.
                 // The rendering below stays the command line's own: a table for a terminal,
                 // grep-compatible lines for a pipe, neither of which a model ever reads.
+                // `kb search` gets an INLINE worker: no thread, the job runs on this thread, and
+                // a stale hit is refreshed before it is served rather than served stale or refused.
+                // This is what `Worker::inline` exists for — the alternative was passing `None` and
+                // silently losing stale-hit protection on the CLI.
+                let worker =
+                    glossa::index::worker::Worker::inline(rr.roots.clone(), rr.state_base.clone());
+                let refresher = glossa::retrieve::rerank::Refresher {
+                    worker: &worker,
+                    budget: glossa::index::worker::search_refresh_budget(),
+                };
                 let answer = glossa::tools::search::answer(
                     &idx,
                     &glossa_dir,
@@ -1816,6 +1826,7 @@ fn main() -> anyhow::Result<()> {
                     file_type.as_deref(),
                     &glossa::trace::TraceLog::disabled(),
                     scope.as_deref(),
+                    &refresher,
                 );
                 if let Some(e) = &answer.failed {
                     anyhow::bail!("{e}");
@@ -2129,9 +2140,23 @@ fn main() -> anyhow::Result<()> {
                 let Some(rel) = idx.canonical_document_path(&rel) else {
                     anyhow::bail!("not an indexed document: {rel}");
                 };
-                let _lock = glossa::index::lock::try_index_lock(&rr.state_base)
-                    .ok_or_else(|| anyhow::anyhow!("another process is indexing; try again"))?;
-                glossa::index::store::index_one_file_locked_at(&rr.roots, &rr.state_base, &rel)?;
+                // Submit to an inline worker instead of failing hard on a held lock. `Urgent`
+                // spins for it; the hard error this replaced was the harshest of the six answers
+                // the eight lock sites used to give, and the only one that made a CLI user retype
+                // the command.
+                let worker =
+                    glossa::index::worker::Worker::inline(rr.roots.clone(), rr.state_base.clone());
+                match worker.submit_and_wait(
+                    glossa::index::worker::Job::Documents(vec![rel.clone()]),
+                    glossa::index::worker::Priority::Urgent,
+                    glossa::index::worker::search_refresh_budget(),
+                ) {
+                    glossa::index::worker::Done::Ran(_) => {}
+                    glossa::index::worker::Done::Contended => {
+                        anyhow::bail!("another process is indexing; try again")
+                    }
+                    other => anyhow::bail!("reindex of {rel} did not complete: {other:?}"),
+                }
                 glossa::cli_fmt::summary(&[
                     ("reindexed", rel.to_string()),
                     (

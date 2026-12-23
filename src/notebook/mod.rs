@@ -416,25 +416,43 @@ fn write_note(
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&abs_path, &full)?;
-    // Write-through: index the note now so it is searchable in this session without waiting for a
-    // read to freshen. Best-effort — a busy index (LockFailure) is fine; the delta pass catches up.
-    let _ = idx.write_chunks(&[crate::model::Chunk::labelled(
-        std::path::PathBuf::from(&rel_path),
-        "note".into(),
-        "note".into(),
-        full.clone(),
-    )]);
-    // Keep the delta baseline in sync so a read right after writing a note is a no-op (not a
-    // redundant reindex): `lazy_reindex_if_changed` compares the note's on-disk `file_sig` to
-    // `manifest.notes[rel_path]`, which the write-through above never touched. Best-effort under
-    // the index lock — if `index_dir`/`reindex_note_locked` currently holds it, skip; the
-    // lazy-read path self-heals with its own (idempotent) reindex.
-    if let Some(_g) = crate::index::lock::try_index_lock(root) {
-        if let Ok(sig) = crate::index::store::file_sig(&abs_path) {
-            let mut m = crate::index::manifest::Manifest::load(root);
-            m.notes.insert(rel_path.clone(), sig);
-            let _ = m.save(root);
-        }
+    // Write-through AND baseline, as ONE job.
+    //
+    // These were two separate steps and the first of them never took `index.lock` at all — it rode
+    // tantivy's own writer lock — while the second took it and silently skipped when a peer held it.
+    // That left the note searchable with no recorded signature, so the next read reindexed it
+    // redundantly. One `Notes` job does both under one lock, one commit and one manifest save.
+    //
+    // An inline worker: `write_note` is called from the CLI and from the MCP note tool alike, and
+    // neither hands a worker down. The job is one small note, so running it on this thread is what
+    // the previous code did anyway.
+    let worker = crate::index::worker::Worker::inline(
+        crate::index::worker::single_root(root),
+        root.to_path_buf(),
+    );
+    let done = worker.submit_and_wait(
+        crate::index::worker::Job::Notes(vec![rel_path.clone()]),
+        crate::index::worker::Priority::Urgent,
+        crate::index::worker::search_refresh_budget(),
+    );
+    // If the job did not run — a peer process holds `index.lock` — fall back to the write-through
+    // this replaced. It never needed `index.lock` (it rides tantivy's own writer lock), so the note
+    // stays searchable exactly as it did before the worker existed; only the manifest baseline is
+    // missed, and the next read's lazy reindex records it. Without this fallback, writing a note
+    // while the lock is held would leave it on disk and absent from the index, SILENTLY — a
+    // regression against the behaviour that shipped.
+    // The batch commits through its OWN index handle, so the caller's `idx` is a snapshot taken
+    // before it. The old write-through wrote through `idx` itself and reloaded its reader, so a
+    // note was searchable the moment `write_note` returned; without this reload it is not, and the
+    // caller — including the MCP `note` tool — hands back a note its own index cannot find.
+    let _ = idx.reload();
+    if !matches!(done, crate::index::worker::Done::Ran(_)) {
+        let _ = idx.write_chunks(&[crate::model::Chunk::labelled(
+            std::path::PathBuf::from(&rel_path),
+            "note".into(),
+            "note".into(),
+            full.clone(),
+        )]);
     }
     let lines = full.lines().count();
     // For `schema.toml`, flag any file listed in `[order].files` that is not yet

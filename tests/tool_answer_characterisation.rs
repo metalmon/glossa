@@ -259,6 +259,13 @@ fn search_answer() {
         None,
         &TraceLog::disabled(),
         None,
+        &glossa::retrieve::rerank::Refresher {
+            worker: &glossa::index::worker::Worker::inline(
+                glossa::index::worker::single_root(d.path()),
+                d.path().to_path_buf(),
+            ),
+            budget: std::time::Duration::from_millis(0),
+        },
     );
     assert!(!hits.is_empty(), "the fixture must produce hits");
     assert_eq!(
@@ -281,6 +288,13 @@ fn search_empty_answer() {
         None,
         &TraceLog::disabled(),
         None,
+        &glossa::retrieve::rerank::Refresher {
+            worker: &glossa::index::worker::Worker::inline(
+                glossa::index::worker::single_root(d.path()),
+                d.path().to_path_buf(),
+            ),
+            budget: std::time::Duration::from_millis(0),
+        },
     );
     assert!(!out.error, "an empty search must stay content");
     assert_eq!(

@@ -555,6 +555,13 @@ mod tests {
             None,
             &TraceLog::disabled(),
             None,
+            &crate::retrieve::rerank::Refresher {
+                worker: &crate::index::worker::Worker::inline(
+                    crate::index::worker::single_root(d.path()),
+                    d.path().to_path_buf(),
+                ),
+                budget: std::time::Duration::from_millis(0),
+            },
         );
         assert_eq!(
             found.failed,

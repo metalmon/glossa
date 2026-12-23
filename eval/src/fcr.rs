@@ -374,6 +374,13 @@ pub fn run_fcr(args: FcrArgs) -> anyhow::Result<()> {
                 None,
                 None,
                 None,
+                &glossa::retrieve::rerank::Refresher {
+                    worker: &glossa::index::worker::Worker::inline(
+                        idx.roots.clone(),
+                        glossa_dir.parent().unwrap_or(&glossa_dir).to_path_buf(),
+                    ),
+                    budget: glossa::index::worker::search_refresh_budget(),
+                },
             ) {
                 Ok((hits, info)) => {
                     rerank_seen = (info.reranked, info.pool);

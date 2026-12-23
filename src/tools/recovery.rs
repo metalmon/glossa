@@ -151,6 +151,7 @@ pub fn next_best_action(
     graph: Option<&GraphStore>,
     spec: &ChainSpec,
     trace: &TraceLog,
+    refresher: &crate::retrieve::rerank::Refresher<'_>,
 ) -> String {
     let mut out = format!(
         "(skipped) You already called `{name}` twice with the same arguments — that is a dead end. \
@@ -167,7 +168,9 @@ pub fn next_best_action(
         out.push_str(&format!("\n[{tool}]\n{snip}\n"));
     };
     if name != "search" {
-        let (out_s, _) = crate::tools::search(idx, glossa_dir, term, 12, None, None, trace, None);
+        let (out_s, _) = crate::tools::search(
+            idx, glossa_dir, term, 12, None, None, trace, None, refresher,
+        );
         // A search that failed in the store has nothing to recover WITH: folding its error note in
         // would read to the model as a probe that returned text.
         if !out_s.error {

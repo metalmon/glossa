@@ -3,7 +3,7 @@ use crate::index::manifest::FileSig;
 use anyhow::Context;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::Connection;
+pub use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -662,7 +662,7 @@ impl GraphStore {
         })
     }
 
-    fn put_node_c(c: &Connection, node: &Node) -> anyhow::Result<()> {
+    pub(crate) fn put_node_c(c: &Connection, node: &Node) -> anyhow::Result<()> {
         let aliases_json = serde_json::to_string(&node.aliases).context("ser aliases")?;
         let file_sig_json = node
             .prov
@@ -707,7 +707,7 @@ impl GraphStore {
         }
     }
 
-    fn put_edge_c(c: &Connection, edge: &Edge) -> anyhow::Result<()> {
+    pub(crate) fn put_edge_c(c: &Connection, edge: &Edge) -> anyhow::Result<()> {
         let file_sig_json = edge
             .prov
             .file_sig
@@ -821,6 +821,40 @@ impl GraphStore {
     pub fn put_edge(&self, edge: &Edge) -> anyhow::Result<()> {
         let c = self.conn();
         Self::put_edge_c(&c, edge)
+    }
+
+    /// Run `f` with this store's connection, releasing the guard when it returns.
+    ///
+    /// `conn()` is private and hands out a `MutexGuard` over a NON-REENTRANT mutex, which is why
+    /// every write has a `_c` form over `&Connection`: a function that takes `&GraphStore` and calls
+    /// another that does the same deadlocks the moment one of them is invoked inside a transaction.
+    /// This is the one-call bridge for the outer form, so each write has exactly one body.
+    pub(crate) fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        f(&self.conn())
+    }
+
+    /// Drop a document's auto-* rows and rebuild them in ONE transaction.
+    ///
+    /// `delete_auto_by_source` is three bare autocommit DELETEs, and the rebuild used to follow them
+    /// unwrapped, so between the two the document had no structural rows — on every routine
+    /// reindex, nothing cancelled. A reader on another connection saw the gap; a crash inside it
+    /// left the document with no graph until something moved the file again.
+    ///
+    /// `build` gets the transaction's `&Connection`, so it must use the `_c` write forms
+    /// (`graph::build::*_c`). Handing it `&GraphStore` instead would deadlock on the guard this
+    /// call already holds.
+    pub fn rebuild_document_in_txn(
+        &self,
+        doc_key: &str,
+        build: impl FnOnce(&Connection) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let c = self.conn();
+        let txn = c
+            .unchecked_transaction()
+            .context("begin document rebuild txn")?;
+        Self::delete_auto_by_source_c(&txn, doc_key)?;
+        build(&txn)?;
+        txn.commit().context("commit document rebuild")
     }
 
     pub fn node_count(&self) -> anyhow::Result<u64> {
@@ -1104,6 +1138,15 @@ impl GraphStore {
     /// changed/removed file.
     pub fn delete_auto_by_source(&self, source_path: &str) -> anyhow::Result<usize> {
         let c = self.conn();
+        Self::delete_auto_by_source_c(&c, source_path)
+    }
+
+    /// [`GraphStore::delete_auto_by_source`] over a borrowed connection, so it can run inside the
+    /// transaction [`GraphStore::rebuild_document_in_txn`] opens.
+    pub(crate) fn delete_auto_by_source_c(
+        c: &Connection,
+        source_path: &str,
+    ) -> anyhow::Result<usize> {
         // auto-* nodes never carry authored validity today, but clean up defensively so every
         // node-delete path is covered — no FK cascade in this store, and this stays correct if
         // that assumption ever changes.
@@ -1972,6 +2015,74 @@ to = ["Document"]
 [validation]
 strict = true
 "#;
+
+    /// Nothing wrapped a document's graph rebuild: `index_file_into` dropped the document's auto
+    /// rows with three bare autocommit DELETEs and only then wrote the new ones, so between them the
+    /// document had no structural rows — on EVERY routine reindex, nothing cancelled. A concurrent
+    /// reader on another connection sees the gap, and a crash inside it leaves the document with no
+    /// graph at all.
+    ///
+    /// Spec Acceptance 6 says to test the TRANSACTION, not the window: the window has no sync point,
+    /// and a before/after row count both passes today and is not an invariant, since removing
+    /// sections legitimately reduces rows.
+    #[test]
+    fn a_documents_graph_rows_survive_a_failure_between_the_delete_and_the_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = GraphStore::open(dir.path()).unwrap();
+        let sig = FileSig {
+            mtime_secs: 1,
+            size: 1,
+        };
+        crate::graph::build::build_document(&g, "d.md", sig).unwrap();
+        crate::graph::build::link_reference(&g, "d.md", "other.md", sig).unwrap();
+        let before = (g.node_count().unwrap(), g.edge_count().unwrap());
+        assert!(
+            before.0 > 0 && before.1 > 0,
+            "sanity: the document has rows"
+        );
+
+        let err = g
+            .rebuild_document_in_txn("d.md", |_c| anyhow::bail!("injected mid-rebuild failure"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected"),
+            "the failure propagates: {err}"
+        );
+        assert_eq!(
+            (g.node_count().unwrap(), g.edge_count().unwrap()),
+            before,
+            "the delete rolled back with the failed rebuild"
+        );
+    }
+
+    /// The trap this task exists to avoid: `conn()` hands out a `MutexGuard` over a non-reentrant
+    /// mutex, and `build_document` takes `&GraphStore` and asks for that guard again. A wrapper that
+    /// held the guard across `build` would DEADLOCK rather than fail, so this test carries its own
+    /// watchdog — a hang is the failure mode, and a hung test reports nothing.
+    #[test]
+    fn rebuilding_a_document_in_a_transaction_does_not_deadlock_on_the_store_mutex() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let g = GraphStore::open(dir.path()).unwrap();
+            let sig = FileSig {
+                mtime_secs: 1,
+                size: 1,
+            };
+            crate::graph::build::build_document(&g, "d.md", sig).unwrap();
+            g.rebuild_document_in_txn("d.md", |c| {
+                crate::graph::build::build_document_c(c, "d.md", sig)?;
+                crate::graph::build::link_reference_c(c, "d.md", "other.md", sig)
+            })
+            .unwrap();
+            tx.send((g.node_count().unwrap(), g.edge_count().unwrap()))
+                .unwrap();
+        });
+        let counts = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("rebuild_document_in_txn deadlocked on the store mutex");
+        assert_eq!(counts, (1, 1), "the rebuild wrote through the transaction");
+    }
 
     #[test]
     fn upsert_validates_and_resolve_finds_by_alias() {

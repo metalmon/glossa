@@ -27,6 +27,51 @@ static TOOL_PANICS: AtomicU64 = AtomicU64::new(0);
 /// Build `search`'s per-hit anti-loop signal ids: the stable, distinct `path#ord` — the same
 /// copy-ready chunk reference the result body renders. `location` is display-only and now empty
 /// for PDF/split-text chunks, so keying on it would collapse every PDF hit's id to `""` and
+/// Hard ceiling on a `search` window, whatever the caller asks for.
+///
+/// Retrieval now `stat`s every pool document to decide whether it is stale — 52 ms apiece on the
+/// measured share — so an unbounded window turns one query into minutes of filesystem work. The
+/// configured default stays whatever `search_limit_or_default` says; this only stops an outlier.
+const MAX_SEARCH_LIMIT: usize = 200;
+
+/// What a lazy reindex managed before `read`/`get_source_file` take their snapshot.
+///
+/// The middle row of the spec's drop rule. `search` can DROP a hit it cannot refresh because it has
+/// others; `read` has only the chunk it was asked for, so dropping it would be refusing to answer.
+/// It answers from the stale chunk instead — and SAYS SO, because an answer presented as current
+/// when it is not is the one outcome worse than a caveat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freshness {
+    /// Either unchanged on disk, or reindexed before the answer was taken.
+    Fresh,
+    /// Changed on disk and NOT reindexed in time — a peer held the lock, the budget ran out, or the
+    /// file could not be stat'd at all.
+    StaleUnrefreshed,
+}
+
+impl Freshness {
+    fn from_refresh(done: &crate::index::worker::Done, rel: &str) -> Self {
+        match done {
+            // `Ran` with the document in `held` means the batch declined to touch it (a transient
+            // read failure), so the served chunk is still the old one.
+            crate::index::worker::Done::Ran(o) if !o.held.iter().any(|h| h == rel) => {
+                Freshness::Fresh
+            }
+            _ => Freshness::StaleUnrefreshed,
+        }
+    }
+
+    /// The caveat to append, or empty when there is nothing to say.
+    pub(crate) fn caveat(self) -> &'static str {
+        match self {
+            Freshness::Fresh => "",
+            Freshness::StaleUnrefreshed => {
+                "\n\n⚠ this document changed on disk and could not be re-indexed in time — the text above is the previously indexed version"
+            }
+        }
+    }
+}
+
 /// degenerate the Repeat/Streak tracker.
 fn search_signal_ids(hits: &[crate::index::store::RankedHit]) -> Vec<String> {
     hits.iter()
@@ -108,7 +153,19 @@ pub struct GlossaServer {
     /// way `graph_stats` already does.
     graph_on: bool,
     /// In-process cache of `manifest.json`, invalidated by the file's mtime.
-    manifest_cache: Arc<Mutex<ManifestCache>>,
+    /// The one indexing worker for this process. Every write to the index goes through it, so the
+    /// eight sites that used to each decide what to do about a held `index.lock` now submit work
+    /// and learn what happened to it.
+    worker: Arc<crate::index::worker::Worker>,
+    /// How long a call that must have the FRESH text waits for its own refresh — see
+    /// [`crate::index::worker::read_refresh_budget`], which this snapshots at construction.
+    ///
+    /// A field rather than a call at each site because `GLOSSA_READ_REFRESH_MS` is process-wide:
+    /// a test that shrank it to prove the bound is honoured also shrank it for every sibling test
+    /// running in parallel, and `TEST_ENV_LOCK` only serializes tests that take it — the ones that
+    /// merely READ env-dependent behaviour do not. With the budget on the server, such a test sets
+    /// its own and poisons nothing.
+    read_budget: Duration,
     /// HTTP request metrics (streamable-http): shared with the axum middleware, rendered by
     /// `metrics_text`. Inert under stdio (no middleware records into it).
     http: Arc<crate::http_metrics::HttpMetrics>,
@@ -172,12 +229,6 @@ fn run_ontology_after_parse_hook() {
             f();
         }
     });
-}
-
-#[derive(Default)]
-struct ManifestCache {
-    manifest: crate::index::manifest::Manifest,
-    mtime_nanos: Option<u128>,
 }
 
 /// Launch-time tool-gating flags, bundled so `GlossaServer::new` doesn't grow a tail of positional
@@ -304,20 +355,58 @@ impl GlossaServer {
         // visible change -- "forcing a freshen" now answers "busy" at once instead of after 3 s --
         // and it is the better answer: against a peer holding the lock for minutes the wait failed
         // too, and the operator can press again.
+        let dirty = Arc::new(AtomicBool::new(false));
+        let last_change = Arc::new(AtomicU64::new(0));
+        let cell: Arc<arc_swap::ArcSwapOption<crate::graph::handle::GraphHandle>> =
+            Arc::new(arc_swap::ArcSwapOption::empty());
+        let worker = Arc::new(crate::index::worker::Worker::spawn(
+            roots.clone(),
+            state_base.clone(),
+        ));
+        // `on_committed` carries `mark_dirty`'s WHOLE contract: the `last_change` stamp, the `dirty`
+        // flag and the reader refresh. Only `dirty` gates the graph generalize pass (read at
+        // `maintenance_due`, cleared in `run_maintenance`), so a hook wired to the reader swap alone
+        // would stop generalize FOREVER with no symptom at the seam.
+        //
+        // It captures the three Arcs rather than a clone of the server: the worker is owned BY the
+        // server, so a hook holding the server would be a cycle — the worker would never drop and
+        // its thread would never join.
+        {
+            let dirty = dirty.clone();
+            let last_change = last_change.clone();
+            let cell = cell.clone();
+            worker.on_committed(Arc::new(move || {
+                last_change.store(crate::trace::now_ms(), Ordering::Relaxed);
+                dirty.store(true, Ordering::Relaxed);
+                if let Some(h) = cell.load_full() {
+                    if let Err(e) = h.refresh_idx() {
+                        tracing::warn!(
+                            "search index refresh after an indexing job failed (serving may be stale until the next change): {e:#}"
+                        );
+                    }
+                }
+            }));
+        }
         let freshener = Arc::new(
             crate::index::freshen::Freshener::new(roots.clone(), &state_base)
                 .until_converged()
                 .with_lock_timeout(std::time::Duration::ZERO)
-                .with_cancel(stop.clone()),
+                .with_cancel(stop.clone())
+                // Route the pass through the worker: it then holds `index.lock` for the pass AND
+                // for a search's urgent refresh, so the refresh cancels the pass instead of
+                // spinning against it. Without this the two are separate lock-takers in one
+                // process and the waiting search loses.
+                .with_worker(worker.clone()),
         );
+        // Built before the literal below moves `roots` and `state_base` into it.
         Self {
             roots,
             state_base,
             profile,
             tool_router: router,
             trace,
-            dirty: Arc::new(AtomicBool::new(false)),
-            last_change: Arc::new(AtomicU64::new(0)),
+            dirty,
+            last_change,
             indexing: Arc::new(AtomicUsize::new(0)),
             transient_failures_last_pass: Arc::new(AtomicU64::new(0)),
             permanent_skips_total: Arc::new(AtomicU64::new(0)),
@@ -328,13 +417,14 @@ impl GlossaServer {
             freshener,
             no_image: flags.no_image,
             graph_on: !flags.no_graph,
-            manifest_cache: Arc::new(Mutex::new(ManifestCache::default())),
+            worker,
+            read_budget: crate::index::worker::read_refresh_budget(),
             http: Arc::new(crate::http_metrics::HttpMetrics::default()),
             signals: Arc::new(Mutex::new(
                 crate::tools::retrieval_progress::ReaderSignals::new(),
             )),
             dedup_enabled: flags.dedup,
-            cell: Arc::new(arc_swap::ArcSwapOption::empty()),
+            cell,
             build_lock: Arc::new(Mutex::new(())),
             ontology_cache: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
@@ -386,19 +476,60 @@ impl GlossaServer {
 
     /// Run `f` against the in-process manifest cache, reloading it when `manifest.json`'s mtime advanced
     /// (one `stat`; a full parse only when something reindexed). Backs both baseline lookups.
-    fn with_manifest<T>(&self, f: impl FnOnce(&crate::index::manifest::Manifest) -> T) -> T {
-        let p = self.state_base.join(".glossa").join("manifest.json");
-        let cur = std::fs::metadata(&p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos());
-        let mut cache = self.manifest_cache.lock();
-        if cur != cache.mtime_nanos {
-            cache.manifest = crate::index::manifest::Manifest::load(&self.state_base);
-            cache.mtime_nanos = cur;
+    /// The blocking half of the `search` handler: open the snapshot, refresh any stale document in
+    /// the pool, and answer. Runs under `spawn_blocking` because the refresh waits.
+    fn search_blocking(
+        &self,
+        a: SearchArgs,
+    ) -> anyhow::Result<(
+        crate::tools::ToolOut,
+        Vec<crate::index::store::RankedHit>,
+        usize,
+    )> {
+        let h = self.handle()?;
+        let glossa_dir = self.state_base.join(".glossa");
+        // Clamp the caller-supplied window. Every hit in the pool costs a `stat` in `stale_among`
+        // — 52 ms apiece on the measured share — so an agent asking for thousands would turn one
+        // query into minutes of filesystem work under the index lock.
+        let limit = a
+            .limit
+            .unwrap_or_else(|| crate::retrieve::config::search_limit_or_default(&glossa_dir))
+            .min(MAX_SEARCH_LIMIT);
+        let answer = crate::tools::search::answer(
+            &h.idx(),
+            &glossa_dir,
+            &a.query,
+            limit,
+            a.glob.as_deref(),
+            a.file_type.as_deref(),
+            &self.trace,
+            a.scope.as_deref(),
+            &self.refresher(),
+        );
+        let dropped = answer.rerank.as_ref().map_or(0, |r| r.dropped_stale);
+        Ok(match &answer.failed {
+            Some(e) => (crate::tools::tool_failure(e.clone()), Vec::new(), dropped),
+            None => (
+                crate::tools::tool_answer(crate::tools::search::render_for_agent(&answer)),
+                answer.hits,
+                dropped,
+            ),
+        })
+    }
+
+    /// How a retrieval refreshes a stale hit. One worker, the configured search budget.
+    fn refresher(&self) -> crate::retrieve::rerank::Refresher<'_> {
+        crate::retrieve::rerank::Refresher {
+            worker: &self.worker,
+            budget: crate::index::worker::search_refresh_budget(),
         }
-        f(&cache.manifest)
+    }
+
+    fn with_manifest<T>(&self, f: impl FnOnce(&crate::index::manifest::Manifest) -> T) -> T {
+        // Through the WORKER's cache. This used to be a second cache of its own, over the same file
+        // and gated on the same mtime — so every change was parsed twice, and the spec had asked
+        // for one cache on the worker handle that every caller shares.
+        self.worker.with_manifest(f)
     }
 
     /// Manifest signature for a corpus document `rel`, or `None`.
@@ -415,43 +546,60 @@ impl GlossaServer {
     /// baseline, reindex just that file (best-effort: skip if another process holds the lock — the
     /// edit will be caught on a later read/explicit index). Cheap: resolves the path, one `stat`, one
     /// cache lookup; only touches the index when the file actually changed.
-    fn lazy_reindex_if_changed(&self, path: &str) {
+    fn lazy_reindex_if_changed(&self, path: &str) -> Freshness {
         let Ok(idx) =
             crate::index::store::DocIndex::open_or_create_at(&self.roots, &self.state_base)
         else {
-            return;
+            return Freshness::Fresh;
         };
         let Some(rel) = idx.canonical_document_path(path) else {
-            return; // not a corpus doc (note/graph id/garbage)
+            return Freshness::Fresh; // not a corpus doc (note/graph id/garbage)
         };
         if idx.file_type_of(&rel).ok().flatten().as_deref() == Some("note") {
             // Notebook note: pick up an external in-place content edit (freshen's dir-mtime gate
             // misses it). Best-effort — skip if another process holds the lock.
             let abs = self.state_base.join(".glossa").join("notes").join(&rel);
             let Ok(cur) = crate::index::store::file_sig(&abs) else {
-                return;
+                // The note changed in a way we cannot read. Say so rather than answer as if fresh.
+                return Freshness::StaleUnrefreshed;
             };
             if self.baseline_note_sig(&rel) == Some(cur) {
-                return; // unchanged
+                return Freshness::Fresh; // unchanged
             }
-            if let Some(_g) = crate::index::lock::try_index_lock(&self.state_base) {
-                let _ = crate::index::store::reindex_note_locked(&self.state_base, &rel);
-                self.mark_dirty();
-            }
-            return;
+            // Submit and WAIT FOR THE WORK. This runs synchronously before `read`/`get_source_file`
+            // take their index snapshot, so an early return would have `read` serve the stale chunk
+            // it had just queued. The worker fires `mark_dirty` through `on_committed`.
+            //
+            // On `read_refresh_budget`, not the SEARCH budget: the three seconds of the latter are
+            // a ceiling on how long one hit may hold up a result set, and applying them here made
+            // `read` answer from the index with a caveat whenever a commit ran slow. It stays
+            // bounded, though — this waiter holds a blocking thread — so a wait behind a long
+            // rebuild still ends in the caveat rather than accumulating waiters.
+            let done = self
+                .worker
+                .submit(
+                    crate::index::worker::Job::Notes(vec![rel.clone()]),
+                    crate::index::worker::Priority::Urgent,
+                )
+                .wait(self.read_budget);
+            return Freshness::from_refresh(&done, &rel);
         }
         let abs = idx.doc_file(&rel);
         let Ok(cur) = crate::index::store::file_sig(&abs) else {
-            return;
+            return Freshness::StaleUnrefreshed;
         };
         if self.baseline_sig(&rel) == Some(cur) {
-            return; // unchanged
+            return Freshness::Fresh; // unchanged
         }
-        if let Some(_g) = crate::index::lock::try_index_lock(&self.state_base) {
-            let _ =
-                crate::index::store::index_one_file_locked_at(&self.roots, &self.state_base, &rel);
-            self.mark_dirty();
-        }
+        // The read budget, for the reason spelled out in the note branch above.
+        let done = self
+            .worker
+            .submit(
+                crate::index::worker::Job::Documents(vec![rel.clone()]),
+                crate::index::worker::Priority::Urgent,
+            )
+            .wait(self.read_budget);
+        Freshness::from_refresh(&done, &rel)
     }
 
     /// Return the list of enabled tools (for config generation — not test-only).
@@ -535,6 +683,15 @@ impl GlossaServer {
                         Some(&h.graph),
                         &spec,
                         &self.trace,
+                        // A ZERO budget: this is a recovery probe reached from a SYNC method
+                        // several frames below an async handler, so it must not block the runtime
+                        // the way `search` would. With no budget the loop refreshes nothing and
+                        // simply drops a stale hit — the right trade for a probe whose job is to
+                        // suggest alternatives, not to be authoritative.
+                        &crate::retrieve::rerank::Refresher {
+                            worker: &self.worker,
+                            budget: std::time::Duration::ZERO,
+                        },
                     )
                 }
                 Err(_) => crate::tools::recovery::repeat_nudge(tool),
@@ -1480,20 +1637,20 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let h = self.handle().map_err(internal)?;
         let key = format!("search:{a:?}");
-        let glossa_dir = self.state_base.join(".glossa");
-        let (mut out, hits) = crate::tools::search(
-            &h.idx(),
-            &glossa_dir,
-            &a.query,
-            a.limit
-                .unwrap_or_else(|| crate::retrieve::config::search_limit_or_default(&glossa_dir)),
-            a.glob.as_deref(),
-            a.file_type.as_deref(),
-            &self.trace,
-            a.scope.as_deref(),
-        );
+        // Retrieval now WAITS, up to the search budget, for a stale hit to be reindexed — so it may
+        // not run on the tokio task. `mcp.rs:1775-1778` calls a sleeping lock-wait on an async task
+        // "the textbook form of the mistake", and this is the same mistake with a different sleep.
+        // `spawn_blocking` rather than `block_in_place`: the Windows-service path builds a
+        // CURRENT-THREAD runtime (`service.rs:245`), where `block_in_place` panics.
+        let me = self.clone();
+        let args = a.clone();
+        let (mut out, hits, dropped_stale) =
+            tokio::task::spawn_blocking(move || me.search_blocking(args))
+                .await
+                .map_err(|e| internal(anyhow::anyhow!("search task failed: {e}")))?
+                .map_err(internal)?;
+        let h = self.handle().map_err(internal)?;
         // Nothing in the text: the reasoning graph may still name this. Appended only here, on
         // `search` only, and only when the graph is live — see
         // `recovery::graph_pointer_for_empty_search` for the measurements that drew those lines
@@ -1502,7 +1659,15 @@ impl GlossaServer {
         // `cfg!` as well as the flag: a build without the graph would otherwise parse the ontology
         // and query an empty stub on EVERY search that found nothing, for an answer that cannot
         // exist.
-        if hits.is_empty() && self.graph_on && cfg!(feature = "graph") && !a.raw.unwrap_or(false) {
+        // `dropped_stale == 0` is the drop rule's last row: a result emptied by DROPPING already
+        // says so in its own text, and firing the graph pointer on top would tell the agent the
+        // corpus holds nothing on a query where matches were found and discarded.
+        if hits.is_empty()
+            && dropped_stale == 0
+            && self.graph_on
+            && cfg!(feature = "graph")
+            && !a.raw.unwrap_or(false)
+        {
             let spec = crate::tools::ChainSpec::from_ontology(&self.ontology());
             if let Some(pointer) = crate::tools::recovery::graph_pointer_for_empty_search(
                 &h.idx(),
@@ -1531,7 +1696,17 @@ impl GlossaServer {
         description = "Read material by reference. Usually a document chunk: pass the copy-ready `path#n` token exactly as a search/grep/read result showed it (or `path` plus chunk number `n` separately; for PDFs `n` is the page). It returns the chunk's WHOLE text — for a large chunk that is a lot, and a table in its middle is easy to under-read; when you only need a value or its table, `grep` that value with `context` and read just the window instead. If a PDF table page is hard to read as text, call read again with `page_image: true` to return a 200 DPI JPEG instead (requires the server started with --vision). Returns the full text plus prev/next chunk references, also `path#n`; if `n` is out of range the reply states the valid range. That same `path#n` token is what a node's `source_path` takes to ground it — an ungrounded query-side node should OMIT `source_path` entirely. You may ALSO pass a graph NODE id (e.g. a Resolution id like `res:4506ffa9` from a `glossary` line) as `path` on its own — it returns that node plus every evidence chunk it and its 1-hop chain MENTION, each labelled with where it came from. The `#n` after a document path is a page number (PDF) or a heading from a search/grep result; a node handle goes in `path` by itself rather than appended after a `#`. If you do append a node handle to a document path, read still resolves it to that node's grounded chunk."
     )]
     async fn read(&self, Parameters(a): Parameters<ReadArgs>) -> Result<CallToolResult, McpError> {
-        self.lazy_reindex_if_changed(&a.path);
+        // Off the async task: `lazy_reindex_if_changed` now SUBMITS AND WAITS (up to the search
+        // budget) so `read` cannot serve the stale chunk it just queued — and a wait on a tokio
+        // task is the mistake `mcp.rs` already names a few lines below. On the Windows-service
+        // CURRENT-THREAD runtime it would stall the whole server.
+        let freshness = {
+            let me = self.clone();
+            let path = a.path.clone();
+            tokio::task::spawn_blocking(move || me.lazy_reindex_if_changed(&path))
+                .await
+                .unwrap_or(Freshness::Fresh)
+        };
         let h = self.handle().map_err(internal)?;
         let page_image = !self.no_image && a.page_image.unwrap_or(false);
         let include_images = !self.no_image && a.include_images.unwrap_or(true);
@@ -1581,6 +1756,12 @@ impl GlossaServer {
                 } else {
                     body
                 };
+                // LAST RESORT, not the plan. The refresh above normally lands and the text is
+                // fresh; this fires only when it could not — a peer process held the lock past the
+                // budget, or the file could not be stat'd at all. `read` serves one chunk and has
+                // nothing else to return, so it answers from the previously indexed text and says
+                // so: an answer presented as current when it is not is worse than a caveat.
+                let body = format!("{body}{}", freshness.caveat());
                 self.apply_signals("read", &key, vec![key.clone()], raw, None, body)
             },
         ))
@@ -1640,12 +1821,22 @@ impl GlossaServer {
         &self,
         Parameters(a): Parameters<SourceFileArgs>,
     ) -> Result<CallToolResult, McpError> {
-        self.lazy_reindex_if_changed(&a.path);
+        // Off the async task: `lazy_reindex_if_changed` now SUBMITS AND WAITS (up to the search
+        // budget) so `read` cannot serve the stale chunk it just queued — and a wait on a tokio
+        // task is the mistake `mcp.rs` already names a few lines below. On the Windows-service
+        // CURRENT-THREAD runtime it would stall the whole server.
+        let freshness = {
+            let me = self.clone();
+            let path = a.path.clone();
+            tokio::task::spawn_blocking(move || me.lazy_reindex_if_changed(&path))
+                .await
+                .unwrap_or(Freshness::Fresh)
+        };
         let h = self.handle().map_err(internal)?;
         let max = a
             .max_bytes
             .unwrap_or(crate::tools::DEFAULT_SOURCE_MAX_BYTES);
-        let out = crate::tools::get_source_file(
+        let mut out = crate::tools::get_source_file(
             &h.idx(),
             Some(&h.graph),
             &a.path,
@@ -1653,6 +1844,11 @@ impl GlossaServer {
             max,
             a.as_pdf.unwrap_or(false),
         );
+        // Same last resort as `read`, for the same reason — appended to the line that already
+        // states what was delivered, so the model cites honestly.
+        if !out.error {
+            out.text.push_str(freshness.caveat());
+        }
         Ok(source_file_result(out))
     }
 
@@ -1800,22 +1996,40 @@ impl GlossaServer {
             let roots = self.roots.clone();
             let base = self.state_base.clone();
             let want = p.to_string();
+            let worker = self.worker.clone();
+            let read_budget = self.read_budget;
             let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<OneFile> {
                 let idx = crate::index::store::DocIndex::open_or_create_at(&roots, &base)?;
                 let Some(rel) = idx.canonical_document_path(&want) else {
                     return Ok(OneFile::NotIndexed);
                 };
-                // Explicit call — bounded wait for the lock (mirror freshen_blocking's loop, ~3s).
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                loop {
-                    if let Some(_g) = crate::index::lock::try_index_lock(&base) {
-                        crate::index::store::index_one_file_locked_at(&roots, &base, &rel)?;
-                        return Ok(OneFile::Done(rel));
+                // The hand-rolled lock loop that used to live here is gone: the worker owns the
+                // lock and answers contention ONE way. The wait is the READ budget, not the search
+                // one: the caller asked for this exact file to be indexed, and three seconds made a
+                // busy worker answer "ask again" while the job it was asked for was already
+                // running.
+                match worker
+                    .submit(
+                        crate::index::worker::Job::Documents(vec![rel.clone()]),
+                        crate::index::worker::Priority::Urgent,
+                    )
+                    .wait(read_budget)
+                {
+                    crate::index::worker::Done::Ran(_) => Ok(OneFile::Done(rel)),
+                    // `Contended` is a peer PROCESS holding the lock; `TimedOut` is our own worker
+                    // still busy with it. Both mean the same thing to the caller: ask again.
+                    crate::index::worker::Done::Contended
+                    | crate::index::worker::Done::TimedOut
+                    | crate::index::worker::Done::Cancelled => Ok(OneFile::Busy(rel)),
+                    // `Passed` answers a Pass or a Rebuild, never a `Documents` job — getting one
+                    // here would be a worker bug, so it is reported as a failure rather than
+                    // quietly rendered as success.
+                    other => {
+                        tracing::warn!("single-file reindex of {rel}: {other:?}");
+                        Err(anyhow::anyhow!(
+                            "reindexing {rel} failed; the server log has the reason"
+                        ))
                     }
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(OneFile::Busy(rel));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             })
             .await
@@ -1831,7 +2045,8 @@ impl GlossaServer {
                 OneFile::Done(rel) => (rel, true),
             };
             if done {
-                self.mark_dirty();
+                // No `mark_dirty()` here: the worker fires it through `on_committed` for every job
+                // that actually wrote, so doing it again would only re-swap the reader.
                 return Ok(CallToolResult::success(vec![Content::text(format!(
                     "reindexed {rel} in {}",
                     crate::cli_fmt::format_elapsed(started.elapsed())
@@ -1847,8 +2062,41 @@ impl GlossaServer {
         // worker, and `run_generalize` below already knew that.
         let roots = self.roots.clone();
         let base = self.state_base.clone();
+        // Through the worker, like every other write: it is the only lock-taker on a server path,
+        // so a rebuild and a search's urgent refresh queue against each other instead of fighting
+        // over `index.lock`. `Urgent` because somebody asked for this one explicitly.
+        let worker = self.worker.clone();
         let s = tokio::task::spawn_blocking(move || {
-            crate::index::store::index_dir_at(&roots, &base, forced)
+            let _ = (&roots, &base);
+            // `wait_for_completion`, like the freshness pass: the caller asked for this rebuild
+            // explicitly and wants its counts, and a search budget is not a bound on how long a
+            // whole-corpus pass may take. Reporting `contended: true` on a timeout would also be a
+            // lie — contention is a PEER holding the lock, not our own worker still working.
+            match worker
+                .submit(
+                    crate::index::worker::Job::Rebuild { force: forced },
+                    crate::index::worker::Priority::Urgent,
+                )
+                .wait_for_completion()
+            {
+                crate::index::worker::Done::Passed(stats) => Ok(stats),
+                crate::index::worker::Done::Contended => Ok(crate::index::store::IndexStats {
+                    contended: true,
+                    ..Default::default()
+                }),
+                // The reason goes to the LOG, not to the client: a store error carries paths and
+                // internals an agent has no use for and should not be handed.
+                crate::index::worker::Done::Failed(e) => {
+                    tracing::warn!("rebuild failed: {e}");
+                    Err(anyhow::anyhow!(
+                        "the rebuild failed; the server log has the reason"
+                    ))
+                }
+                other => {
+                    tracing::warn!("rebuild did not complete: {other:?}");
+                    Err(anyhow::anyhow!("the rebuild did not complete"))
+                }
+            }
         })
         .await
         .map_err(|e| internal(anyhow::anyhow!("index task failed to run: {e}")))?
@@ -5475,5 +5723,183 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
             );
             assert_eq!(out, body);
         }
+    }
+
+    /// The last resort, and only that: when the refresh genuinely cannot happen — here a PEER
+    /// process holds `index.lock` for longer than the budget — `read` still answers, from the
+    /// previously indexed text, and SAYS SO. Serving it as though it were current is the one
+    /// outcome worse than a caveat.
+    // `TEST_ENV_LOCK` is held across the awaits on purpose: it is what serializes this
+    // test's env mutation against sibling tests for the WHOLE body, and `#[tokio::test]`
+    // runs on a current-thread runtime so the std guard never crosses threads.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn read_says_so_when_it_could_not_refresh_and_serves_the_indexed_text() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        // A short budget so the test does not sit out three seconds against the held lock.
+        std::env::set_var("GLOSSA_SEARCH_REFRESH_MS", "150");
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        srv.freshen_now().await;
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
+
+        // Stand in for a peer process that will not let go.
+        let _peer = crate::index::lock::try_index_lock(state.path())
+            .expect("the test holds the lock, standing in for a peer");
+
+        let out = srv
+            .read(Parameters(ReadArgs {
+                path: "a.md".into(),
+                n: 1,
+                include_images: Some(false),
+                page_image: Some(false),
+                raw: Some(true),
+            }))
+            .await
+            .expect("read still answers");
+        let text = format!("{:?}", out.content);
+        assert!(
+            text.contains("original"),
+            "it answers from the indexed text rather than refusing: {text}"
+        );
+        assert!(
+            text.contains("could not be re-indexed in time"),
+            "and says that is what it did: {text}"
+        );
+        std::env::remove_var("GLOSSA_SEARCH_REFRESH_MS");
+    }
+
+    /// What the whole worker exists for, on the READ face: a document edited on disk is read with
+    /// its NEW text, not its indexed one. `read` serves one chunk and has nothing to fall back on,
+    /// so "refresh it and answer" is the behaviour — the stale-with-a-caveat row of the drop rule is
+    /// the last resort when even that cannot be done, not the plan.
+    // `TEST_ENV_LOCK` is held across the awaits on purpose: it is what serializes this
+    // test's env mutation against sibling tests for the WHOLE body, and `#[tokio::test]`
+    // runs on a current-thread runtime so the std guard never crosses threads.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn read_serves_the_fresh_text_of_a_document_edited_on_disk() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        srv.freshen_now().await;
+
+        // Edit in place. A dir-mtime pass cannot see this at all — the directory's mtime does not
+        // move — so the only thing that can answer correctly is the per-document refresh `read`
+        // does before it takes its snapshot.
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
+
+        let out = srv
+            .read(Parameters(ReadArgs {
+                path: "a.md".into(),
+                n: 1,
+                include_images: Some(false),
+                page_image: Some(false),
+                raw: Some(true),
+            }))
+            .await
+            .expect("read answers");
+        let text = format!("{:?}", out.content);
+        assert!(
+            text.contains("rewritten"),
+            "read must serve the FRESH text: {text}"
+        );
+        assert!(
+            !text.contains("original"),
+            "and not the indexed one: {text}"
+        );
+    }
+
+    /// Both halves of `read`'s wait contract.
+    ///
+    /// It is bounded: each waiter holds a blocking thread, so an unbounded wait behind a long
+    /// `Job::Rebuild` — which has no cancellation checkpoint — would let waiters pile up for as
+    /// long as the rebuild runs. Past the budget the stale-with-a-caveat answer is the honest one,
+    /// and without this nothing proves the bound is wired at all.
+    ///
+    /// And the bound is `read`'s OWN, an order of magnitude above the search budget. That is the
+    /// defect this branch shipped and CI caught: pointing `read` at the three seconds that bound a
+    /// search's stale hit made it answer with the caveat whenever a commit ran slow. The assertion
+    /// below reads the constructed value rather than shrinking a process-wide variable, because
+    /// doing the latter is what made `read_picks_up_an_in_place_edit` fail on both platforms.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn read_says_so_rather_than_waiting_past_its_own_budget() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let mut srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        assert!(
+            srv.read_budget >= crate::index::worker::search_refresh_budget() * 10,
+            "read's budget is its own and far above the search budget, not equal to it: {:?}",
+            srv.read_budget
+        );
+        // Set on THIS server rather than through `GLOSSA_READ_REFRESH_MS`: that variable is
+        // process-wide, so shrinking it here would shrink it for every sibling test running in
+        // parallel. A queued job cannot be picked up, run and committed inside one millisecond.
+        srv.read_budget = Duration::from_millis(1);
+        srv.freshen_now().await;
+
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
+
+        let out = srv
+            .read(Parameters(ReadArgs {
+                path: "a.md".into(),
+                n: 1,
+                include_images: Some(false),
+                page_image: Some(false),
+                raw: Some(true),
+            }))
+            .await
+            .expect("read answers");
+        let text = format!("{:?}", out.content);
+        assert!(
+            text.contains("could not be re-indexed in time"),
+            "past its budget read says so instead of waiting on: {text}"
+        );
     }
 }
