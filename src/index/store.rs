@@ -4612,6 +4612,68 @@ mod incremental_tests {
         );
     }
 
+    /// The other side of that fix, and the case review found: an EMPTY MANIFEST is not the same
+    /// question as an EMPTY INDEX. `manifest.json` and `.glossa/dirsig` are separate files, and
+    /// `Manifest::load` answers `default()` for an unparseable one as readily as for a missing one.
+    ///
+    /// So: an index written at an older schema, a surviving dirsig, and a manifest deleted or
+    /// corrupted. The scoped pass diffs against that dirsig and reindexes only the directories that
+    /// moved — and if "first indexing" were keyed on the manifest alone it would then stamp the
+    /// CURRENT schema on a manifest holding only those directories. Every other document stays at
+    /// the old schema's bytes, `index_is_stale` answers false forever, and both the warning and its
+    /// only cure (`kb index`) are suppressed. Before the fix this corpus recorded 1, read as stale,
+    /// and migrated.
+    #[test]
+    fn a_lost_manifest_with_a_surviving_dirsig_is_not_a_first_indexing() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::create_dir_all(c.path().join("a")).unwrap();
+        fs::create_dir_all(c.path().join("b")).unwrap();
+        fs::write(c.path().join("a").join("one.md"), "alpha").unwrap();
+        fs::write(c.path().join("b").join("two.md"), "bravo").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        assert!(
+            read_dirsig(state.path()).is_some_and(|d| !d.is_empty()),
+            "precondition: a dirsig exists"
+        );
+
+        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
+        fs::write(c.path().join("a").join("late.md"), "late").unwrap();
+
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, PassOutcome::Ran(_)),
+            "precondition: the pass ran: {out:?}"
+        );
+
+        let m = Manifest::load(state.path());
+        assert!(
+            !m.files.is_empty(),
+            "precondition: the pass repopulated part of the manifest"
+        );
+        assert_ne!(
+            m.index_schema_version, INDEX_SCHEMA_VERSION,
+            "a pass that rebuilt only part of the corpus must not certify the whole index at the \
+             current schema"
+        );
+        assert!(
+            index_is_stale(&m),
+            "so the corpus still reads as stale and `kb index` is still offered"
+        );
+    }
+
     /// The owner's decision: a stale-schema corpus still migrates unattended from any CLI command,
     /// exactly as it did before freshness moved. Ending that is defensible and is not this change.
     #[test]
