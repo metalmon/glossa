@@ -14,9 +14,7 @@ use crate::root::Root;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The `file_type` a notebook note is stored under — a real chunk in the same index, under a bare,
-/// label-less key, whose signature lives in `manifest.notes` rather than `manifest.files`.
-const NOTE_FILE_TYPE: &str = "note";
+use crate::index::store::NOTE_FILE_TYPE;
 
 /// `dirsig`'s unit. Divided out exactly once, here.
 const NANOS_PER_SEC: u128 = 1_000_000_000;

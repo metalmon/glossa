@@ -1802,8 +1802,35 @@ pub fn reindex_note_locked(dir: &Path, rel: &str) -> anyhow::Result<Option<FileS
     Ok(Some(sig))
 }
 
+/// The `file_type` a notebook note is stored under — a real chunk in the same index, under a bare,
+/// label-less key, whose signature lives in `manifest.notes` rather than `manifest.files`.
+pub(crate) const NOTE_FILE_TYPE: &str = "note";
+
+/// One document in the index: its key, how many chunks it has, and whether those chunks are
+/// notebook notes. Everything [`DocIndex::doc_chunks`] can answer without reading a stored record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocChunks {
+    pub key: String,
+    /// Equal to the document's highest ord — see [`DocIndex::doc_chunks`] for why the two agree.
+    pub chunks: u64,
+    pub is_note: bool,
+}
+
+/// Stored-document fetches made by [`DocIndex::iter_chunks`], process-wide.
+///
+/// `searcher.doc(addr)` decompresses and deserialises a chunk's WHOLE stored record, body included,
+/// so a caller that ignores the body still pays for every chunk's text. This counter is what lets a
+/// test assert that a path-only question asks no such question — the cost is invisible in the
+/// answer, which is how `fd` came to spend tens of seconds on a query about names and dates.
+#[cfg(test)]
+pub(crate) static STORED_DOC_FETCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl DocIndex {
     /// Visit every stored chunk: `f(path, ord, file_type, body)`. Used by grep's full scan.
+    ///
+    /// Costs a stored-record fetch per chunk. A caller that does not need the BODY wants
+    /// [`DocIndex::doc_chunk_counts`] instead, which answers from the term dictionary.
     pub fn iter_chunks(&self, mut f: impl FnMut(&str, u64, &str, &str)) -> anyhow::Result<()> {
         use tantivy::collector::DocSetCollector;
         use tantivy::query::AllQuery;
@@ -1811,6 +1838,8 @@ impl DocIndex {
         let docs = searcher.search(&AllQuery, &DocSetCollector)?;
         for addr in docs {
             let d: TantivyDocument = searcher.doc(addr)?;
+            #[cfg(test)]
+            STORED_DOC_FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let s = |fld| d.get_first(fld).and_then(|v| v.as_str()).unwrap_or("");
             let ord = d
                 .get_first(self.fields.ord)
@@ -1824,6 +1853,96 @@ impl DocIndex {
             );
         }
         Ok(())
+    }
+
+    /// Every document key in the index, with how many chunks it has, WITHOUT reading a stored
+    /// record.
+    ///
+    /// `path` is a `STRING` field — untokenized — so its term dictionary holds exactly one term per
+    /// document key, and the postings for that term are that document's chunks. The alternative,
+    /// `iter_chunks`, fetches each chunk's whole stored record (body included) to read two fields
+    /// off it: on a corpus whose index is hundreds of megabytes that is every chunk's text
+    /// decompressed to answer a question about names and counts. The owner measured `kb fd` at tens
+    /// of seconds on `E:/` for exactly that reason.
+    ///
+    /// The count is of LIVE postings, segment by segment, and NOT `doc_freq`: tantivy's `doc_freq`
+    /// includes documents a reindex deleted until the segments merge, so a document indexed twice
+    /// would report twice its chunks. `counting_chunks_per_document_reads_no_stored_record` pins
+    /// both halves against `iter_chunks`, the answer this replaces.
+    ///
+    /// Equal to the highest ord, which is what the callers display: a document's chunks are written
+    /// as ords `1..=N` in one batch and deleted whole, so the number present and the highest are the
+    /// same number.
+    pub fn doc_chunks(&self) -> anyhow::Result<Vec<DocChunks>> {
+        use tantivy::termdict::TermDictionary;
+        use tantivy::DocSet;
+        let searcher = self.reader.searcher();
+        let mut by_key: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+        for seg in searcher.segment_readers() {
+            // The note documents of this segment, as a set of local doc ids. `file_type` is a
+            // `STRING` field too, so "note" is one term and its postings are exactly those chunks —
+            // the same authority the stored `file_type` carried, read without the record.
+            let mut notes: std::collections::HashSet<tantivy::DocId> =
+                std::collections::HashSet::new();
+            {
+                let inv = seg.inverted_index(self.fields.file_type)?;
+                let term = tantivy::Term::from_field_text(self.fields.file_type, NOTE_FILE_TYPE);
+                if let Some(mut postings) = inv
+                    .read_postings(&term, IndexRecordOption::Basic)
+                    .map_err(|e| anyhow::anyhow!("read note postings: {e}"))?
+                {
+                    loop {
+                        let doc = postings.doc();
+                        if doc == tantivy::TERMINATED {
+                            break;
+                        }
+                        notes.insert(doc);
+                        postings.advance();
+                    }
+                }
+            }
+
+            let inv = seg.inverted_index(self.fields.path)?;
+            let dict: &TermDictionary = inv.terms();
+            let mut stream = dict.stream()?;
+            while stream.advance() {
+                let Ok(key) = std::str::from_utf8(stream.key()) else {
+                    continue;
+                };
+                let info = stream.value();
+                let mut postings = inv
+                    .read_postings_from_terminfo(info, IndexRecordOption::Basic)
+                    .map_err(|e| anyhow::anyhow!("read postings for {key}: {e}"))?;
+                let mut live = 0u64;
+                let mut is_note = false;
+                loop {
+                    let doc = postings.doc();
+                    if doc == tantivy::TERMINATED {
+                        break;
+                    }
+                    if seg.is_deleted(doc) {
+                        postings.advance();
+                        continue;
+                    }
+                    live += 1;
+                    is_note |= notes.contains(&doc);
+                    postings.advance();
+                }
+                if live > 0 {
+                    let e = by_key.entry(key.to_string()).or_insert((0, false));
+                    e.0 += live;
+                    e.1 |= is_note;
+                }
+            }
+        }
+        Ok(by_key
+            .into_iter()
+            .map(|(key, (chunks, is_note))| DocChunks {
+                key,
+                chunks,
+                is_note,
+            })
+            .collect())
     }
 
     /// Visit chunks whose indexed char-trigrams satisfy an AND of `grams` (grep prefilter).
@@ -1854,6 +1973,8 @@ impl DocIndex {
         let docs = searcher.search(&query, &DocSetCollector)?;
         for addr in docs {
             let d: TantivyDocument = searcher.doc(addr)?;
+            #[cfg(test)]
+            STORED_DOC_FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let s = |fld| d.get_first(fld).and_then(|v| v.as_str()).unwrap_or("");
             let ord = d
                 .get_first(self.fields.ord)
@@ -4620,6 +4741,63 @@ mod incremental_tests {
         assert!(
             !index_is_stale(&m),
             "and the corpus is therefore not flagged stale forever"
+        );
+    }
+
+    /// A question about document names and chunk COUNTS must not read a single chunk's text.
+    ///
+    /// `iter_chunks` fetches the whole stored record per chunk — body included — so `fd` and `glob`,
+    /// which want only `path` and the highest ord, were decompressing every chunk in the corpus.
+    /// Measured by the owner at tens of seconds on `E:/`. `path` is a `STRING` field, so its term
+    /// dictionary holds exactly one term per document key and the answer is already there.
+    ///
+    /// The second assertion is the guard against how this can go wrong: tantivy's `doc_freq` counts
+    /// documents a reindex DELETED until the segments merge, so a document indexed twice would
+    /// report twice its chunks. The count must come from LIVE postings, not from `doc_freq` — and it
+    /// is checked against `iter_chunks`, the expensive answer it replaces, rather than against a
+    /// hand-written number that would only pin today's chunking.
+    #[test]
+    fn counting_chunks_per_document_reads_no_stored_record() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "# One\n\nalpha\n").unwrap();
+        fs::write(c.path().join("two.md"), "# Two\n\nbravo\n").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        // Reindex one document, so the index carries deleted postings for it.
+        fs::write(c.path().join("one.md"), "# One\n\nalpha rewritten\n").unwrap();
+        index_dir_at(&roots, state.path(), false).unwrap();
+
+        let idx = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
+        let before = STORED_DOC_FETCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let counts = idx.doc_chunks().unwrap();
+        assert_eq!(
+            STORED_DOC_FETCHES.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "not one stored record may be fetched to answer this"
+        );
+
+        // The expensive answer, as the reference: highest ord per path over the live chunk set.
+        let mut expected: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        idx.iter_chunks(|path, ord, _ft, _body| {
+            let e = expected.entry(path.to_string()).or_insert(0);
+            *e = (*e).max(ord);
+        })
+        .unwrap();
+        let got: std::collections::BTreeMap<String, u64> =
+            counts.into_iter().map(|d| (d.key, d.chunks)).collect();
+        assert_eq!(
+            got, expected,
+            "the cheap count must equal the stored-record one, deleted postings and all"
+        );
+        assert!(
+            expected.contains_key("one.md") && expected.contains_key("two.md"),
+            "precondition: both documents are in the index: {expected:?}"
         );
     }
 
