@@ -556,14 +556,23 @@ impl GlossaServer {
             if self.baseline_note_sig(&rel) == Some(cur) {
                 return Freshness::Fresh; // unchanged
             }
-            // Submit and WAIT. This runs synchronously before `read`/`get_source_file` take
-            // their index snapshot, so an early return would have `read` serve the stale chunk it
-            // had just queued. The worker fires `mark_dirty` through `on_committed`.
-            let done = self.worker.submit_and_wait(
-                crate::index::worker::Job::Notes(vec![rel.clone()]),
-                crate::index::worker::Priority::Urgent,
-                crate::index::worker::search_refresh_budget(),
-            );
+            // Submit and WAIT FOR THE WORK. This runs synchronously before `read`/`get_source_file`
+            // take their index snapshot, so an early return would have `read` serve the stale chunk
+            // it had just queued. The worker fires `mark_dirty` through `on_committed`.
+            //
+            // Not `wait(search_refresh_budget())`: that bounds the wait for the RESULT, so a slow
+            // commit made `read` answer from the index with a caveat while the job landed moments
+            // later. `search` can drop one stale hit because it has others; `read` returns exactly
+            // the chunk it was asked for. `Urgent` already bounds the one thing a budget is for
+            // here — how long the worker spins for a PEER process's `index.lock` — so this cannot
+            // hang on a peer, and `stop()` fills every pending slot on shutdown.
+            let done = self
+                .worker
+                .submit(
+                    crate::index::worker::Job::Notes(vec![rel.clone()]),
+                    crate::index::worker::Priority::Urgent,
+                )
+                .wait_for_completion();
             return Freshness::from_refresh(&done, &rel);
         }
         let abs = idx.doc_file(&rel);
@@ -573,11 +582,14 @@ impl GlossaServer {
         if self.baseline_sig(&rel) == Some(cur) {
             return Freshness::Fresh; // unchanged
         }
-        let done = self.worker.submit_and_wait(
-            crate::index::worker::Job::Documents(vec![rel.clone()]),
-            crate::index::worker::Priority::Urgent,
-            crate::index::worker::search_refresh_budget(),
-        );
+        // Waits for the work, for the reason spelled out in the note branch above.
+        let done = self
+            .worker
+            .submit(
+                crate::index::worker::Job::Documents(vec![rel.clone()]),
+                crate::index::worker::Priority::Urgent,
+            )
+            .wait_for_completion();
         Freshness::from_refresh(&done, &rel)
     }
 
@@ -1982,16 +1994,22 @@ impl GlossaServer {
                     return Ok(OneFile::NotIndexed);
                 };
                 // The hand-rolled lock loop that used to live here is gone: the worker owns the
-                // lock and answers contention ONE way. `Urgent` spins to the budget — the same 3 s
-                // this loop waited, now read from one place instead of written out again.
-                match worker.submit_and_wait(
-                    crate::index::worker::Job::Documents(vec![rel.clone()]),
-                    crate::index::worker::Priority::Urgent,
-                    crate::index::worker::search_refresh_budget(),
-                ) {
+                // lock and answers contention ONE way. `Urgent` spins for a peer's lock; the wait
+                // for the WORK is unbounded, because the caller asked for this exact file to be
+                // indexed and there is nothing else to hand back. Bounding it by the search budget
+                // made a busy worker answer "ask again" after 3 s while the job it was asked for
+                // was already running.
+                match worker
+                    .submit(
+                        crate::index::worker::Job::Documents(vec![rel.clone()]),
+                        crate::index::worker::Priority::Urgent,
+                    )
+                    .wait_for_completion()
+                {
                     crate::index::worker::Done::Ran(_) => Ok(OneFile::Done(rel)),
-                    // `Contended` is a peer PROCESS holding the lock; `TimedOut` is our own worker
-                    // still busy with it. Both mean the same thing to the caller: ask again.
+                    // `Contended` is a peer PROCESS holding the lock — ask again. `TimedOut` named
+                    // our own worker still being busy and `wait_for_completion` no longer produces
+                    // it; it stays in the arm because it remains a variant of `Done`.
                     crate::index::worker::Done::Contended
                     | crate::index::worker::Done::TimedOut
                     | crate::index::worker::Done::Cancelled => Ok(OneFile::Busy(rel)),
