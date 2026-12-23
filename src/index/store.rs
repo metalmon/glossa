@@ -1575,9 +1575,33 @@ pub(crate) mod read_fault {
         let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
         f(g.get_or_insert_with(HashMap::new))
     }
+    /// The path shape production will stat: `DocIndex::open_or_create_at` canonicalizes each root
+    /// through `abs_root`, so it stats `<canonical root>/<rel>` while a test arms the path it built
+    /// from `tempdir()`. On a Windows runner those differ — `TEMP` comes back with an 8.3 short
+    /// component (`RUNNER~1`) and canonicalization returns the long one — so an unnormalized key
+    /// was never found and the fault never fired. On Linux the two spellings coincide, which is why
+    /// only one platform showed it.
+    ///
+    /// The parent is normalized rather than the file: a fault may be armed for a path that does not
+    /// exist (that is the point of the absence tests), and `abs_root` falls back to its input when
+    /// canonicalization fails.
+    fn key(abs: &Path) -> PathBuf {
+        match (abs.parent(), abs.file_name()) {
+            (Some(p), Some(n)) => super::abs_root(p).join(n),
+            _ => abs.to_path_buf(),
+        }
+    }
     fn take(map: &'static Mutex<Option<HashMap<PathBuf, Armed>>>, abs: &Path) -> Option<io::Error> {
         with(map, |m| {
-            let a = m.get_mut(abs)?;
+            // Nothing armed is the overwhelmingly common case: answer it without the canonicalize
+            // syscall `key` would cost on every stat of every test.
+            if m.is_empty() {
+                return None;
+            }
+            let a = match m.contains_key(abs) {
+                true => m.get_mut(abs)?,
+                false => m.get_mut(&key(abs))?,
+            };
             if a.remaining == 0 {
                 return None;
             }
@@ -1595,9 +1619,10 @@ pub(crate) mod read_fault {
         kind: io::ErrorKind,
         errno: Option<i32>,
     ) {
+        let k_path = key(abs);
         with(map, |m| {
             m.insert(
-                abs.to_path_buf(),
+                k_path.clone(),
                 Armed {
                     remaining: k,
                     kind,
@@ -1605,7 +1630,7 @@ pub(crate) mod read_fault {
                 },
             );
         });
-        MINE.with(|v| v.borrow_mut().push(abs.to_path_buf()));
+        MINE.with(|v| v.borrow_mut().push(k_path));
     }
     /// Arm the next `k` STATs of `abs` to fail (consulted in `file_sig`).
     pub fn arm_stat(abs: &Path, k: u32, kind: io::ErrorKind, errno: Option<i32>) {

@@ -5813,4 +5813,68 @@ spines = [{ anchor = "Symptom", relations = ["CAUSED_BY", "RESOLVED_BY"] }]
             "and not the indexed one: {text}"
         );
     }
+
+    /// The same property under budget pressure, which is how CI found it missing: `read`'s
+    /// per-document refresh was bounded by `search_refresh_budget()` — the SEARCH budget — and
+    /// `Ticket::wait` bounds the wait for the RESULT, not for a peer's lock. On a loaded runner the
+    /// three seconds ran out, `read` abandoned the wait and served the indexed text with a caveat,
+    /// and the job committed moments later; whether the next call saw the edit was a race, which is
+    /// why this showed up as three intermittently failing Windows tests and never on Linux.
+    ///
+    /// `search` may give up on one stale hit because it has others. `read` returns exactly the
+    /// chunk it was asked for and has nothing else to answer with, so it waits for the work. The
+    /// budget still bounds the thing it was introduced for: how long to spin for a PEER process's
+    /// `index.lock`.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn read_serves_fresh_text_even_when_the_refresh_outlasts_the_search_budget() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        // A queued job cannot be picked up, run and committed inside one millisecond, so the old
+        // `wait(budget)` form times out here every time on every platform.
+        std::env::set_var("GLOSSA_SEARCH_REFRESH_MS", "1");
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha original body\n").unwrap();
+        let roots = vec![Root {
+            label: String::new(),
+            path: corpus.path().into(),
+        }];
+        let srv = GlossaServer::new(
+            roots,
+            state.path().to_path_buf(),
+            Profile::Editor,
+            false,
+            ServerFlags::default(),
+        );
+        srv.freshen_now().await;
+
+        std::fs::write(corpus.path().join("a.md"), "# A\n\nalpha rewritten body\n").unwrap();
+
+        let out = srv
+            .read(Parameters(ReadArgs {
+                path: "a.md".into(),
+                n: 1,
+                include_images: Some(false),
+                page_image: Some(false),
+                raw: Some(true),
+            }))
+            .await
+            .expect("read answers");
+        // Restored before the assertions: a panic between here and the end of the body would
+        // otherwise leave a one-millisecond budget armed for every sibling test.
+        std::env::remove_var("GLOSSA_SEARCH_REFRESH_MS");
+        let text = format!("{:?}", out.content);
+        assert!(
+            text.contains("rewritten"),
+            "a budget too small to finish in bounds the wait for a PEER's lock, not the work: \
+             {text}"
+        );
+        assert!(
+            !text.contains("original"),
+            "and the indexed text is not served with a caveat instead: {text}"
+        );
+    }
 }
