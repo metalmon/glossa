@@ -1957,7 +1957,12 @@ impl GlossaServer {
                     | crate::index::worker::Done::TimedOut
                     | crate::index::worker::Done::Cancelled => Ok(OneFile::Busy(rel)),
                     crate::index::worker::Done::Passed(_) => Ok(OneFile::Done(rel)),
-                    crate::index::worker::Done::Failed(e) => Err(anyhow::anyhow!(e)),
+                    crate::index::worker::Done::Failed(e) => {
+                        tracing::warn!("single-file reindex of {rel} failed: {e}");
+                        Err(anyhow::anyhow!(
+                            "reindexing {rel} failed; the server log has the reason"
+                        ))
+                    }
                 }
             })
             .await
@@ -1996,20 +2001,34 @@ impl GlossaServer {
         let worker = self.worker.clone();
         let s = tokio::task::spawn_blocking(move || {
             let _ = (&roots, &base);
-            match worker.submit_and_wait(
-                crate::index::worker::Job::Rebuild { force: forced },
-                crate::index::worker::Priority::Urgent,
-                crate::index::worker::search_refresh_budget(),
-            ) {
+            // `wait_for_completion`, like the freshness pass: the caller asked for this rebuild
+            // explicitly and wants its counts, and a search budget is not a bound on how long a
+            // whole-corpus pass may take. Reporting `contended: true` on a timeout would also be a
+            // lie — contention is a PEER holding the lock, not our own worker still working.
+            match worker
+                .submit(
+                    crate::index::worker::Job::Rebuild { force: forced },
+                    crate::index::worker::Priority::Urgent,
+                )
+                .wait_for_completion()
+            {
                 crate::index::worker::Done::Passed(stats) => Ok(stats),
-                crate::index::worker::Done::Contended | crate::index::worker::Done::TimedOut => {
-                    Ok(crate::index::store::IndexStats {
-                        contended: true,
-                        ..Default::default()
-                    })
+                crate::index::worker::Done::Contended => Ok(crate::index::store::IndexStats {
+                    contended: true,
+                    ..Default::default()
+                }),
+                // The reason goes to the LOG, not to the client: a store error carries paths and
+                // internals an agent has no use for and should not be handed.
+                crate::index::worker::Done::Failed(e) => {
+                    tracing::warn!("rebuild failed: {e}");
+                    Err(anyhow::anyhow!(
+                        "the rebuild failed; the server log has the reason"
+                    ))
                 }
-                crate::index::worker::Done::Failed(e) => Err(anyhow::anyhow!(e)),
-                other => Err(anyhow::anyhow!("rebuild did not complete: {other:?}")),
+                other => {
+                    tracing::warn!("rebuild did not complete: {other:?}");
+                    Err(anyhow::anyhow!("the rebuild did not complete"))
+                }
             }
         })
         .await

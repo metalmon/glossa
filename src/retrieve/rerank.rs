@@ -321,10 +321,13 @@ fn fresh_pool(
             break;
         }
         refresher.worker.submit_and_wait(
-            crate::index::worker::Job::Documents(std::mem::take(&mut stale)),
+            crate::index::worker::Job::Documents(stale.clone()),
             crate::index::worker::Priority::Urgent,
             left,
         );
+        // `stale` is REPLACED only after a successful reload and refetch. Taking it before the
+        // submission left it empty on the break below, so documents known to be stale were reported
+        // as clean and SERVED stale — a fail-open exactly where the rule is to drop.
         if idx.reload().is_err() {
             break;
         }
