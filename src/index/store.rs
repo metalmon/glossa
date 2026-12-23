@@ -4286,15 +4286,26 @@ pub fn reindex_dirs_at_locked(
     // every `DocIndex::open_or_create_at` logged "written at an older schema version", and (once
     // the CLI reads staleness too) every command took the migrating path. This pass wrote the index
     // at the CURRENT schema, so on a first indexing that is what it records.
-    next.index_schema_version = if manifest.files.is_empty() && manifest.notes.is_empty() {
-        INDEX_SCHEMA_VERSION
-    } else {
-        manifest.index_schema_version
-    };
+    //
+    // "First indexing" needs BOTH tests, and an empty manifest alone is not it: `manifest.json` and
+    // `.glossa/dirsig` are separate files, and `Manifest::load` answers `default()` for an
+    // unparseable one as readily as for a missing one. An index written at an older schema whose
+    // manifest was lost but whose dirsig survived would then have this pass rebuild only the
+    // directories that moved and certify the WHOLE index at the current schema — every other
+    // document keeps the old schema's bytes, `index_is_stale` answers false forever, and both the
+    // warning and its only cure (`kb index`) are suppressed. A genuine first pass has no dirsig
+    // either, so that is the second test.
+    let dirsig_before = read_dirsig(state_base).unwrap_or_default();
+    next.index_schema_version =
+        if manifest.files.is_empty() && manifest.notes.is_empty() && dirsig_before.is_empty() {
+            INDEX_SCHEMA_VERSION
+        } else {
+            manifest.index_schema_version
+        };
     next.save(state_base)?;
     // Advance dirsig, but hold back any dir whose file changed under us (still being written): the
     // lock is held, so the on-disk dirsig is still the value we diffed against (`stored`).
-    let stored = read_dirsig(state_base).unwrap_or_default();
+    let stored = dirsig_before;
     // The map the CALLER diffed against, not a second one read after the writes. Nothing this pass
     // writes can move a key in it (`collect_dir_mtimes` excludes `.glossa`), so a fresh read could
     // differ in exactly one way: a directory changed EXTERNALLY while the pass ran. Settling at
