@@ -301,6 +301,26 @@ struct Shared {
     requeues: std::sync::atomic::AtomicUsize,
 }
 
+/// The manifest, reloaded only when `manifest.json` advances.
+///
+/// `Manifest::load` is a full parse of every indexed file and a search now reads the manifest on
+/// every query, so the gate is one `stat`. Lives on the worker handle rather than on the server so
+/// one cache serves every caller — it was `GlossaServer::with_manifest` before, reachable only from
+/// there.
+#[derive(Default)]
+struct ManifestCache {
+    manifest: crate::index::manifest::Manifest,
+    mtime_nanos: Option<u64>,
+    /// How many times the manifest was actually PARSED, and how many stats `stale_among` made.
+    /// Per-worker, because tests run in parallel and a process-global counter would mix them.
+    #[cfg(test)]
+    parses: usize,
+    #[cfg(test)]
+    stats: usize,
+}
+
+type CommitHook = Arc<dyn Fn() + Send + Sync>;
+
 /// One indexing worker.
 pub struct Worker {
     roots: Vec<Root>,
@@ -308,6 +328,11 @@ pub struct Worker {
     /// `None` for [`Worker::inline`], which has no thread and no queue.
     shared: Option<Arc<Shared>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    cache: Arc<Mutex<ManifestCache>>,
+    /// Run after every job that committed. Carries `mark_dirty`'s WHOLE contract — reader refresh,
+    /// `last_change`, and `dirty` — because only `dirty` gates the graph generalize pass. A hook
+    /// wired to a reader swap alone would stop generalize forever, with no symptom at the seam.
+    on_commit: Arc<Mutex<Option<CommitHook>>>,
 }
 
 impl Drop for Worker {
@@ -333,6 +358,8 @@ impl Worker {
             state_base,
             shared: None,
             thread: None,
+            cache: Arc::new(Mutex::new(ManifestCache::default())),
+            on_commit: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -348,11 +375,15 @@ impl Worker {
             #[cfg(test)]
             requeues: std::sync::atomic::AtomicUsize::new(0),
         });
+        let cache = Arc::new(Mutex::new(ManifestCache::default()));
+        let on_commit: Arc<Mutex<Option<CommitHook>>> = Arc::new(Mutex::new(None));
         let runner = Worker {
             roots: roots.clone(),
             state_base: state_base.clone(),
             shared: Some(shared.clone()),
             thread: None,
+            cache: cache.clone(),
+            on_commit: on_commit.clone(),
         };
         let s = shared.clone();
         let thread = std::thread::Builder::new()
@@ -364,6 +395,8 @@ impl Worker {
             state_base,
             shared: Some(shared),
             thread,
+            cache,
+            on_commit,
         }
     }
 
@@ -439,6 +472,76 @@ impl Worker {
         }
         drop(q);
         shared.cv.notify_all();
+    }
+
+    /// Which of `docs` are stale — their manifest signature no longer matches what is on disk.
+    ///
+    /// A document is stale ONLY if `manifest.files` holds a signature for it. A pool path absent
+    /// from it is not stale: it is a notebook note (notes share this index and its `path` field) or
+    /// a document a peer is indexing right now. Answering otherwise hands every note to a
+    /// `Documents` job, where absent-is-a-DELETE removes it from the index — so the safe direction
+    /// costs one unrefreshed hit and the unsafe one costs the user their notes.
+    ///
+    /// A peer commit cannot be seen here at all: it leaves the manifest MATCHING the files. That
+    /// signal is the manifest mtime, which `Freshener::freshen_reporting_refresh` already reports a
+    /// refresh on, and which also gates this cache.
+    pub fn stale_among(&self, docs: &[String]) -> Vec<String> {
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_cache_if_advanced(&mut c);
+        let mut out = Vec::new();
+        for d in docs {
+            let Some(recorded) = c.manifest.files.get(d).copied() else {
+                continue;
+            };
+            #[cfg(test)]
+            {
+                c.stats += 1;
+            }
+            let abs = crate::index::store::doc_file_in(&self.roots, d);
+            match crate::index::store::file_sig(&abs) {
+                Ok(cur) if cur == recorded => {}
+                // A stat failure is a rename or a delete — the commonest stale hit of all.
+                _ => out.push(d.clone()),
+            }
+        }
+        out
+    }
+
+    fn reload_cache_if_advanced(&self, c: &mut ManifestCache) {
+        let cur = crate::index::manifest::manifest_mtime_nanos(&self.state_base);
+        if Some(cur) != c.mtime_nanos {
+            c.manifest = crate::index::manifest::Manifest::load(&self.state_base);
+            c.mtime_nanos = Some(cur);
+            #[cfg(test)]
+            {
+                c.parses += 1;
+            }
+        }
+    }
+
+    /// Run `hook` after every job that committed.
+    pub fn on_committed(&self, hook: CommitHook) {
+        *self.on_commit.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Did this outcome write anything? An empty batch opened no writer and saved no manifest, so
+    /// there is nothing for a reader to refresh to.
+    fn committed(d: &Done) -> bool {
+        match d {
+            Done::Ran(o) => !o.indexed.is_empty() || !o.removed.is_empty(),
+            Done::Passed => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn manifest_parses_for_test(&self) -> usize {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).parses
+    }
+
+    #[cfg(test)]
+    pub fn stats_for_test(&self) -> usize {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
 
     /// Raise the cancel flag directly, to assert what a cancelled pass leaves behind without
@@ -649,11 +752,22 @@ impl Worker {
                 }
             }
         };
-        match r {
+        let d = match r {
             Ok(d) => d,
             Err(e) if crate::index::store::is_cancelled(&e) => Done::Cancelled,
             Err(e) => Done::Failed(format!("{e:#}")),
+        };
+        if Self::committed(&d) {
+            let hook = self
+                .on_commit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h();
+            }
         }
+        d
     }
 
     /// A freshness pass under the lock this worker already holds.
@@ -1010,6 +1124,133 @@ mod tests {
             crate::index::store::read_dirsig(dir.path()),
             before,
             "the dirsig did not advance, so the next pass re-diffs these directories"
+        );
+    }
+
+    #[test]
+    fn stale_among_names_only_the_documents_whose_signature_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "# A\n\nalpha\n").unwrap();
+        fs::write(dir.path().join("b.md"), "# B\n\nbeta\n").unwrap();
+        crate::index::store::index_dir(dir.path(), true).unwrap();
+        fs::write(dir.path().join("a.md"), "# A\n\nalpha and more\n").unwrap();
+
+        let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
+        assert_eq!(
+            w.stale_among(&["a.md".to_string(), "b.md".to_string()]),
+            vec!["a.md".to_string()]
+        );
+    }
+
+    /// THE data-loss guard. A search pool contains NOTES as well as corpus documents — both live in
+    /// the same index under the same `path` field — so a `stale_among` that answered "absent from
+    /// the corpus root, therefore stale" would hand every note to a `Documents` job, where
+    /// absent-is-a-DELETE removes it. A path not in `manifest.files` is never stale.
+    #[test]
+    fn stale_among_never_names_a_note_or_an_unknown_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "# A\n\nalpha\n").unwrap();
+        crate::index::store::index_dir(dir.path(), true).unwrap();
+        fs::create_dir_all(dir.path().join(".glossa").join("notes")).unwrap();
+        fs::write(
+            dir.path().join(".glossa").join("notes").join("n1.md"),
+            "a note\n",
+        )
+        .unwrap();
+        crate::index::store::reindex_note_locked(dir.path(), "n1.md").unwrap();
+
+        let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
+        let pool = [
+            "n1.md".to_string(),
+            "never-indexed.md".to_string(),
+            "a.md".to_string(),
+        ];
+        assert!(
+            w.stale_among(&pool).is_empty(),
+            "a note and an unknown path are not stale, and a.md has not moved: {:?}",
+            w.stale_among(&pool)
+        );
+    }
+
+    /// `Manifest::load` is a full parse of every indexed file, and a search now reads the manifest
+    /// on every query. The cache is gated on `manifest.json`'s mtime — one `stat` per call, a parse
+    /// only when something reindexed.
+    #[test]
+    fn stale_among_parses_the_manifest_once_until_its_mtime_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "# A\n\nalpha\n").unwrap();
+        crate::index::store::index_dir(dir.path(), true).unwrap();
+
+        let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
+        w.stale_among(&["a.md".to_string()]);
+        w.stale_among(&["a.md".to_string()]);
+        assert_eq!(w.manifest_parses_for_test(), 1, "one parse for two calls");
+
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(dir.path().join("b.md"), "# B\n\nbeta\n").unwrap();
+        crate::index::store::index_dir(dir.path(), true).unwrap();
+        w.stale_among(&["a.md".to_string()]);
+        assert_eq!(
+            w.manifest_parses_for_test(),
+            2,
+            "and a reparse once the manifest advanced"
+        );
+    }
+
+    /// One `stat` per document per call, and the loop above it runs at most three times. On the
+    /// measured share that is 52 ms per small file, so a 200-document pool is already 10 s of stat —
+    /// which is why the search budget bounds the LOOP and not just each submission.
+    #[test]
+    fn stale_among_over_a_large_pool_stats_each_document_once_per_call() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            fs::write(dir.path().join(format!("d{i:02}.md")), "# D\n\nalpha\n").unwrap();
+        }
+        crate::index::store::index_dir(dir.path(), true).unwrap();
+        let pool: Vec<String> = (0..40).map(|i| format!("d{i:02}.md")).collect();
+
+        let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
+        w.stale_among(&pool);
+        assert_eq!(
+            w.stats_for_test(),
+            40,
+            "one stat per document, not one per manifest lookup"
+        );
+    }
+
+    #[test]
+    fn the_commit_hook_fires_once_per_job_and_not_at_all_for_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        fs::write(dir.path().join("a.md"), "# A\n\ndelta\n").unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = fired.clone();
+        let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
+        w.on_committed(Arc::new(move || {
+            f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+
+        w.submit_and_wait(
+            Job::Documents(vec!["a.md".into()]),
+            Priority::Urgent,
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a batch that wrote fires the hook once"
+        );
+
+        w.submit_and_wait(
+            Job::Documents(vec![]),
+            Priority::Urgent,
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "an empty batch committed nothing, so it fires nothing"
         );
     }
 
