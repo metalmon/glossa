@@ -2360,32 +2360,70 @@ pub fn ensure_fresh_at(
     state_base: &Path,
 ) -> anyhow::Result<IndexStats> {
     let manifest = Manifest::load(state_base);
-    let delta = scan_delta_at(roots, state_base, &manifest)?;
-    if delta.changed.is_empty()
-        && delta.removed.is_empty()
-        && delta.notes_changed.is_empty()
-        && delta.notes_removed.is_empty()
-        && delta.empty_mount_roots.is_empty()
-    {
-        return Ok(IndexStats {
-            added: 0,
-            removed: 0,
-            unchanged: delta.next.files.len() + delta.next.notes.len(),
-            ..Default::default()
-        });
+    let nothing_done = || IndexStats {
+        added: 0,
+        removed: 0,
+        unchanged: manifest.files.len() + manifest.notes.len(),
+        ..Default::default()
+    };
+
+    // A stale index SCHEMA still migrates unattended, exactly as it did when this function was a
+    // pre-scan plus `index_dir_at` — the owner's decision, because ending that is a defensible
+    // change and not this one. It stays `index_dir_at_locked`'s job.
+    //
+    // The dirsig comparison is here and not later because today's behaviour depends on it: the
+    // migration was only ever reached BECAUSE a delta sent the call into `index_dir_at`, so a
+    // quiescent stale corpus was left alone. Routing on staleness alone would start wiping and
+    // rebuilding the index from `kb grep` on an untouched corpus. The extra map walk is paid only
+    // on a stale-schema corpus, where a full rebuild may well follow it.
+    if index_is_stale(&manifest) {
+        let cur = dir_mtime_map_at(roots, state_base)?;
+        if read_dirsig(state_base).as_ref() == Some(&cur) {
+            return Ok(nothing_done());
+        }
+        return match index_dir_at(roots, state_base, false) {
+            Ok(s) => Ok(s),
+            Err(e) if is_lock_busy(&e) => Ok(IndexStats::default()),
+            Err(e) => Err(e),
+        };
     }
-    // An empty-mount hold (Task 8) falls through here too, even though this pre-scan's own delta
-    // shows nothing `changed`/`removed`: `index_dir_at`'s locked pass is what actually persists the
-    // dirsig hold-back (see `hold_back_empty_mount_roots`), and skipping it would leave the stale
-    // snapshot to be silently recomputed (and re-logged) on every call without ever sticking.
-    // Something changed → take the lock and index. index_dir_at recomputes the delta FRESH inside
-    // the lock (this pre-scan is lock-free and only decides whether to bother): reusing this delta
-    // across the lock boundary would be unsound — a concurrent indexer could land between, and our
-    // stale file set would then delete what it just added.
-    match index_dir_at(roots, state_base, false) {
-        Ok(s) => Ok(s),
-        Err(e) if is_lock_busy(&e) => Ok(IndexStats::default()),
-        Err(e) => Err(e),
+
+    // The rescan window, which for a one-shot process can only come off disk: `Freshener`'s own
+    // window is a field that is zero in every new process, and a fresh one is always due by
+    // documented contract. Without this, a shell loop (`for f in …; do kb read "$f"; done`) pays a
+    // directory-map walk per iteration.
+    if let Some(t) = read_last_scan_ms(state_base) {
+        if crate::trace::now_ms().saturating_sub(t) < min_rescan_ms() {
+            return Ok(nothing_done());
+        }
+    }
+
+    // No discovery budget and no cancel flag: an unfinished walk here has no background pass to
+    // finish it, so leaving directories for "the next pass" leaves them for nobody. A zero lock
+    // timeout keeps today's answer to a peer holding `index.lock` — one failed `try_lock`, then
+    // carry on — rather than adding a three-second stall to every command run beside a server.
+    let out = crate::index::freshen::Freshener::new(roots.to_vec(), state_base)
+        .without_discovery_budget()
+        .with_lock_timeout(std::time::Duration::ZERO)
+        .freshen(None);
+    match out {
+        crate::index::freshen::Outcome::Ran(s) => {
+            // Only a pass that settled everything records that it looked. A hold — a dir whose file
+            // moved under the pass, a transient read, an empty mount — expects a NEXT pass, and
+            // suppressing that for the window is the opposite of what the hold is for.
+            if s.unsettled_holds == 0 {
+                write_last_scan_ms(state_base, crate::trace::now_ms());
+            }
+            Ok(s)
+        }
+        // `Contended` is a peer PROCESS indexing the same delta: freshness is cooperative here,
+        // coordinated by the lock rather than owned by any one process, and a no-op is the answer
+        // this function has always given. `Skipped` cannot happen — the `Freshener` is built fresh,
+        // so it is always due — and `Cancelled` needs a flag this face does not pass.
+        crate::index::freshen::Outcome::Contended
+        | crate::index::freshen::Outcome::Skipped
+        | crate::index::freshen::Outcome::Cancelled => Ok(IndexStats::default()),
+        crate::index::freshen::Outcome::Failed(e) => Err(anyhow::anyhow!(e)),
     }
 }
 
@@ -2621,9 +2659,6 @@ fn write_dirsig(dir: &Path, map: &BTreeMap<String, u128>) {
 /// suppress every pass until real time caught up.
 ///
 /// [`Freshener`]: crate::index::freshen::Freshener
-// Removed in the commit that wires these into `ensure_fresh_at`; until then the lib build
-// has no caller and `-D warnings` makes dead_code an error.
-#[allow(dead_code)]
 pub(crate) fn read_last_scan_ms(state_base: &Path) -> Option<u64> {
     let raw = std::fs::read_to_string(state_base.join(".glossa").join("lastscan")).ok()?;
     let v = raw.trim().parse::<u64>().ok()?;
@@ -2633,9 +2668,6 @@ pub(crate) fn read_last_scan_ms(state_base: &Path) -> Option<u64> {
 /// Record that discovery completed a walk at `now_ms`. Best-effort by design: the pass has already
 /// happened and failing to note it costs one extra walk, so the signature has nowhere to put an
 /// error and nothing useful to do with one.
-// Removed in the commit that wires these into `ensure_fresh_at`; until then the lib build
-// has no caller and `-D warnings` makes dead_code an error.
-#[allow(dead_code)]
 pub(crate) fn write_last_scan_ms(state_base: &Path, now_ms: u64) {
     let glossa = state_base.join(".glossa");
     if std::fs::create_dir_all(&glossa).is_err() {

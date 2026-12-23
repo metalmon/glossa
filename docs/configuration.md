@@ -42,7 +42,7 @@ ignored) — set it via `--auth-token` or `GLOSSA_MCP_TOKEN` instead. See
 | `GLOSSA_READ_RETRIES` | `3` | Max retry attempts for a transient corpus-read failure. |
 | `GLOSSA_READ_RETRY_BACKOFF_MS` | `200` | Base retry backoff (doubles each attempt). |
 | `GLOSSA_FRESHEN_DEADLINE_MS` | `3000` | Wall-clock budget for the awaited freshen walk+reindex on the read path. |
-| `GLOSSA_MIN_RESCAN_MS` | `2000` | Minimum spacing between freshen stat-walks (absorbs SMB/NFS attribute-cache lag). |
+| `GLOSSA_MIN_RESCAN_MS` | `2000` | Minimum spacing between freshen stat-walks (absorbs SMB/NFS attribute-cache lag). The server keeps this window in memory; a one-shot `kb` command reads it from `.glossa/lastscan`, so a shell loop over many `kb read` calls pays the walk once rather than per call. A pass that held anything back records nothing, because a hold expects the next pass to settle it. |
 | `GLOSSA_SEARCH_REFRESH_MS` | `3000` | How long `search` waits for a stale hit to be re-indexed before dropping it and answering from the rest. Also bounds how long the indexing worker spins for a peer process's `index.lock`. |
 | `GLOSSA_READ_REFRESH_MS` | `60000` | How long `read`, `get_source_file` and the `index` tool wait for the one document they were asked for. Much larger than the search budget: there is nothing else to answer with, so giving up means serving the previously indexed text with a caveat. |
 | `RUST_LOG` | `info,tantivy=warn,pdf_oxide=error` | `tracing`-style log-level filter. Reloadable at runtime — see [security-and-operations.md](security-and-operations.md#reliability--lifecycle). |

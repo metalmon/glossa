@@ -25,6 +25,7 @@ state:
 | `nodes/`, `nodes.sig` | Search index over graph node labels, plus its staleness signature |
 | `ppr_transition.*` | Memory-mapped CSR transition cache for PPR (`.csr`/`.fst`/`.idtab`, a `.json` descriptor and a build lock), rebuilt when the graph changes |
 | `dirsig` | Per-directory signatures, so a freshen scan can skip subtrees that have not changed |
+| `lastscan` | When discovery last completed a walk, so a one-shot `kb` command can honour the rescan window (`GLOSSA_MIN_RESCAN_MS`) that a long-lived server keeps in memory. Deleting it costs one extra walk and nothing else |
 | lock files | Cooperative cross-process locks (`index.lock`, `generalize.lock`, `notebook.lock`, …) |
 
 `.glossa/` is **rebuildable**: deleting it loses only derived state, never source documents;
