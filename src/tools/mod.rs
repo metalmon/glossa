@@ -159,7 +159,7 @@ pub struct ToolOut {
 /// content it reads exactly like an answer — the failure mode [`gather_mentions`] already names,
 /// where a thin-but-confident result is the worst of the three outcomes. The text is unchanged;
 /// only the flag is new.
-fn tool_failure(text: String) -> ToolOut {
+pub(crate) fn tool_failure(text: String) -> ToolOut {
     ToolOut {
         text,
         images: Vec::new(),
@@ -169,7 +169,7 @@ fn tool_failure(text: String) -> ToolOut {
 
 /// Text the tool actually produced — a hit list, an empty-result note, a rewrite hint. Everything
 /// that is not [`tool_failure`] goes back through here, so the two are read side by side.
-fn tool_answer(text: String) -> ToolOut {
+pub(crate) fn tool_answer(text: String) -> ToolOut {
     ToolOut {
         text,
         images: Vec::new(),

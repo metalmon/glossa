@@ -45,6 +45,13 @@ pub struct RerankInfo {
     /// Why the reranker did not apply, when one WAS configured and failed at runtime. `None` covers
     /// both "no reranker configured" and "rerank applied", which `reranked` already distinguishes.
     pub fallback: Option<String>,
+    /// Hits DROPPED because their document was still stale after the refresh loop gave up.
+    ///
+    /// A caller with other hits drops them silently; a caller left with NOTHING must say so. The
+    /// distinction matters because `mcp.rs` fires the graph-recovery pointer on an empty result —
+    /// telling an agent the corpus holds nothing on its query, when matches were found and
+    /// discarded, is a different defect from omitting a caveat.
+    pub dropped_stale: usize,
 }
 
 /// What [`rerank_hits`] actually did. Returned alongside the hits because the two cases are
@@ -344,7 +351,9 @@ pub fn retrieve_with(
             })?;
             let n = pool.len();
             let (mut hits, outcome) = rerank_hits(idx, query, pool, rr, limit.max(1));
+            let before = hits.len();
             hits.retain(|h| !still_stale.contains(&h.path));
+            let dropped_stale = before - hits.len();
             // A reranker that dies at runtime used to be invisible: the hits silently became BM25
             // while `reranked` still said true. Say it on stderr AND in the info, so neither a user
             // watching a session nor a measurement harness mistakes BM25 order for rerank order.
@@ -371,6 +380,7 @@ pub fn retrieve_with(
                     reranked: fallback.is_none(),
                     pool: n,
                     fallback,
+                    dropped_stale,
                 },
             ))
         }
@@ -389,10 +399,12 @@ pub fn retrieve_with(
                     scope,
                 )
             })?;
+            let before = pool.len();
             let pool: Vec<RankedHit> = pool
                 .into_iter()
                 .filter(|h| !still_stale.contains(&h.path))
                 .collect();
+            let dropped_stale = before - pool.len();
             let n = pool.len();
             let bodies: Vec<String> = pool
                 .iter()
@@ -412,6 +424,7 @@ pub fn retrieve_with(
                     reranked: false,
                     pool: n,
                     fallback: None,
+                    dropped_stale,
                 },
             ))
         }

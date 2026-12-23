@@ -3174,6 +3174,10 @@ pub struct BatchOutcome {
     pub removed: Vec<String>,
     /// Not this batch's to touch: outside every root, or a notebook note.
     pub refused: Vec<String>,
+    /// Present in the manifest but unreadable TRANSIENTLY this attempt (per [`is_transient`]) —
+    /// carried forward untouched, neither reindexed nor removed. On a network share a blip is
+    /// ordinary, and treating one as a deletion would let a SEARCH remove documents from the index.
+    pub held: Vec<String>,
 }
 
 /// Is `key` shaped like a document key — a plain relative path that cannot escape a corpus root?
@@ -3272,7 +3276,13 @@ pub fn index_documents_locked_at(
             out.refused.push(rel.clone());
             continue;
         };
-        todo.push((rel.clone(), file_sig(&abs).ok().map(|s| s.size)));
+        // Classify at the FIRST stat. A transient failure is held here, so `index_file_into` is
+        // never attempted for it — and a document that fails this probe is not stat'd twice.
+        match file_sig(&abs) {
+            Ok(sig) => todo.push((rel.clone(), Some(sig.size))),
+            Err(e) if is_transient(&e) => out.held.push(rel.clone()),
+            Err(_) => todo.push((rel.clone(), None)),
+        }
     }
     if todo.is_empty() {
         return Ok(out);
@@ -3296,10 +3306,19 @@ pub fn index_documents_locked_at(
                 sigs.push((rel.clone(), sig));
                 out.indexed.push(rel.clone());
             }
-            // `Ok(None)` and a stat error are the same fact from here: the file is not readable as
-            // a document any more. Removing it is correct for a delete and self-correcting for a
-            // transient failure, since the next pass re-adds it.
-            Ok(None) | Err(_) => {
+            Ok(None) => {
+                writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
+                out.removed.push(rel.clone());
+            }
+            // A TRANSIENT failure is not a delete. On a network share a blip is ordinary — the
+            // measured environment for this product — and treating one as a deletion would let a
+            // SEARCH remove documents from the index, which is the direction with no recovery.
+            // `scan_delta_at` already carries such a document forward rather than dropping it; this
+            // does the same, and the next pass re-stats it.
+            Err(e) if is_transient(&e) => out.held.push(rel.clone()),
+            // A permanent failure (NotFound, a path that is no longer a file) IS a delete: the
+            // commonest stale hit of all is a rename or a deletion.
+            Err(_) => {
                 writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
                 out.removed.push(rel.clone());
             }
@@ -3313,6 +3332,8 @@ pub fn index_documents_locked_at(
     for rel in &out.removed {
         manifest.files.remove(rel);
     }
+    // `out.held` is deliberately absent from both loops: a transiently unreadable document keeps
+    // the signature it had, so the next pass still sees it as needing a look.
     let _ = resolve_reference_links(&idx.roots, &graph, &manifest.files, &links);
     with_writer_retry(|| writer.commit())?;
     manifest.save(state_base)?;
@@ -4468,6 +4489,43 @@ mod incremental_tests {
                 .files
                 .contains_key("b.md"),
             "and gone from the manifest"
+        );
+    }
+
+    /// A TRANSIENT stat failure must not delete. This is the network-share case, which is the
+    /// measured target environment: a blip is ordinary there, and since a SEARCH now submits
+    /// `Documents` jobs for whatever looks stale, treating a blip as a deletion would let a query
+    /// remove documents from the index — the one direction with no recovery. `scan_delta_at`
+    /// already carries such a document forward; so does this.
+    #[test]
+    fn a_transient_stat_failure_holds_the_document_instead_of_deleting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        batch_corpus(dir.path(), &[("a.md", 100), ("b.md", 100)]);
+        let abs = dir.path().join("b.md");
+        read_fault::arm_stat(&abs, 1, std::io::ErrorKind::TimedOut, None);
+
+        let out = index_documents_locked_at(
+            &one_root(dir.path()),
+            dir.path(),
+            &["a.md".to_string(), "b.md".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.held,
+            vec!["b.md"],
+            "the blip is held, not a delete: {out:?}"
+        );
+        assert!(out.removed.is_empty(), "nothing was removed: {out:?}");
+        assert!(
+            searchable(dir.path(), "alpha", "b.md"),
+            "it is still in the index"
+        );
+        assert!(
+            crate::index::manifest::Manifest::load(dir.path())
+                .files
+                .contains_key("b.md"),
+            "and still in the manifest, so the next pass re-stats it"
         );
     }
 

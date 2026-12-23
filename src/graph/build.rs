@@ -1,4 +1,4 @@
-use crate::graph::store::{Edge, GraphStore, Node, Provenance};
+use crate::graph::store::{Connection, Edge, GraphStore, Node, Provenance};
 use crate::index::manifest::FileSig;
 use crate::model::Chunk;
 
@@ -73,11 +73,7 @@ pub fn link_reference(
 // must write over the transaction's `&Connection` and cannot call anything that asks for the guard
 // again. One body per write, so the two forms cannot drift.
 
-pub(crate) fn build_document_c(
-    c: &rusqlite::Connection,
-    path: &str,
-    sig: FileSig,
-) -> anyhow::Result<()> {
+pub(crate) fn build_document_c(c: &Connection, path: &str, sig: FileSig) -> anyhow::Result<()> {
     GraphStore::put_node_c(
         c,
         &Node {
@@ -91,7 +87,7 @@ pub(crate) fn build_document_c(
 }
 
 pub(crate) fn build_section_c(
-    c: &rusqlite::Connection,
+    c: &Connection,
     chunk: &Chunk,
     ord: u64,
     sig: FileSig,
@@ -125,7 +121,7 @@ pub(crate) fn build_section_c(
 }
 
 pub(crate) fn link_sequential_c(
-    c: &rusqlite::Connection,
+    c: &Connection,
     prev_id: &str,
     cur_id: &str,
     sig: FileSig,
@@ -152,7 +148,7 @@ pub(crate) fn link_sequential_c(
 }
 
 pub(crate) fn link_parent_c(
-    c: &rusqlite::Connection,
+    c: &Connection,
     child_id: &str,
     parent_id: &str,
     sig: FileSig,
@@ -179,7 +175,7 @@ pub(crate) fn link_parent_c(
 }
 
 pub(crate) fn link_reference_c(
-    c: &rusqlite::Connection,
+    c: &Connection,
     src_doc: &str,
     dst_doc: &str,
     sig: FileSig,

@@ -27,6 +27,13 @@ static TOOL_PANICS: AtomicU64 = AtomicU64::new(0);
 /// Build `search`'s per-hit anti-loop signal ids: the stable, distinct `path#ord` — the same
 /// copy-ready chunk reference the result body renders. `location` is display-only and now empty
 /// for PDF/split-text chunks, so keying on it would collapse every PDF hit's id to `""` and
+/// Hard ceiling on a `search` window, whatever the caller asks for.
+///
+/// Retrieval now `stat`s every pool document to decide whether it is stale — 52 ms apiece on the
+/// measured share — so an unbounded window turns one query into minutes of filesystem work. The
+/// configured default stays whatever `search_limit_or_default` says; this only stops an outlier.
+const MAX_SEARCH_LIMIT: usize = 200;
+
 /// degenerate the Repeat/Streak tracker.
 fn search_signal_ids(hits: &[crate::index::store::RankedHit]) -> Vec<String> {
     hits.iter()
@@ -315,18 +322,46 @@ impl GlossaServer {
                 .with_cancel(stop.clone()),
         );
         // Built before the literal below moves `roots` and `state_base` into it.
+        let dirty = Arc::new(AtomicBool::new(false));
+        let last_change = Arc::new(AtomicU64::new(0));
+        let cell: Arc<arc_swap::ArcSwapOption<crate::graph::handle::GraphHandle>> =
+            Arc::new(arc_swap::ArcSwapOption::empty());
         let worker = Arc::new(crate::index::worker::Worker::spawn(
             roots.clone(),
             state_base.clone(),
         ));
+        // `on_committed` carries `mark_dirty`'s WHOLE contract: the `last_change` stamp, the `dirty`
+        // flag and the reader refresh. Only `dirty` gates the graph generalize pass (read at
+        // `maintenance_due`, cleared in `run_maintenance`), so a hook wired to the reader swap alone
+        // would stop generalize FOREVER with no symptom at the seam.
+        //
+        // It captures the three Arcs rather than a clone of the server: the worker is owned BY the
+        // server, so a hook holding the server would be a cycle — the worker would never drop and
+        // its thread would never join.
+        {
+            let dirty = dirty.clone();
+            let last_change = last_change.clone();
+            let cell = cell.clone();
+            worker.on_committed(Arc::new(move || {
+                last_change.store(crate::trace::now_ms(), Ordering::Relaxed);
+                dirty.store(true, Ordering::Relaxed);
+                if let Some(h) = cell.load_full() {
+                    if let Err(e) = h.refresh_idx() {
+                        tracing::warn!(
+                            "search index refresh after an indexing job failed (serving may be stale until the next change): {e:#}"
+                        );
+                    }
+                }
+            }));
+        }
         Self {
             roots,
             state_base,
             profile,
             tool_router: router,
             trace,
-            dirty: Arc::new(AtomicBool::new(false)),
-            last_change: Arc::new(AtomicU64::new(0)),
+            dirty,
+            last_change,
             indexing: Arc::new(AtomicUsize::new(0)),
             transient_failures_last_pass: Arc::new(AtomicU64::new(0)),
             permanent_skips_total: Arc::new(AtomicU64::new(0)),
@@ -344,7 +379,7 @@ impl GlossaServer {
                 crate::tools::retrieval_progress::ReaderSignals::new(),
             )),
             dedup_enabled: flags.dedup,
-            cell: Arc::new(arc_swap::ArcSwapOption::empty()),
+            cell,
             build_lock: Arc::new(Mutex::new(())),
             ontology_cache: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
@@ -401,21 +436,40 @@ impl GlossaServer {
     fn search_blocking(
         &self,
         a: SearchArgs,
-    ) -> anyhow::Result<(crate::tools::ToolOut, Vec<crate::index::store::RankedHit>)> {
+    ) -> anyhow::Result<(
+        crate::tools::ToolOut,
+        Vec<crate::index::store::RankedHit>,
+        usize,
+    )> {
         let h = self.handle()?;
         let glossa_dir = self.state_base.join(".glossa");
-        Ok(crate::tools::search(
+        // Clamp the caller-supplied window. Every hit in the pool costs a `stat` in `stale_among`
+        // — 52 ms apiece on the measured share — so an agent asking for thousands would turn one
+        // query into minutes of filesystem work under the index lock.
+        let limit = a
+            .limit
+            .unwrap_or_else(|| crate::retrieve::config::search_limit_or_default(&glossa_dir))
+            .min(MAX_SEARCH_LIMIT);
+        let answer = crate::tools::search::answer(
             &h.idx(),
             &glossa_dir,
             &a.query,
-            a.limit
-                .unwrap_or_else(|| crate::retrieve::config::search_limit_or_default(&glossa_dir)),
+            limit,
             a.glob.as_deref(),
             a.file_type.as_deref(),
             &self.trace,
             a.scope.as_deref(),
             &self.refresher(),
-        ))
+        );
+        let dropped = answer.rerank.as_ref().map_or(0, |r| r.dropped_stale);
+        Ok(match &answer.failed {
+            Some(e) => (crate::tools::tool_failure(e.clone()), Vec::new(), dropped),
+            None => (
+                crate::tools::tool_answer(crate::tools::search::render_for_agent(&answer)),
+                answer.hits,
+                dropped,
+            ),
+        })
     }
 
     /// How a retrieval refreshes a stale hit. One worker, the configured search budget.
@@ -474,10 +528,14 @@ impl GlossaServer {
             if self.baseline_note_sig(&rel) == Some(cur) {
                 return; // unchanged
             }
-            if let Some(_g) = crate::index::lock::try_index_lock(&self.state_base) {
-                let _ = crate::index::store::reindex_note_locked(&self.state_base, &rel);
-                self.mark_dirty();
-            }
+            // Submit and WAIT. This runs synchronously before `read`/`get_source_file` take
+            // their index snapshot, so an early return would have `read` serve the stale chunk it
+            // had just queued. The worker fires `mark_dirty` through `on_committed`.
+            self.worker.submit_and_wait(
+                crate::index::worker::Job::Notes(vec![rel.clone()]),
+                crate::index::worker::Priority::Urgent,
+                crate::index::worker::search_refresh_budget(),
+            );
             return;
         }
         let abs = idx.doc_file(&rel);
@@ -487,11 +545,11 @@ impl GlossaServer {
         if self.baseline_sig(&rel) == Some(cur) {
             return; // unchanged
         }
-        if let Some(_g) = crate::index::lock::try_index_lock(&self.state_base) {
-            let _ =
-                crate::index::store::index_one_file_locked_at(&self.roots, &self.state_base, &rel);
-            self.mark_dirty();
-        }
+        self.worker.submit_and_wait(
+            crate::index::worker::Job::Documents(vec![rel.clone()]),
+            crate::index::worker::Priority::Urgent,
+            crate::index::worker::search_refresh_budget(),
+        );
     }
 
     /// Return the list of enabled tools (for config generation — not test-only).
@@ -575,7 +633,15 @@ impl GlossaServer {
                         Some(&h.graph),
                         &spec,
                         &self.trace,
-                        &self.refresher(),
+                        // A ZERO budget: this is a recovery probe reached from a SYNC method
+                        // several frames below an async handler, so it must not block the runtime
+                        // the way `search` would. With no budget the loop refreshes nothing and
+                        // simply drops a stale hit — the right trade for a probe whose job is to
+                        // suggest alternatives, not to be authoritative.
+                        &crate::retrieve::rerank::Refresher {
+                            worker: &self.worker,
+                            budget: std::time::Duration::ZERO,
+                        },
                     )
                 }
                 Err(_) => crate::tools::recovery::repeat_nudge(tool),
@@ -1529,12 +1595,12 @@ impl GlossaServer {
         // CURRENT-THREAD runtime (`service.rs:245`), where `block_in_place` panics.
         let me = self.clone();
         let args = a.clone();
-        let (mut out, hits) = tokio::task::spawn_blocking(move || me.search_blocking(args))
-            .await
-            .map_err(|e| internal(anyhow::anyhow!("search task failed: {e}")))?
-            .map_err(internal)?;
+        let (mut out, hits, dropped_stale) =
+            tokio::task::spawn_blocking(move || me.search_blocking(args))
+                .await
+                .map_err(|e| internal(anyhow::anyhow!("search task failed: {e}")))?
+                .map_err(internal)?;
         let h = self.handle().map_err(internal)?;
-        let glossa_dir = self.state_base.join(".glossa");
         // Nothing in the text: the reasoning graph may still name this. Appended only here, on
         // `search` only, and only when the graph is live — see
         // `recovery::graph_pointer_for_empty_search` for the measurements that drew those lines
@@ -1543,7 +1609,15 @@ impl GlossaServer {
         // `cfg!` as well as the flag: a build without the graph would otherwise parse the ontology
         // and query an empty stub on EVERY search that found nothing, for an answer that cannot
         // exist.
-        if hits.is_empty() && self.graph_on && cfg!(feature = "graph") && !a.raw.unwrap_or(false) {
+        // `dropped_stale == 0` is the drop rule's last row: a result emptied by DROPPING already
+        // says so in its own text, and firing the graph pointer on top would tell the agent the
+        // corpus holds nothing on a query where matches were found and discarded.
+        if hits.is_empty()
+            && dropped_stale == 0
+            && self.graph_on
+            && cfg!(feature = "graph")
+            && !a.raw.unwrap_or(false)
+        {
             let spec = crate::tools::ChainSpec::from_ontology(&self.ontology());
             if let Some(pointer) = crate::tools::recovery::graph_pointer_for_empty_search(
                 &h.idx(),
@@ -1841,22 +1915,28 @@ impl GlossaServer {
             let roots = self.roots.clone();
             let base = self.state_base.clone();
             let want = p.to_string();
+            let worker = self.worker.clone();
             let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<OneFile> {
                 let idx = crate::index::store::DocIndex::open_or_create_at(&roots, &base)?;
                 let Some(rel) = idx.canonical_document_path(&want) else {
                     return Ok(OneFile::NotIndexed);
                 };
-                // Explicit call — bounded wait for the lock (mirror freshen_blocking's loop, ~3s).
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                loop {
-                    if let Some(_g) = crate::index::lock::try_index_lock(&base) {
-                        crate::index::store::index_one_file_locked_at(&roots, &base, &rel)?;
-                        return Ok(OneFile::Done(rel));
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(OneFile::Busy(rel));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                // The hand-rolled lock loop that used to live here is gone: the worker owns the
+                // lock and answers contention ONE way. `Urgent` spins to the budget — the same 3 s
+                // this loop waited, now read from one place instead of written out again.
+                match worker.submit_and_wait(
+                    crate::index::worker::Job::Documents(vec![rel.clone()]),
+                    crate::index::worker::Priority::Urgent,
+                    crate::index::worker::search_refresh_budget(),
+                ) {
+                    crate::index::worker::Done::Ran(_) => Ok(OneFile::Done(rel)),
+                    // `Contended` is a peer PROCESS holding the lock; `TimedOut` is our own worker
+                    // still busy with it. Both mean the same thing to the caller: ask again.
+                    crate::index::worker::Done::Contended
+                    | crate::index::worker::Done::TimedOut
+                    | crate::index::worker::Done::Cancelled => Ok(OneFile::Busy(rel)),
+                    crate::index::worker::Done::Passed => Ok(OneFile::Done(rel)),
+                    crate::index::worker::Done::Failed(e) => Err(anyhow::anyhow!(e)),
                 }
             })
             .await
@@ -1872,7 +1952,8 @@ impl GlossaServer {
                 OneFile::Done(rel) => (rel, true),
             };
             if done {
-                self.mark_dirty();
+                // No `mark_dirty()` here: the worker fires it through `on_committed` for every job
+                // that actually wrote, so doing it again would only re-swap the reader.
                 return Ok(CallToolResult::success(vec![Content::text(format!(
                     "reindexed {rel} in {}",
                     crate::cli_fmt::format_elapsed(started.elapsed())

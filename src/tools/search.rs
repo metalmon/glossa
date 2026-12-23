@@ -106,8 +106,19 @@ pub fn answer(
 pub fn render_for_agent(a: &SearchAnswer) -> String {
     // Zero hits is an ANSWER, not a failure: the caller asked whether the corpus says something
     // and learned that it does not.
+    let dropped = a.rerank.as_ref().map_or(0, |r| r.dropped_stale);
     let body = if a.hits.is_empty() {
-        "(no results)".to_string()
+        if dropped > 0 {
+            // Emptied by DROPPING, not by finding nothing. The agent must not be told the corpus is
+            // silent on its query when matches were found and discarded — that is a different
+            // defect from omitting a caveat, and `mcp.rs` reads this case to suppress the
+            // graph-recovery pointer.
+            format!(
+                "(no results that could be served: {dropped} match(es) were found but their                  documents changed on disk and could not be re-indexed in time — try again)"
+            )
+        } else {
+            "(no results)".to_string()
+        }
     } else {
         a.hits
             .iter()

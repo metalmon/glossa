@@ -490,26 +490,41 @@ impl Worker {
     /// signal is the manifest mtime, which `Freshener::freshen_reporting_refresh` already reports a
     /// refresh on, and which also gates this cache.
     pub fn stale_among(&self, docs: &[String]) -> Vec<String> {
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_cache_if_advanced(&mut c);
-        let mut out = Vec::new();
-        for d in docs {
-            let Some(recorded) = c.manifest.files.get(d).copied() else {
-                continue;
-            };
+        // Copy the signatures out and RELEASE the mutex before touching the filesystem. On the
+        // measured share a stat is 52 ms, so holding the cache across a whole pool would block
+        // every other caller of it for seconds — and the server's baseline lookups share this cache.
+        let (recorded, forced) = {
+            let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            self.reload_cache_if_advanced(&mut c);
             #[cfg(test)]
             {
-                c.stats += 1;
-                if c.always_stale {
-                    out.push(d.clone());
-                    continue;
-                }
+                c.stats += docs
+                    .iter()
+                    .filter(|d| c.manifest.files.contains_key(*d))
+                    .count();
             }
-            let abs = crate::index::store::doc_file_in(&self.roots, d);
+            let pairs: Vec<(String, crate::index::manifest::FileSig)> = docs
+                .iter()
+                .filter_map(|d| c.manifest.files.get(d).map(|s| (d.clone(), *s)))
+                .collect();
+            #[cfg(test)]
+            let forced = c.always_stale;
+            #[cfg(not(test))]
+            let forced = false;
+            (pairs, forced)
+        };
+        if forced {
+            return recorded.into_iter().map(|(d, _)| d).collect();
+        }
+        let mut out = Vec::new();
+        for (d, sig) in recorded {
+            let abs = crate::index::store::doc_file_in(&self.roots, &d);
             match crate::index::store::file_sig(&abs) {
-                Ok(cur) if cur == recorded => {}
-                // A stat failure is a rename or a delete — the commonest stale hit of all.
-                _ => out.push(d.clone()),
+                Ok(cur) if cur == sig => {}
+                // A stat failure is a rename or a delete — the commonest stale hit of all. It may
+                // also be a transient blip; the BATCH classifies that and holds rather than
+                // deleting, which is where that decision belongs.
+                _ => out.push(d),
             }
         }
         out
