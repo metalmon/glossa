@@ -2603,6 +2603,50 @@ fn write_dirsig(dir: &Path, map: &BTreeMap<String, u128>) {
     let _ = crate::index::manifest::atomic_write(&glossa.join("dirsig"), s.as_bytes());
 }
 
+/// Epoch milliseconds of the last COMPLETED discovery walk, or `None` when there is no usable
+/// stamp.
+///
+/// This is how a ONE-SHOT process honours the rescan window at all. [`Freshener`]'s own window
+/// lives in a field that is zero in every new process, and by documented contract a fresh
+/// `Freshener` is always due. Nor can the window ride an existing file: a pass that finds nothing
+/// changed writes neither the manifest nor `dirsig` — both return early — so neither mtime records
+/// when we last *looked*.
+///
+/// Its own file rather than a manifest field, because a field would make every no-op pass save the
+/// manifest in order to record that it looked: a full-file read-modify-write (≈19 MB extrapolated
+/// at 100k documents) to record that nothing happened.
+///
+/// Anything unusable reads as `None`, which means DUE — absent, empty, unparseable, or a value in
+/// the future. The last is the one worth naming: a clock that jumped forward would otherwise
+/// suppress every pass until real time caught up.
+///
+/// [`Freshener`]: crate::index::freshen::Freshener
+// Removed in the commit that wires these into `ensure_fresh_at`; until then the lib build
+// has no caller and `-D warnings` makes dead_code an error.
+#[allow(dead_code)]
+pub(crate) fn read_last_scan_ms(state_base: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(state_base.join(".glossa").join("lastscan")).ok()?;
+    let v = raw.trim().parse::<u64>().ok()?;
+    (v <= crate::trace::now_ms()).then_some(v)
+}
+
+/// Record that discovery completed a walk at `now_ms`. Best-effort by design: the pass has already
+/// happened and failing to note it costs one extra walk, so the signature has nowhere to put an
+/// error and nothing useful to do with one.
+// Removed in the commit that wires these into `ensure_fresh_at`; until then the lib build
+// has no caller and `-D warnings` makes dead_code an error.
+#[allow(dead_code)]
+pub(crate) fn write_last_scan_ms(state_base: &Path, now_ms: u64) {
+    let glossa = state_base.join(".glossa");
+    if std::fs::create_dir_all(&glossa).is_err() {
+        return;
+    }
+    let _ = crate::index::manifest::atomic_write(
+        &glossa.join("lastscan"),
+        now_ms.to_string().as_bytes(),
+    );
+}
+
 /// Index one file into an already-open writer + graph: drops the file's old chunks and
 /// auto-graph-by-source, extracts chunks, writes each chunk + builds the structural graph
 /// (Document/Section nodes, sequential/hierarchy edges), and appends the file's outgoing links
@@ -4550,6 +4594,211 @@ mod incremental_tests {
     use std::fs;
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
+    /// Every unusable stamp must read as DUE. A corrupt or clock-skewed value that read as "we
+    /// looked recently" would gate the pass for as long as it stayed wrong — and in the future
+    /// case, for as long as it took real time to catch up.
+    #[test]
+    fn an_unreadable_last_scan_reads_as_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let glossa = dir.path().join(".glossa");
+        fs::create_dir_all(&glossa).unwrap();
+        let p = glossa.join("lastscan");
+
+        assert_eq!(read_last_scan_ms(dir.path()), None, "absent");
+
+        fs::write(&p, "").unwrap();
+        assert_eq!(read_last_scan_ms(dir.path()), None, "empty");
+
+        fs::write(&p, "garbage").unwrap();
+        assert_eq!(read_last_scan_ms(dir.path()), None, "unparseable");
+
+        fs::write(&p, (crate::trace::now_ms() + 86_400_000).to_string()).unwrap();
+        assert_eq!(read_last_scan_ms(dir.path()), None, "a day in the future");
+
+        let now = crate::trace::now_ms();
+        fs::write(&p, now.to_string()).unwrap();
+        assert_eq!(
+            read_last_scan_ms(dir.path()),
+            Some(now),
+            "a usable stamp reads back"
+        );
+    }
+
+    /// Recording that we looked is best-effort: the pass has already happened, and failing to note
+    /// it costs one extra walk. A command must not fail because of it.
+    #[test]
+    fn a_last_scan_write_failure_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // A FILE where `.glossa/` would go, so `create_dir_all` cannot succeed on either platform.
+        let state = dir.path().join("state");
+        fs::write(&state, b"not a directory").unwrap();
+        write_last_scan_ms(&state, crate::trace::now_ms());
+        assert_eq!(
+            read_last_scan_ms(&state),
+            None,
+            "nothing was written, and nothing panicked"
+        );
+    }
+
+    /// Two directories, one changed: the pass must re-stat only that one. This is the benefit the
+    /// whole task exists for — before it, any delta sent the CLI through a full corpus pass.
+    #[test]
+    fn a_cli_freshen_reindexes_only_the_changed_directory() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::create_dir_all(c.path().join("a")).unwrap();
+        fs::create_dir_all(c.path().join("b")).unwrap();
+        fs::write(c.path().join("a").join("one.md"), "alpha").unwrap();
+        fs::write(c.path().join("b").join("two.md"), "bravo").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+
+        fs::write(c.path().join("a").join("late.md"), "late").unwrap();
+        rescan_probe::take();
+        ensure_fresh_at(&roots, state.path()).unwrap();
+        let walked = rescan_probe::take();
+        assert!(
+            walked.iter().any(|p| p.ends_with("a")),
+            "the changed directory is re-stat'd: {walked:?}"
+        );
+        assert!(
+            !walked.iter().any(|p| p.ends_with("b")),
+            "the untouched one is NOT: {walked:?}"
+        );
+    }
+
+    /// The window a one-shot process honours through `.glossa/lastscan`, and the proof that it is
+    /// the window doing it: clearing the stamp lets the same call through.
+    ///
+    /// The first pass is deliberately QUIESCENT. A pass that indexes a just-written file holds its
+    /// directory (it may still be mid-copy), and a held directory must not have the next pass
+    /// suppressed — so such a pass writes no stamp, by design.
+    #[test]
+    fn a_cli_freshen_inside_the_window_does_nothing() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+
+        ensure_fresh_at(&roots, state.path()).unwrap();
+        assert!(
+            read_last_scan_ms(state.path()).is_some(),
+            "a pass that settled everything records that it looked"
+        );
+
+        fs::write(c.path().join("late.md"), "late").unwrap();
+        let gated = ensure_fresh_at(&roots, state.path()).unwrap();
+        assert_eq!(gated.added, 0, "inside the window, nothing is walked");
+        assert!(
+            !Manifest::load(state.path()).files.contains_key("late.md"),
+            "and nothing is indexed"
+        );
+
+        fs::remove_file(state.path().join(".glossa").join("lastscan")).unwrap();
+        let after = ensure_fresh_at(&roots, state.path()).unwrap();
+        assert_eq!(
+            after.added, 1,
+            "without the stamp the very same call indexes it — the window was the only thing \
+             holding it back"
+        );
+    }
+
+    /// The owner's decision: a stale-schema corpus still migrates unattended from any CLI command,
+    /// exactly as it did before freshness moved. Ending that is defensible and is not this change.
+    #[test]
+    fn a_stale_schema_corpus_still_migrates_from_the_cli() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        let mut m = Manifest::load(state.path());
+        m.index_schema_version = INDEX_SCHEMA_VERSION - 1;
+        m.save(state.path()).unwrap();
+
+        fs::write(c.path().join("late.md"), "late").unwrap();
+        ensure_fresh_at(&roots, state.path()).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).index_schema_version,
+            INDEX_SCHEMA_VERSION,
+            "a delta on a stale-schema corpus still rebuilds it at the current schema"
+        );
+    }
+
+    /// The other half of that decision, and the one a naive wrapper gets wrong: today the migration
+    /// is only reached BECAUSE a delta sends the call into `index_dir_at`. A quiescent stale corpus
+    /// is left alone, and must stay left alone — otherwise `kb grep` on an untouched corpus starts
+    /// wiping and rebuilding the index.
+    #[test]
+    fn a_stale_schema_corpus_with_no_delta_is_left_alone() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        let mut m = Manifest::load(state.path());
+        m.index_schema_version = INDEX_SCHEMA_VERSION - 1;
+        m.save(state.path()).unwrap();
+
+        ensure_fresh_at(&roots, state.path()).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).index_schema_version,
+            INDEX_SCHEMA_VERSION - 1,
+            "nothing changed on disk, so nothing is rebuilt"
+        );
+    }
+
+    /// An unmounted share answers `NotFound` for every document under it. The guard that turns that
+    /// into a HOLD rather than a mass delete lives in the locked pass, so the wrapper must still
+    /// reach it — and must not record that it looked, because a hold expects a next pass.
+    #[test]
+    fn an_empty_mount_hold_still_reaches_the_locked_pass() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        fs::write(c.path().join("two.md"), "bravo").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        assert_eq!(Manifest::load(state.path()).files.len(), 2);
+
+        let gone = tempfile::tempdir().unwrap();
+        let empty_roots = [Root {
+            label: String::new(),
+            path: gone.path().into(),
+        }];
+        let stats = ensure_fresh_at(&empty_roots, state.path()).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).files.len(),
+            2,
+            "an unmounted root removes NOTHING: {stats:?}"
+        );
+        assert!(
+            read_last_scan_ms(state.path()).is_none(),
+            "a pass carrying holds does not suppress the next one: {stats:?}"
+        );
+    }
+
     fn one_root(dir: &std::path::Path) -> Vec<crate::root::Root> {
         vec![crate::root::Root {
             label: String::new(),
