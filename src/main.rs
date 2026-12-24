@@ -1642,6 +1642,13 @@ fn export_env_overrides(c: &glossa::config::DeploymentConfig) {
             c.retrieval.min_rescan_ms.map(|n| n.to_string()),
         ),
     );
+    export_if_resolved(
+        "GLOSSA_FRESHEN_DUTY_PCT",
+        pick_env_file(
+            "GLOSSA_FRESHEN_DUTY_PCT",
+            c.retrieval.freshen_duty_pct.map(|n| n.to_string()),
+        ),
+    );
     // [limits]/overload — Spec C (all env-only serve guards). Each is opt-in (no built-in default
     // here): leaving it unset when neither env nor file supplies a value is the correct behavior.
     export_if_resolved(

@@ -101,6 +101,11 @@ pub struct RetrievalSection {
     /// Milliseconds — maps to `GLOSSA_MIN_RESCAN_MS` (default 2000).
     #[serde(default)]
     pub min_rescan_ms: Option<u64>,
+    /// Percent of wall time freshness passes may occupy — maps to `GLOSSA_FRESHEN_DUTY_PCT`
+    /// (default 2). Clamped to 1..50 where it is used. Raise it only for a corpus whose roots are
+    /// all network shares, where a filesystem watcher cannot help.
+    #[serde(default)]
+    pub freshen_duty_pct: Option<u32>,
 }
 
 /// `[logging]` — Spec C. `format` = `json|text` (→ `GLOSSA_LOG_FORMAT`); `level` = RUST_LOG-style.
@@ -249,6 +254,7 @@ read_retries = 3
 read_retry_backoff_ms = 200
 freshen_deadline_ms = 3000
 min_rescan_ms = 300
+freshen_duty_pct = 7
 
 [logging]
 format = "json"
@@ -274,6 +280,7 @@ level = "info"
         assert_eq!(cfg.limits.max_body_bytes, Some(4_000_000));
         assert_eq!(cfg.retrieval.read_retries, Some(3));
         assert_eq!(cfg.retrieval.min_rescan_ms, Some(300));
+        assert_eq!(cfg.retrieval.freshen_duty_pct, Some(7));
         assert_eq!(cfg.logging.format.as_deref(), Some("json"));
         let tls = cfg.tls.expect("[tls] present");
         assert_eq!(

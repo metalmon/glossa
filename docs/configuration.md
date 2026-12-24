@@ -120,6 +120,7 @@ rather than duplicating the file.
 | `[retrieval].read_retry_backoff_ms` | `GLOSSA_READ_RETRY_BACKOFF_MS` |
 | `[retrieval].freshen_deadline_ms` | `GLOSSA_FRESHEN_DEADLINE_MS` |
 | `[retrieval].min_rescan_ms` | `GLOSSA_MIN_RESCAN_MS` |
+| `[retrieval].freshen_duty_pct` | `GLOSSA_FRESHEN_DUTY_PCT` |
 | `[logging].format` | `GLOSSA_LOG_FORMAT` |
 | `[logging].level` | `RUST_LOG` (env still overrides the file) |
 

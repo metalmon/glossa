@@ -1054,7 +1054,7 @@ impl GlossaServer {
     /// copy of the tests. `interval_for` is the one derivation now; why the share is the knob and
     /// why both ends are clamped is documented there, once.
     fn next_interval(last_pass: Duration) -> Duration {
-        crate::index::freshness::interval_for(last_pass, crate::index::freshness::DEFAULT_DUTY_PCT)
+        crate::index::freshness::interval_for(last_pass, crate::index::store::freshen_duty_pct())
     }
 
     /// Test convenience: the pre-split single-root shape — one co-located root that is both the sole

@@ -49,6 +49,11 @@ read_retries = 3                 # default: 3
 read_retry_backoff_ms = 200      # default: 200
 freshen_deadline_ms = 3000       # default: 3000
 min_rescan_ms = 2000             # default: 2000 — minimum spacing between freshen stat-walks
+# Percent of wall time freshness passes may occupy; the interval between them is derived from it,
+# so raising it shortens the interval proportionally and costs that share. Clamped to 1..50.
+# Leave it alone unless every root is a network share: a filesystem watcher cannot serve one, so
+# the scan period is the only lever there. On a local root a watcher gives seconds instead.
+freshen_duty_pct = 2             # default: 2
 
 [logging]                      # Spec C
 format = "json"                # "json" (one object per line) or "text" (default)
