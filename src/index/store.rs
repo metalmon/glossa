@@ -2174,6 +2174,8 @@ pub fn dir_mtime_map_at_cancellable(
     state_base: &Path,
     cancel: CancelCheck<'_>,
 ) -> anyhow::Result<BTreeMap<String, DirSig>> {
+    #[cfg(test)]
+    pass_order_probe::record("map");
     let mut map: BTreeMap<String, DirSig> = BTreeMap::new();
     // The indexing path had nine `warn!` and no `info!` at all, so a healthy pass wrote nothing and
     // an operator could not tell "running" from "stuck" — reported by an embedded host whose
@@ -2414,6 +2416,8 @@ pub fn scan_delta_at(
     state_base: &Path,
     manifest: &Manifest,
 ) -> anyhow::Result<Delta> {
+    #[cfg(test)]
+    pass_order_probe::record("delta");
     let mut d = Delta::default();
     let mut stat_failed: Vec<String> = Vec::new();
     for r in roots {
@@ -2918,6 +2922,26 @@ fn announce_absent_dirsig_once(state_base: &Path) {
         state_base = %state_base.display(),
         "no readable directory signature: re-diffing every directory once, spread across passes"
     );
+}
+
+/// Test-only record of the order a pass does its two walks in, as a sequence of `"map"`/`"delta"`.
+///
+/// One probe rather than two counters, because both things that need pinning are in the sequence:
+/// how many times the directory map was walked, and whether that happened before the delta. The
+/// answer has to be exactly `["map", "delta"]` for the CLI pass — the dirsig it stores must come
+/// from the map it diffed AGAINST, or a file edited between the two gets its new state folded into
+/// the signature while the manifest keeps the old one, and the next pass answers `Fresh` to an
+/// edit that is then invisible.
+#[cfg(test)]
+pub(crate) mod pass_order_probe {
+    use std::cell::RefCell;
+    thread_local! { static SEQ: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
+    pub fn record(what: &'static str) {
+        SEQ.with(|s| s.borrow_mut().push(what));
+    }
+    pub fn take() -> Vec<&'static str> {
+        SEQ.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
 }
 
 /// Test-only spy on [`announce_absent_dirsig_once`], counting PER state directory so parallel tests
@@ -5939,6 +5963,38 @@ alpha beta
             states[0].1.path(),
             states[1].1.path(),
             "precondition: two distinct state directories, each announced on its own"
+        );
+    }
+
+    /// The CLI pass must settle its signature from the map it diffed AGAINST, which means walking
+    /// that map once, before the delta.
+    ///
+    /// Before this, both of `index_dir_at_locked`'s write sites walked their own map AFTER the
+    /// delta. With the fold in place that is a LOSS, not a delay: a file edited after
+    /// `scan_delta_at` read its `file_sig` but before the map walk reached its directory has its
+    /// new state folded into the STORED signature while the manifest keeps the old one — the next
+    /// pass compares equal, answers `Fresh`, and the edit is invisible until something else moves
+    /// in that directory. `reindex_dirs_at_locked` already takes its caller's map for this reason.
+    #[test]
+    fn the_cli_pass_walks_the_directory_map_once_and_before_its_delta() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        let doc = a.path().join("seed.md");
+        std::fs::write(&doc, "# Seed\nbody\n").unwrap();
+        age(&doc, 3600);
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        let _ = pass_order_probe::take();
+
+        let stats = index_dir_at(&roots, state.path(), true).unwrap();
+        assert_eq!(stats.added, 1, "precondition: the pass had work to do");
+        assert_eq!(
+            pass_order_probe::take(),
+            vec!["map", "delta"],
+            "the directory map is walked exactly once, and before the delta it is settled against"
         );
     }
 
