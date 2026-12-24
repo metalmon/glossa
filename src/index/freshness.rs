@@ -236,7 +236,7 @@ impl Freshness {
             &self.event_flag,
             || self.pass(),
             |cost| self.next_interval(cost),
-            |d, s, f| self.sleep_interruptibly(d, s, f),
+            |d, fl, s, f| self.sleep_interruptibly(d, fl, s, f),
         );
     }
 
@@ -255,18 +255,31 @@ impl Freshness {
 
     /// Sleep in slices so a raised stop flag is noticed promptly rather than at the end of an hour.
     /// Returns false when the caller asked to stop.
-    fn sleep_interruptibly(&self, total: Duration, stop: &AtomicBool, flag: &EventFlag) -> bool {
+    /// `floor` is the earliest a raised flag may end this wait, measured from when it starts.
+    fn sleep_interruptibly(
+        &self,
+        total: Duration,
+        floor: Duration,
+        stop: &AtomicBool,
+        flag: &EventFlag,
+    ) -> bool {
         const SLICE: Duration = Duration::from_millis(250);
         let mut left = total;
+        let mut slept = Duration::ZERO;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            // A raised flag ends the wait early on the same 250 ms turn `stop` is checked on. No
-            // poll is added — the slice loop IS the poll, and 250 ms is already the resolution of
-            // every wake-up here. The loop re-reads the flag after this returns and decides what the
-            // event is worth; this only stops waiting out an interval that is no longer the answer.
-            if flag.is_raised() {
+            // A raised flag ends the wait early on the same 250 ms turn `stop` is checked on — but
+            // NOT before the floor. The flag that shortened this wait is still raised when the wait
+            // begins (it is taken at the top of the next turn, after this returns), so a version
+            // that ended on any raised flag returned on its first slice and never waited the floor
+            // out at all: a sustained writer then ran passes back-to-back at 100 % duty, which is
+            // the failure the floor exists to prevent. Found by a security review.
+            //
+            // No poll is added by any of this — the slice loop IS the poll, and 250 ms is already
+            // the resolution of every wake-up here.
+            if flag.is_raised() && slept >= floor {
                 return true;
             }
             if left.is_zero() {
@@ -275,6 +288,7 @@ impl Freshness {
             let nap = left.min(SLICE);
             std::thread::sleep(nap);
             left -= nap;
+            slept += nap;
         }
     }
 }
@@ -286,14 +300,22 @@ fn run_loop(
     flag: &EventFlag,
     mut pass: impl FnMut() -> Outcome,
     mut interval: impl FnMut(Duration) -> Duration,
-    sleep: impl Fn(Duration, &AtomicBool, &EventFlag) -> bool,
+    sleep: impl Fn(Duration, Duration, &AtomicBool, &EventFlag) -> bool,
 ) {
     let mut wait = Duration::ZERO; // the first pass is immediate
                                    // The cost of the last pass that RAN, which is what both the interval and the event floor are
                                    // derived from. An attempt that went nowhere measured nothing and must not re-time anything.
     let mut last_ran_cost = Duration::ZERO;
     loop {
-        if !sleep(wait, stop, flag) {
+        // The floor travels INTO the sleep rather than being folded into `wait` beforehand: the
+        // flag that shortens a wait is still raised when that wait begins, so only the sleep can
+        // tell "end early, the floor has passed" from "end immediately". One expression of the
+        // rule, in the one place that can enforce it.
+        let floor = event_floor(
+            last_ran_cost,
+            Duration::from_millis(crate::index::store::min_rescan_ms()),
+        );
+        if !sleep(wait, floor, stop, flag) {
             return;
         }
         // Snapshot and clear BEFORE the pass. Clearing after would lose an edit that landed, during
@@ -309,16 +331,6 @@ fn run_loop(
             // this attempt consumed is still owed. Without this a `Cancelled` pass — a search's
             // urgent refresh killing the walk — silently discards a real event.
             flag.put_back();
-        }
-        // Either put back above, or raised while the pass ran. Both mean the next pass is owed
-        // sooner than the interval, and `min` is what guarantees an event can only ever move a pass
-        // EARLIER: phrased as "shorten the remaining wait to the floor", a late event would push out
-        // a pass that was about to run.
-        if flag.is_raised() {
-            wait = wait.min(event_floor(
-                last_ran_cost,
-                Duration::from_millis(crate::index::store::min_rescan_ms()),
-            ));
         }
         if stop.load(Ordering::Relaxed) {
             return;
@@ -349,7 +361,7 @@ impl FreshnessWithReader {
             &self.inner.event_flag,
             || self.pass(),
             |cost| self.inner.next_interval(cost),
-            |d, s, f| self.inner.sleep_interruptibly(d, s, f),
+            |d, fl, s, f| self.inner.sleep_interruptibly(d, fl, s, f),
         );
     }
 
@@ -402,12 +414,54 @@ mod tests {
                 }
             },
             |cost| interval_for(cost, DEFAULT_DUTY_PCT),
-            |d, _s, _f| {
-                waits.borrow_mut().push(d);
+            |d, floor, _s, f| {
+                // Record what the loop would actually wait: the scheduled wait, or the floor when
+                // an event is pending, which is what the real sleep resolves these two into.
+                waits
+                    .borrow_mut()
+                    .push(if f.is_raised() { d.min(floor) } else { d });
                 true
             },
         );
         waits.into_inner()
+    }
+
+    /// The sleep itself must hold the floor, not just the arithmetic around it.
+    ///
+    /// Found by a security review of the previous commit. `run_loop` computed
+    /// `wait = min(interval, event_floor(..))` and then slept — but the flag that caused the
+    /// shortening is still raised when that sleep begins (it is cleared at the TOP of the next turn,
+    /// after the sleep), so a sleep that ends early on any raised flag returned on its first slice
+    /// and the floor was never waited out. Under a sustained writer that is a pass running
+    /// back-to-back at 100 % duty: the exact failure the floor exists to prevent.
+    #[test]
+    fn a_raised_flag_does_not_end_the_sleep_before_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Freshness::new(
+            vec![crate::root::Root {
+                label: String::new(),
+                path: dir.path().into(),
+            }],
+            dir.path(),
+        );
+        let stop = AtomicBool::new(false);
+        let flag = EventFlag::new();
+        flag.raise(); // already raised when the sleep begins — the case that broke
+
+        let floor = Duration::from_millis(600);
+        let t0 = std::time::Instant::now();
+        let kept_going = svc.sleep_interruptibly(Duration::from_secs(30), floor, &stop, &flag);
+        let slept = t0.elapsed();
+
+        assert!(kept_going, "a floor-bounded wake-up is not a stop");
+        assert!(
+            slept >= floor,
+            "an event may end the wait early, but not before the floor: slept {slept:?}"
+        );
+        assert!(
+            slept < Duration::from_secs(5),
+            "and it must not wait out the full scheduled interval either: slept {slept:?}"
+        );
     }
 
     /// An event shortens the next wait, and to nothing below the floor.
