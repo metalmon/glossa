@@ -159,9 +159,10 @@ pub struct Freshener {
     /// call grabs three seconds of directories and hands the rest back. One index, two jobs, and a
     /// process-wide environment variable cannot express both — hence a field.
     ///
-    /// `Unbounded` is the third job: a ONE-SHOT face, where an unfinished walk has no background
-    /// pass to finish it, so leaving directories for "the next pass" leaves them for nobody. It
-    /// also takes the full `read_retries()` rather than the one-retry split — see
+    /// `Unbounded` is the third job, and [`Freshener::until_converged`] is how it is asked for:
+    /// first collection, where leaving directories for "the next pass" means a large folder appears
+    /// to index forever. Its only production caller is the background freshness service. It also
+    /// takes the full `read_retries()` rather than the one-retry split — see
     /// [`crate::index::store::freshen_pass_locked_at`].
     discovery_budget: crate::index::store::DiscoveryBudget,
     /// Asked between directory keys, per document, and per directory entry of the map walk — the

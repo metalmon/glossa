@@ -2642,15 +2642,31 @@ pub fn min_rescan_ms() -> u64 {
 fn with_read_retry<T>(
     max_retries: u32,
     backoff_base_ms: u64,
+    cancel: CancelCheck<'_>,
     mut op: impl FnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    /// The backoff is slept in slices this long so a cancellation is noticed inside it. Without
+    /// that, a shutdown had to wait out the whole remaining backoff per unreadable file — and when
+    /// the retry count rose from one to three, that worst case went from 200 ms to 1.4 s at the
+    /// default base. Short enough to be imperceptible, long enough not to busy-wait.
+    const SLICE_MS: u64 = 50;
     let mut attempt = 0u32;
     loop {
         match op() {
-            Err(e) if attempt < max_retries && is_transient(&e) => {
+            Err(e) if attempt < max_retries && is_transient(&e) && !cancelled(cancel) => {
                 attempt += 1;
-                let backoff = backoff_base_ms.saturating_mul(1u64 << (attempt - 1).min(20));
-                std::thread::sleep(std::time::Duration::from_millis(backoff));
+                let mut left = backoff_base_ms.saturating_mul(1u64 << (attempt - 1).min(20));
+                while left > 0 {
+                    if cancelled(cancel) {
+                        // Give the caller the transient error it would have got anyway: the
+                        // document is then HELD, its directory stays unsettled, and the next pass
+                        // retries it. Nothing is lost by stopping here.
+                        return Err(e);
+                    }
+                    let slice = left.min(SLICE_MS);
+                    std::thread::sleep(std::time::Duration::from_millis(slice));
+                    left -= slice;
+                }
             }
             other => return other,
         }
@@ -3178,7 +3194,8 @@ pub fn index_dir_at_locked(
             continue;
         };
         eprintln!("  + {doc_key_str}");
-        let res = with_read_retry(retries, backoff, || {
+        // `None`: this is `kb index`'s full pass, which has no cancellation to honour.
+        let res = with_read_retry(retries, backoff, None, || {
             index_file_into(&idx, &graph, &writer, doc_key_str, abs, &mut links)
         });
         match res {
@@ -4300,7 +4317,7 @@ pub fn reindex_dirs_at_locked(
         };
         // Skip (don't abort the freshen on) a single corrupt/unreadable file — mirrors the
         // resilience of the `kb index` walk.
-        let res = with_read_retry(max_retries, backoff, || {
+        let res = with_read_retry(max_retries, backoff, cancel, || {
             index_file_into(&idx, &graph, &writer, doc_key_str, abs, &mut links)
         });
         match res {
@@ -4633,8 +4650,10 @@ pub enum DiscoveryBudget {
     /// An explicit budget. The first collection of a newly added folder takes a long one: nobody
     /// waits on it, and a short budget turns a large folder into "indexing forever".
     Fixed(std::time::Duration),
-    /// No budget. For a ONE-SHOT face, where an unfinished walk has no background pass to finish
-    /// it — see `docs/superpowers/specs/2026-12-23-cli-freshness-design.md`.
+    /// No budget: the walk runs to completion. For the job nobody is waiting on — first
+    /// collection of a newly added folder, where a short budget turns a large folder into
+    /// "indexing forever" — reached through [`crate::index::freshen::Freshener::until_converged`].
+    /// It also takes the full `read_retries()`; see `freshen_pass_locked_at` for that rule.
     Unbounded,
 }
 
@@ -9055,11 +9074,41 @@ mod retry_tests {
         anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::InvalidData))
     }
 
+    /// A cancellation must cut the BACKOFF, not be waited out inside it.
+    ///
+    /// Raised by review on the branch that took the freshen path from one retry to three: the sleep
+    /// never consulted the cancel flag, so a shutdown paid the whole remaining backoff per
+    /// unreadable file — 200 ms at one retry, 1.4 s at three, with the default base. A cancelled
+    /// attempt returns the transient error it would have returned anyway, so the document is held
+    /// and the next pass retries it; nothing is lost by stopping.
+    #[test]
+    fn a_cancelled_retry_does_not_wait_out_its_backoff() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let check = || flag.load(std::sync::atomic::Ordering::Relaxed);
+        let calls = Cell::new(0u32);
+        let started = std::time::Instant::now();
+        // A backoff base of 5 s: waiting even ONE of these out fails the assertion below, and the
+        // cancel is raised by the first attempt itself.
+        let out: anyhow::Result<u32> =
+            with_read_retry(3, 5_000, Some(&check as &(dyn Fn() -> bool + Sync)), || {
+                calls.set(calls.get() + 1);
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(transient_io_err())
+            });
+        assert!(out.is_err(), "the transient error is handed back");
+        assert_eq!(calls.get(), 1, "and no further attempt is made");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the 5 s backoff must not have been waited out: {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn with_read_retry_succeeds_after_k_transient() {
         let calls = Cell::new(0u32);
         let k = 2u32; // fails twice, succeeds on the 3rd call
-        let out: anyhow::Result<u32> = with_read_retry(3, 0, || {
+        let out: anyhow::Result<u32> = with_read_retry(3, 0, None, || {
             let n = calls.get() + 1;
             calls.set(n);
             if n <= k {
@@ -9079,7 +9128,7 @@ mod retry_tests {
     #[test]
     fn with_read_retry_does_not_retry_permanent() {
         let calls = Cell::new(0u32);
-        let out: anyhow::Result<u32> = with_read_retry(3, 0, || {
+        let out: anyhow::Result<u32> = with_read_retry(3, 0, None, || {
             calls.set(calls.get() + 1);
             Err(permanent_io_err())
         });
@@ -9091,7 +9140,7 @@ mod retry_tests {
     fn with_read_retry_exhausts_and_returns_last_transient() {
         let calls = Cell::new(0u32);
         let max_retries = 3u32;
-        let out: anyhow::Result<u32> = with_read_retry(max_retries, 0, || {
+        let out: anyhow::Result<u32> = with_read_retry(max_retries, 0, None, || {
             calls.set(calls.get() + 1);
             Err(transient_io_err())
         });
@@ -9110,7 +9159,7 @@ mod retry_tests {
     #[test]
     fn with_read_retry_zero_retries_calls_once() {
         let calls = Cell::new(0u32);
-        let out: anyhow::Result<u32> = with_read_retry(0, 0, || {
+        let out: anyhow::Result<u32> = with_read_retry(0, 0, None, || {
             calls.set(calls.get() + 1);
             Err(transient_io_err())
         });
