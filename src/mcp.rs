@@ -105,6 +105,10 @@ pub struct GlossaServer {
     dirty: Arc<AtomicBool>,
     /// Epoch-ms of the last indexing change — the debounce clock for the maintenance loop.
     last_change: Arc<AtomicU64>,
+    /// Raised by a filesystem watcher when something changed on disk; read by the maintenance loop,
+    /// which pulls its next pass in rather than running one here. Present in every build — see
+    /// `index::freshness::EventFlag` — and never raised when nothing watches.
+    event_flag: crate::index::freshness::EventFlag,
     /// Count of in-flight synchronous `freshen_now` calls (concurrent read tools + the startup
     /// warm-up). A counter, not a flag, so overlapping freshens don't clear each other early —
     /// surfaced as the `glossa_indexing` metrics gauge (1 when any freshen is running).
@@ -407,6 +411,7 @@ impl GlossaServer {
             trace,
             dirty,
             last_change,
+            event_flag: crate::index::freshness::EventFlag::new(),
             indexing: Arc::new(AtomicUsize::new(0)),
             transient_failures_last_pass: Arc::new(AtomicU64::new(0)),
             permanent_skips_total: Arc::new(AtomicU64::new(0)),
@@ -704,7 +709,7 @@ impl GlossaServer {
     /// directory-mtime signature, index under the cross-process lock if the tree changed, then serve.
     /// Best-effort — indexing errors never fail the tool. Runs on the blocking pool so the async
     /// worker is not stalled, but the handler awaits it so the served index reflects the current tree.
-    pub async fn freshen_now(&self) {
+    pub async fn freshen_now(&self) -> crate::index::freshen::Outcome {
         // Task 10 (D2): min-rescan interval — absorbs SMB/NFS attribute-cache lag and caps the
         // per-query stat-walk cost on this hot read path. A gated call is a pure no-op: it does
         // not touch `indexing`/the failure gauges, so it never masks the T6 (mid-copy) or T8
@@ -713,7 +718,7 @@ impl GlossaServer {
         // must not move `indexing`, or it would mask the T6 (mid-copy) and T8 (empty-mount) dirsig
         // holds that live inside the walk it skips.
         if !self.freshener.due_now() {
-            return;
+            return crate::index::freshen::Outcome::Skipped;
         }
         self.indexing.fetch_add(1, Ordering::AcqRel);
         let f = self.freshener.clone();
@@ -725,7 +730,15 @@ impl GlossaServer {
         // one left behind.
         let res = tokio::task::spawn_blocking(move || f.freshen_reporting_refresh(None)).await;
         self.indexing.fetch_sub(1, Ordering::AcqRel);
-        if let Ok((outcome, refresh_owed)) = res {
+        // The outcome is RETURNED, not just logged: the maintenance loop needs it to decide
+        // whether a filesystem event was spent. Only `Ran` spends one; a join that panicked is
+        // reported as a failure rather than swallowed, for the same reason.
+        let Ok((outcome, refresh_owed)) = res else {
+            return crate::index::freshen::Outcome::Failed(
+                "the freshness pass panicked on the blocking pool".to_string(),
+            );
+        };
+        {
             if let crate::index::freshen::Outcome::Ran(stats) = &outcome {
                 self.transient_failures_last_pass
                     .store(stats.transient_failures as u64, Ordering::Relaxed);
@@ -784,6 +797,15 @@ impl GlossaServer {
                 crate::index::freshen::Outcome::Skipped => {}
             }
         }
+        outcome
+    }
+
+    /// The flag a filesystem watcher raises to pull the next freshness pass in.
+    ///
+    /// Handed out rather than taken as a constructor argument because the watcher is built AFTER the
+    /// server — it needs the resolved roots to decide which of them are watchable.
+    pub fn event_flag(&self) -> crate::index::freshness::EventFlag {
+        self.event_flag.clone()
     }
 
     /// Set once the first freshen completes — see `index_warm`'s field doc.
@@ -992,6 +1014,11 @@ impl GlossaServer {
         // First pass immediately: the startup `freshen_now` spawns this replaces were exactly that
         // tick, and waiting an interval before the first one would serve an empty index for minutes.
         let mut next_pass_at = tokio::time::Instant::now();
+        // The event floor is measured from the end of the last ATTEMPT and derived from the cost of
+        // the last pass that RAN. Both start as "now" / zero, which is right: the first pass is
+        // immediate, so there is nothing to bound against yet.
+        let mut last_attempt_end = next_pass_at;
+        let mut last_ran_cost = Duration::ZERO;
         // The token cannot interrupt `freshen_now().await` -- `select!` only chooses between
         // branches, and the pass is inside one. So translate the token into the flag the pass
         // itself checks: shutdown then unwinds the pass, `freshen_now` returns, and the loop's own
@@ -1010,10 +1037,43 @@ impl GlossaServer {
                 _ = tokio::time::sleep(Duration::from_millis(POLL_MS)) => {}
             }
 
+            // A filesystem event pulls the next pass in — as `min`, so it can only ever move a pass
+            // EARLIER. Measured from the end of the last ATTEMPT and floored at
+            // `event_floor(last_ran_cost)`: an attempt that went nowhere still spends its share of
+            // the bound, or a `Contended` outcome plus a raised flag would spin against a peer's
+            // lock at this loop's poll rate.
+            if self.event_flag.is_raised() {
+                let earliest = last_attempt_end
+                    + crate::index::freshness::event_floor(
+                        last_ran_cost,
+                        Duration::from_millis(crate::index::store::min_rescan_ms()),
+                    );
+                if earliest < next_pass_at {
+                    next_pass_at = earliest;
+                }
+            }
+
             if tokio::time::Instant::now() >= next_pass_at {
+                // Take BEFORE the pass: clearing after would lose an edit that landed, during the
+                // pass, in a directory the pass had already walked.
+                let had_event = self.event_flag.take();
                 let started = std::time::Instant::now();
-                self.freshen_now().await;
-                next_pass_at = tokio::time::Instant::now() + Self::next_interval(started.elapsed());
+                let outcome = self.freshen_now().await;
+                last_attempt_end = tokio::time::Instant::now();
+                if matches!(outcome, crate::index::freshen::Outcome::Ran(_)) {
+                    last_ran_cost = started.elapsed();
+                } else if had_event {
+                    // Skipped, Contended, Failed or Cancelled: the edit is still un-walked, so the
+                    // wake-up this attempt consumed is still owed.
+                    self.event_flag.put_back();
+                }
+                // Re-timed from THIS attempt's elapsed time whatever the outcome, which is what this
+                // loop has always done. The library's `run_loop` re-times only on `Ran`; that
+                // asymmetry is older than the event path and the design says to leave it rather than
+                // change the scheduled cadence while adding the event one. `last_ran_cost` is
+                // tracked separately because the event floor must be derived from a pass that
+                // actually measured something.
+                next_pass_at = last_attempt_end + Self::next_interval(started.elapsed());
             }
 
             // `generalize` AFTER the pass, in the same sequential loop, so it reads an index the

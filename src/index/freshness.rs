@@ -183,6 +183,22 @@ impl Freshness {
         self
     }
 
+    /// Share an [`EventFlag`] with a filesystem watcher, so an edit pulls the next pass in.
+    ///
+    /// Without this the service still has a flag; nothing raises it, and the loop behaves exactly as
+    /// it did before watchers existed. Call it before [`with_reader`](Self::with_reader), which
+    /// consumes `self`.
+    pub fn with_event_flag(mut self, flag: EventFlag) -> Self {
+        self.event_flag = flag;
+        self
+    }
+
+    /// The flag this service reads, for a host that wants to raise it from something other than the
+    /// watcher this crate ships — an editor plugin, a queue, a test.
+    pub fn event_flag(&self) -> EventFlag {
+        self.event_flag.clone()
+    }
+
     /// The reader to swap after a pass that moved documents.
     ///
     /// Omit it when every read opens the index afresh — then the next read is current by
@@ -239,12 +255,19 @@ impl Freshness {
 
     /// Sleep in slices so a raised stop flag is noticed promptly rather than at the end of an hour.
     /// Returns false when the caller asked to stop.
-    fn sleep_interruptibly(&self, total: Duration, stop: &AtomicBool, _flag: &EventFlag) -> bool {
+    fn sleep_interruptibly(&self, total: Duration, stop: &AtomicBool, flag: &EventFlag) -> bool {
         const SLICE: Duration = Duration::from_millis(250);
         let mut left = total;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return false;
+            }
+            // A raised flag ends the wait early on the same 250 ms turn `stop` is checked on. No
+            // poll is added — the slice loop IS the poll, and 250 ms is already the resolution of
+            // every wake-up here. The loop re-reads the flag after this returns and decides what the
+            // event is worth; this only stops waiting out an interval that is no longer the answer.
+            if flag.is_raised() {
+                return true;
             }
             if left.is_zero() {
                 return true;
@@ -266,14 +289,36 @@ fn run_loop(
     sleep: impl Fn(Duration, &AtomicBool, &EventFlag) -> bool,
 ) {
     let mut wait = Duration::ZERO; // the first pass is immediate
+                                   // The cost of the last pass that RAN, which is what both the interval and the event floor are
+                                   // derived from. An attempt that went nowhere measured nothing and must not re-time anything.
+    let mut last_ran_cost = Duration::ZERO;
     loop {
         if !sleep(wait, stop, flag) {
             return;
         }
+        // Snapshot and clear BEFORE the pass. Clearing after would lose an edit that landed, during
+        // the pass, in a directory the pass had already walked.
+        let had_event = flag.take();
         let started = std::time::Instant::now();
         let outcome = pass();
         if matches!(outcome, Outcome::Ran(_)) {
-            wait = interval(started.elapsed());
+            last_ran_cost = started.elapsed();
+            wait = interval(last_ran_cost);
+        } else if had_event {
+            // Skipped, Contended, Failed or Cancelled: the edit is still un-walked, so the wake-up
+            // this attempt consumed is still owed. Without this a `Cancelled` pass — a search's
+            // urgent refresh killing the walk — silently discards a real event.
+            flag.put_back();
+        }
+        // Either put back above, or raised while the pass ran. Both mean the next pass is owed
+        // sooner than the interval, and `min` is what guarantees an event can only ever move a pass
+        // EARLIER: phrased as "shorten the remaining wait to the floor", a late event would push out
+        // a pass that was about to run.
+        if flag.is_raised() {
+            wait = wait.min(event_floor(
+                last_ran_cost,
+                Duration::from_millis(crate::index::store::min_rescan_ms()),
+            ));
         }
         if stop.load(Ordering::Relaxed) {
             return;
@@ -365,25 +410,36 @@ mod tests {
         waits.into_inner()
     }
 
-    /// An event shortens the next wait to the floor, and to nothing shorter.
+    /// An event shortens the next wait, and to nothing below the floor.
+    ///
+    /// Compared against the SAME loop run without an event, not against an interval computed from a
+    /// cost the scripted pass never took. The first version of this test did the latter and passed
+    /// against a loop that ignored the flag entirely: the scripted pass returns instantly, so the
+    /// loop waits `interval_for(~0)` = the 60 s interval floor, and 60 s satisfied both
+    /// "less than `interval_for(10 s)`" and "at least the debounce" without any event being
+    /// involved. CI caught it as a red that did not go red.
     #[test]
     fn an_event_pulls_the_next_pass_in_but_not_past_the_floor() {
-        let flag = EventFlag::new();
-        let cost = Duration::from_secs(10);
-        // One pass that RAN, with an event arriving while it ran.
-        let waits = waits_for(vec![Outcome::Ran(Default::default())], &flag, true);
-        // waits[0] is the loop's immediate first pass; waits[1] is the one under test.
-        assert_eq!(waits[0], Duration::ZERO, "the first pass is immediate");
+        let scheduled = {
+            let quiet = EventFlag::new();
+            waits_for(vec![Outcome::Ran(Default::default())], &quiet, false)[1]
+        };
+        let pulled_in = {
+            let flag = EventFlag::new();
+            // The event arrives WHILE the pass runs, which is also the case the take-before
+            // discipline exists for.
+            waits_for(vec![Outcome::Ran(Default::default())], &flag, true)[1]
+        };
+
         assert!(
-            waits[1] < interval_for(cost, DEFAULT_DUTY_PCT),
-            "an event must pull the next pass in from the scheduled interval, got {:?}",
-            waits[1]
+            pulled_in < scheduled,
+            "an event must pull the next pass in: scheduled {scheduled:?}, with an event \
+             {pulled_in:?}"
         );
         assert!(
-            waits[1] >= Duration::from_millis(DEBOUNCE_MS),
-            "but never inside the floor, which is what bounds the duty and clears generalize's \
-             debounce, got {:?}",
-            waits[1]
+            pulled_in >= Duration::from_millis(DEBOUNCE_MS),
+            "but never inside the floor, which bounds the duty and clears generalize's debounce, \
+             got {pulled_in:?}"
         );
     }
 
