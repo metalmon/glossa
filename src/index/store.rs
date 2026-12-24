@@ -5043,25 +5043,33 @@ mod incremental_tests {
             .unwrap_or_else(|e| e.into_inner());
         let restore = std::env::var("GLOSSA_FRESHEN_DUTY_PCT").ok();
 
+        // Read all three, THEN restore, THEN assert. An `assert_eq!` placed before the restore
+        // leaves the variable set for the rest of the process when it fires — and the thing it
+        // would leak into is a later test that drives the maintenance loop, which would then run at
+        // a duty nobody asked for. Collecting first makes the restore unconditional.
         std::env::remove_var("GLOSSA_FRESHEN_DUTY_PCT");
-        assert_eq!(
-            freshen_duty_pct(),
-            crate::index::freshness::DEFAULT_DUTY_PCT,
-            "unset reads as the default"
-        );
+        let unset = freshen_duty_pct();
         std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", "fast");
-        assert_eq!(
-            freshen_duty_pct(),
-            crate::index::freshness::DEFAULT_DUTY_PCT,
-            "an unparsable value reads as the default rather than failing the process"
-        );
+        let unparsable = freshen_duty_pct();
         std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", "10");
-        assert_eq!(freshen_duty_pct(), 10, "a number is taken as given");
+        let numeric = freshen_duty_pct();
 
         match restore {
             Some(v) => std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", v),
             None => std::env::remove_var("GLOSSA_FRESHEN_DUTY_PCT"),
         }
+
+        assert_eq!(
+            unset,
+            crate::index::freshness::DEFAULT_DUTY_PCT,
+            "unset reads as the default"
+        );
+        assert_eq!(
+            unparsable,
+            crate::index::freshness::DEFAULT_DUTY_PCT,
+            "an unparsable value reads as the default rather than failing the process"
+        );
+        assert_eq!(numeric, 10, "a number is taken as given");
     }
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).

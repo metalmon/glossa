@@ -246,6 +246,42 @@ mod tests {
     }
 
     /// The share of wall time is what stays fixed, across three orders of magnitude of pass cost.
+    /// An embedding host's explicit `with_duty_pct` must win over the ambient environment. The
+    /// server reads `GLOSSA_FRESHEN_DUTY_PCT` because its duty was a constant with no other way in;
+    /// this service takes its duty from its caller, and an environment variable set for some other
+    /// part of the process must not silently retune a host that said what it wanted.
+    ///
+    /// Nothing fails today if someone wires the env var in here, which is why this exists.
+    #[test]
+    fn the_library_service_honours_its_caller_over_the_environment() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let restore = std::env::var("GLOSSA_FRESHEN_DUTY_PCT").ok();
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![crate::root::Root {
+            label: String::new(),
+            path: dir.path().into(),
+        }];
+        let pass = Duration::from_secs(10);
+
+        std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", "50");
+        let got = Freshness::new(roots, dir.path())
+            .with_duty_pct(5)
+            .next_interval(pass);
+
+        match restore {
+            Some(v) => std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", v),
+            None => std::env::remove_var("GLOSSA_FRESHEN_DUTY_PCT"),
+        }
+
+        assert_eq!(
+            got,
+            interval_for(pass, 5),
+            "the caller asked for 5 %, and 5 % is what it must get"
+        );
+    }
+
     /// What an operator GETS for a duty outside 1..50, since nothing rejects one and nothing logs
     /// one — `interval_for` clamps silently. Recorded rather than left to be discovered, now that
     /// the share is a knob an operator sets rather than a constant.

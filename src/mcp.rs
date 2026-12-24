@@ -1038,8 +1038,9 @@ impl GlossaServer {
         }
     }
 
-    /// How long to wait before the next freshness pass, from what the last one COST, at the default
-    /// duty share.
+    /// How long to wait before the next freshness pass, from what the last one COST, at the duty
+    /// share [`crate::index::store::freshen_duty_pct`] reports — the operator's
+    /// `[retrieval].freshen_duty_pct` if they set one, otherwise the default 2 %.
     ///
     /// This loop and the library's [`crate::index::freshness::Freshness::run`] are two by design,
     /// and the reason is `generalize`'s own cadence rather than the pass's: `mark_dirty` fires from

@@ -53,7 +53,11 @@ min_rescan_ms = 2000             # default: 2000 — minimum spacing between fre
 # so raising it shortens the interval proportionally and costs that share. Clamped to 1..50.
 # Leave it alone unless every root is a network share: a filesystem watcher cannot serve one, so
 # the scan period is the only lever there. On a local root a watcher gives seconds instead.
-freshen_duty_pct = 2             # default: 2
+# Commented out ON PURPOSE, unlike the keys above it. This file is what operators copy, and a copy
+# carrying this key cannot be loaded by any binary built before the key existed — every [retrieval]
+# section is `deny_unknown_fields`, so an older binary refuses to start rather than warning. The
+# keys above predate the deployed binaries; this one does not. Uncomment it when you mean to tune it.
+# freshen_duty_pct = 2           # default: 2
 
 [logging]                      # Spec C
 format = "json"                # "json" (one object per line) or "text" (default)
