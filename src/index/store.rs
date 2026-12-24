@@ -5638,6 +5638,73 @@ alpha beta
         // A legacy u64 dirsig file is treated as "no snapshot" (migration).
         std::fs::write(dir.path().join(".glossa").join("dirsig"), b"12345").unwrap();
         assert_eq!(read_dirsig(dir.path()), None, "legacy u64 dirsig -> None");
+        // And the shape written before the VALUE became a struct: a well-formed map of bare
+        // numbers. The scalar above fails to parse as a map whatever the value type is, so it
+        // cannot stand in for this case.
+        std::fs::write(
+            dir.path().join(".glossa").join("dirsig"),
+            br#"{"c:":1700000000000000000,"c:sub":1700000001000000000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_dirsig(dir.path()),
+            None,
+            "a pre-struct dirsig reads as absent, so the next pass re-diffs rather than \
+             misreading a number as a signature"
+        );
+    }
+
+    /// What an absent dirsig actually BUYS, which nothing pinned before: the upgrade path. An
+    /// upgraded binary meets a state directory whose dirsig it cannot parse, so `read_dirsig`
+    /// answers `None` and every corpus directory lands in `added`. The pass must RE-DIFF those
+    /// directories and re-extract NOTHING — the manifest and the index are intact, only the
+    /// signature is unreadable.
+    ///
+    /// The file is aged BEFORE indexing, not after: aging it afterwards moves the mtime the
+    /// manifest recorded, which would make the file genuinely changed and defeat the assertion.
+    #[test]
+    fn an_absent_dirsig_re_diffs_without_re_extracting() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        let doc = a.path().join("seed.md");
+        std::fs::write(&doc, "# Seed\nbody\n").unwrap();
+        let past = filetime::FileTime::from_unix_time(now_secs() as i64 - 3600, 0);
+        filetime::set_file_mtime(&doc, past).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        let first = index_dir_at(&roots, state.path(), true).unwrap();
+        assert_eq!(first.added, 1, "precondition: the seed was indexed");
+
+        // The state an upgraded binary meets: manifest and index intact, signature unreadable.
+        std::fs::remove_file(state.path().join(".glossa").join("dirsig")).unwrap();
+        let _ = rescan_probe::take();
+
+        let out = freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+        match out {
+            PassOutcome::Ran(s) => {
+                assert_eq!(s.added, 0, "an absent signature must not re-extract anything");
+                assert_eq!(s.removed, 0, "nothing was deleted from the corpus");
+            }
+            other => panic!("expected a pass that re-diffs, got {other:?}"),
+        }
+        assert!(
+            !rescan_probe::take().is_empty(),
+            "the pass must actually re-diff the corpus directories, not skip them"
+        );
+        assert!(
+            read_dirsig(state.path()).is_some(),
+            "the pass must leave a readable signature behind, or every later pass repeats this"
+        );
     }
 
     #[test]
