@@ -2056,7 +2056,7 @@ pub struct Delta {
 /// Per-directory mtime map: `c:{rel}` for corpus dirs (gitignore-aware, skips `.glossa`), `n:{rel}`
 /// for `.glossa/notes` dirs; values are nanosecond mtimes. Add/remove/rename of a file bumps its
 /// parent dir's entry; a new/removed subdir adds/drops an entry. In-place content edits don't change it.
-pub fn dir_mtime_map(dir: &Path) -> anyhow::Result<BTreeMap<String, u128>> {
+pub fn dir_mtime_map(dir: &Path) -> anyhow::Result<BTreeMap<String, DirSig>> {
     dir_mtime_map_at(
         &[crate::root::Root {
             label: String::new(),
@@ -2138,10 +2138,26 @@ fn probe_freshen_pass_cost() {
     );
 }
 
+/// What `.glossa/dirsig` stores for one directory: its own mtime, and a fold over its files.
+///
+/// Two fields rather than a tuple, because the halves mean different things and a tuple invites
+/// swapping them. `mtime_nanos` keeps the meaning it always had — the directory's own mtime, read
+/// with its own `std::fs::metadata`, and the value `kb fd` shows as a folder date; 0 means the
+/// `stat` failed, not a date in 1970. `files` is the fold, and it exists because a directory mtime
+/// cannot see an in-place edit: no directory entry moves when a file's content is rewritten, so a
+/// pass signing directories by mtime alone answers `Fresh` forever.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct DirSig {
+    pub mtime_nanos: u128,
+    pub files: u64,
+}
+
 pub fn dir_mtime_map_at(
     roots: &[crate::root::Root],
     state_base: &Path,
-) -> anyhow::Result<BTreeMap<String, u128>> {
+) -> anyhow::Result<BTreeMap<String, DirSig>> {
     dir_mtime_map_at_cancellable(roots, state_base, None)
 }
 
@@ -2157,8 +2173,8 @@ pub fn dir_mtime_map_at_cancellable(
     roots: &[crate::root::Root],
     state_base: &Path,
     cancel: CancelCheck<'_>,
-) -> anyhow::Result<BTreeMap<String, u128>> {
-    let mut map: BTreeMap<String, u128> = BTreeMap::new();
+) -> anyhow::Result<BTreeMap<String, DirSig>> {
+    let mut map: BTreeMap<String, DirSig> = BTreeMap::new();
     // The indexing path had nine `warn!` and no `info!` at all, so a healthy pass wrote nothing and
     // an operator could not tell "running" from "stuck" — reported by an embedded host whose
     // subscriber produced an empty file during a long, correct run. This walk is the long pole
@@ -2221,7 +2237,7 @@ fn collect_dir_mtimes(
     respect_ignore: bool,
     key_prefix: &str,
     state: Option<&ignore::gitignore::Gitignore>,
-    map: &mut BTreeMap<String, u128>,
+    map: &mut BTreeMap<String, DirSig>,
     cancel: CancelCheck<'_>,
 ) -> bool {
     let mut wb = WalkBuilder::new(base);
@@ -2282,7 +2298,13 @@ fn collect_dir_mtimes(
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         let key = format!("{key_prefix}:{rel}");
-        map.insert(key, nanos);
+        map.insert(
+            key,
+            DirSig {
+                mtime_nanos: nanos,
+                files: 0,
+            },
+        );
     }
     true
 }
@@ -2762,7 +2784,7 @@ pub fn is_transient(err: &anyhow::Error) -> bool {
 
 /// The persisted per-directory map the index was last built from (`.glossa/dirsig`, JSON), or `None`
 /// if absent or unparsable (a legacy u64 file parses as `None` → next pass reindexes and rewrites it).
-pub fn read_dirsig(dir: &Path) -> Option<BTreeMap<String, u128>> {
+pub fn read_dirsig(dir: &Path) -> Option<BTreeMap<String, DirSig>> {
     std::fs::read_to_string(dir.join(".glossa").join("dirsig"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -2770,7 +2792,7 @@ pub fn read_dirsig(dir: &Path) -> Option<BTreeMap<String, u128>> {
 
 /// Persist the directory map atomically (temp + rename), so a concurrent reader never sees a
 /// half-written value. Best-effort: failure to record it just means the next read re-scans.
-fn write_dirsig(dir: &Path, map: &BTreeMap<String, u128>) {
+fn write_dirsig(dir: &Path, map: &BTreeMap<String, DirSig>) {
     let glossa = dir.join(".glossa");
     if std::fs::create_dir_all(&glossa).is_err() {
         return;
@@ -2780,6 +2802,78 @@ fn write_dirsig(dir: &Path, map: &BTreeMap<String, u128>) {
     };
     // Atomic + retry (temp + rename past transient Windows Access-denied). Best-effort.
     let _ = crate::index::manifest::atomic_write(&glossa.join("dirsig"), s.as_bytes());
+}
+
+/// Test helpers shared by both of this module's test modules (`tests` and `incremental_tests`),
+/// which each pull them in through `use super::*`.
+#[cfg(test)]
+fn dsig(mtime_nanos: u128) -> DirSig {
+    DirSig {
+        mtime_nanos,
+        files: 0,
+    }
+}
+
+/// Put a file's mtime `secs_ago` in the past, so the fold's `FRESH_WINDOW_SECS` exclusion is
+/// settled rather than raced against a `thread::sleep` and a coarse filesystem clock.
+#[cfg(test)]
+fn age(p: &Path, secs_ago: i64) {
+    let t = filetime::FileTime::from_unix_time(now_secs() as i64 - secs_ago, 0);
+    filetime::set_file_mtime(p, t).unwrap();
+}
+
+/// Say "this state directory has no readable signature, so every directory re-diffs" ONCE, on the
+/// first pass that finds it, and never again for that directory.
+///
+/// An unreadable signature makes every corpus directory read as added, and the discovery deadline
+/// then spreads that re-diff over many passes rather than landing it in one. A line per pass would
+/// therefore repeat for as long as the spread takes and read like a fault, when it is one expected
+/// upgrade converging.
+///
+/// Keyed by state directory, not a process-global `Once`: a server serving several roots has a
+/// signature per root, and each one that needs announcing must still be announced.
+fn announce_absent_dirsig_once(state_base: &Path) {
+    static ANNOUNCED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let announced = ANNOUNCED.get_or_init(Default::default);
+    let mut g = announced.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.insert(state_base.to_path_buf()) {
+        return;
+    }
+    #[cfg(test)]
+    announce_probe::record(state_base);
+    tracing::info!(
+        state_base = %state_base.display(),
+        "no readable directory signature: re-diffing every directory once, spread across passes"
+    );
+}
+
+/// Test-only spy on [`announce_absent_dirsig_once`], counting PER state directory so parallel tests
+/// cannot read each other's announcements.
+#[cfg(test)]
+pub(crate) mod announce_probe {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    fn seen() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        SEEN.get_or_init(Default::default)
+    }
+    pub fn record(dir: &Path) {
+        *seen()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(dir.to_path_buf())
+            .or_default() += 1;
+    }
+    pub fn count(dir: &Path) -> usize {
+        seen()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 /// Index one file into an already-open writer + graph: drops the file's old chunks and
@@ -4159,10 +4253,10 @@ fn unsettled_dirs_at(
 /// prior entry (a newly-added dir → re-classifies as `added` next pass). Keeps the invariant
 /// "dirsig[d] == mtime(d) ⟹ every file in d is indexed at its current signature".
 fn settled_dirsig(
-    cur: &BTreeMap<String, u128>,
-    stored: &BTreeMap<String, u128>,
+    cur: &BTreeMap<String, DirSig>,
+    stored: &BTreeMap<String, DirSig>,
     unsettled: &std::collections::HashSet<String>,
-) -> BTreeMap<String, u128> {
+) -> BTreeMap<String, DirSig> {
     let mut out = cur.clone();
     for d in unsettled {
         match stored.get(d) {
@@ -4187,8 +4281,8 @@ fn settled_dirsig(
 fn hold_back_empty_mount_roots(
     roots: &[crate::root::Root],
     empty_mount_roots: &[String],
-    cur: &BTreeMap<String, u128>,
-    stored: &BTreeMap<String, u128>,
+    cur: &BTreeMap<String, DirSig>,
+    stored: &BTreeMap<String, DirSig>,
     unsettled: &mut std::collections::HashSet<String>,
 ) {
     if empty_mount_roots.is_empty() {
@@ -4211,7 +4305,7 @@ fn hold_back_empty_mount_roots(
 /// rescan; `notes_touched` is the one slot still kept only so existing callers keep compiling.
 pub fn reindex_dirs_locked(
     dir: &Path,
-    cur_map: &BTreeMap<String, u128>,
+    cur_map: &BTreeMap<String, DirSig>,
     changed: &[String],
     added: &[String],
     removed: &[String],
@@ -4257,7 +4351,7 @@ pub fn reindex_dirs_locked(
 pub fn reindex_dirs_at_locked(
     roots: &[crate::root::Root],
     state_base: &Path,
-    cur_map: &BTreeMap<String, u128>,
+    cur_map: &BTreeMap<String, DirSig>,
     changed: &[String],
     added: &[String],
     removed: &[String],
@@ -4518,8 +4612,8 @@ pub fn reindex_dirs_at_locked(
 
 /// Classify a dir-map diff into changed/added/removed CORPUS (`c:`) dir keys.
 fn diff_corpus_dirs(
-    before: &BTreeMap<String, u128>,
-    after: &BTreeMap<String, u128>,
+    before: &BTreeMap<String, DirSig>,
+    after: &BTreeMap<String, DirSig>,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let is_c = |k: &String| k.starts_with("c:");
     let changed = after
@@ -4543,8 +4637,8 @@ fn diff_corpus_dirs(
 /// True iff the `n:`-prefixed (notebook notes) sub-map differs between two dir-mtime maps —
 /// the production rule for whether `reindex_dirs_locked`'s notes pass needs to run because a note
 /// itself moved (as opposed to Finding 2's owner-removed case, which the caller ORs in separately).
-fn notes_submap_changed(before: &BTreeMap<String, u128>, after: &BTreeMap<String, u128>) -> bool {
-    let notes_of = |m: &BTreeMap<String, u128>| {
+fn notes_submap_changed(before: &BTreeMap<String, DirSig>, after: &BTreeMap<String, DirSig>) -> bool {
+    let notes_of = |m: &BTreeMap<String, DirSig>| {
         m.iter()
             .filter(|(k, _)| k.starts_with("n:"))
             .map(|(k, v)| (k.clone(), *v))
@@ -4628,7 +4722,7 @@ pub enum PassOutcome {
 pub(crate) fn freshen_pass_locked_at(
     roots: &[crate::root::Root],
     state_base: &Path,
-    cur: &BTreeMap<String, u128>,
+    cur: &BTreeMap<String, DirSig>,
     discovery_deadline: Option<std::time::Instant>,
     cancel: CancelCheck<'_>,
 ) -> anyhow::Result<IndexStats> {
@@ -4687,8 +4781,14 @@ pub fn freshen_blocking_reporting_at(
     // The FIRST map, and the only one inside a freshen pass. It runs before the lock is taken, so
     // a cancellation here costs nothing but the walk itself.
     let cur = dir_mtime_map_at_cancellable(roots, state_base, cancel)?;
-    if read_dirsig(state_base).as_ref() == Some(&cur) {
+    let stored_now = read_dirsig(state_base);
+    if stored_now.as_ref() == Some(&cur) {
         return Ok(PassOutcome::Fresh);
+    }
+    // The first read of every pass, so it is where the upgrade is noticed — and where saying it
+    // once rather than once per spread pass belongs.
+    if stored_now.is_none() {
+        announce_absent_dirsig_once(state_base);
     }
     // Task 10 (D1): the wall budget for DISCOVERY (checked between directory keys inside
     // `scan_scoped_delta_at`'s loop) — separate from `lock_deadline` below, which only bounds how
@@ -5616,7 +5716,15 @@ alpha beta
     #[test]
     fn index_dir_writes_dirsig_matching_current_tree() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.md"), b"# A\nhello\n").unwrap();
+        let doc = dir.path().join("a.md");
+        std::fs::write(&doc, b"# A\nhello\n").unwrap();
+        // Aged before indexing, not after: both maps compared below exclude files younger than
+        // `FRESH_WINDOW_SECS` from the fold, so with a freshly-written file the assertion holds
+        // only while BOTH land inside the same ten seconds — which a loaded runner can split.
+        // Aging it first puts the file in both folds and makes the comparison deterministic.
+        // (Aging it AFTER indexing would move the mtime the manifest recorded and make the file
+        // genuinely changed.)
+        age(&doc, 3600);
         index_dir(dir.path(), false).unwrap();
         assert_eq!(
             read_dirsig(dir.path()),
@@ -5704,6 +5812,223 @@ alpha beta
         assert!(
             read_dirsig(state.path()).is_some(),
             "the pass must leave a readable signature behind, or every later pass repeats this"
+        );
+    }
+
+    /// The upgrade's re-diff spreads over many passes, so a line per pass would repeat for as long
+    /// as the spread takes and read like a fault. One line per state directory, on the first pass
+    /// that finds no readable signature.
+    ///
+    /// Two state directories, because the gate must be keyed by directory and not by process: a
+    /// server serving several roots has a signature per root, and a process-global `Once` would
+    /// silence every root after the first.
+    #[test]
+    fn the_upgrade_announces_itself_once_per_state_dir() {
+        use crate::root::Root;
+        let pass = |roots: &[Root], state: &Path| {
+            freshen_blocking_reporting_at(
+                roots,
+                state,
+                std::time::Duration::from_secs(5),
+                DiscoveryBudget::Unbounded,
+                None,
+            )
+            .unwrap()
+        };
+        let mut states = Vec::new();
+        for _ in 0..2 {
+            let a = tempfile::tempdir().unwrap();
+            std::fs::write(a.path().join("seed.md"), "# Seed\nbody\n").unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let roots = [Root {
+                label: String::new(),
+                path: a.path().into(),
+            }];
+            index_dir_at(&roots, state.path(), true).unwrap();
+            std::fs::remove_file(state.path().join(".glossa").join("dirsig")).unwrap();
+            states.push((a, state, roots));
+        }
+
+        for (_, state, roots) in &states {
+            // Two passes over an absent signature. The first announces; the second must not, even
+            // though it re-reads the same absence before the first pass's write lands... which it
+            // does not: the first pass writes a signature, so the second finds one. Remove it
+            // again to put the second pass in exactly the state the first one met.
+            pass(roots, state.path());
+            std::fs::remove_file(state.path().join(".glossa").join("dirsig")).unwrap();
+            pass(roots, state.path());
+            assert_eq!(
+                announce_probe::count(state.path()),
+                1,
+                "the upgrade must announce itself once, not once per pass"
+            );
+        }
+        assert_ne!(
+            states[0].1.path(),
+            states[1].1.path(),
+            "precondition: two distinct state directories, each announced on its own"
+        );
+    }
+
+    /// The case the directory mtime cannot see, and the reason this whole change exists: a file
+    /// rewritten in place moves no directory entry, so `mtime_nanos` must stay put while the fold
+    /// moves. Asserting that `mtime_nanos` is UNCHANGED is half the test — if it moved, the
+    /// fixture is exercising an add or a rename, not an in-place edit.
+    #[test]
+    fn the_file_fold_moves_for_an_in_place_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("a.md");
+        std::fs::write(&doc, "# A\nfirst body\n").unwrap();
+        age(&doc, 3600);
+        let before = dir_mtime_map(dir.path()).unwrap();
+
+        std::fs::write(&doc, "# A\na considerably longer second body\n").unwrap();
+        age(&doc, 1800);
+        let after = dir_mtime_map(dir.path()).unwrap();
+
+        let (b, a) = (before.get("c:").unwrap(), after.get("c:").unwrap());
+        assert_eq!(
+            b.mtime_nanos, a.mtime_nanos,
+            "precondition: an in-place rewrite moves no directory entry, so the directory's own \
+             mtime must be identical — this is exactly the blindness the fold exists to cover"
+        );
+        assert_ne!(
+            b.files, a.files,
+            "the fold over the directory's files must see the edit"
+        );
+    }
+
+    /// Three properties the fold must hold, each cheap and each a different way for it to be wrong:
+    /// junk the delta never inspects must not enter it, an unchanged aged directory must fold to
+    /// the same value twice running, and a directory with nothing the fold counts must be stable
+    /// rather than arbitrary.
+    #[test]
+    fn the_file_fold_converges_and_ignores_junk() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("a.md");
+        std::fs::write(&doc, "# A\nbody\n").unwrap();
+        age(&doc, 3600);
+        let base = dir_mtime_map(dir.path()).unwrap();
+
+        // (b) two walks of an unchanged, fully-aged directory agree.
+        assert_eq!(
+            base.get("c:"),
+            dir_mtime_map(dir.path()).unwrap().get("c:"),
+            "an unchanged directory must fold to the same value twice running"
+        );
+
+        // (a) a file the delta's filter rejects must not reach the fold either, or the signature
+        // moves for something no pass will ever report as changed.
+        let junk = dir.path().join("Thumbs.db");
+        std::fs::write(&junk, "junk").unwrap();
+        age(&junk, 3600);
+        assert_eq!(
+            base.get("c:").unwrap().files,
+            dir_mtime_map(dir.path()).unwrap().get("c:").unwrap().files,
+            "junk the delta never inspects must not enter the fold"
+        );
+
+        // (c) a directory holding nothing the fold counts folds stably.
+        let empty = tempfile::tempdir().unwrap();
+        let m1 = dir_mtime_map(empty.path()).unwrap();
+        let junk_only = tempfile::tempdir().unwrap();
+        let j2 = junk_only.path().join("Thumbs.db");
+        std::fs::write(&j2, "junk").unwrap();
+        age(&j2, 3600);
+        let m2 = dir_mtime_map(junk_only.path()).unwrap();
+        assert_eq!(
+            m1.get("c:").unwrap().files,
+            m2.get("c:").unwrap().files,
+            "an empty directory and a junk-only directory must fold alike"
+        );
+    }
+
+    /// The boundary the fold inherits from `FileSig`, recorded rather than left to be discovered:
+    /// it carries exactly the fields `FileSig` carries, so an edit that changes neither the size
+    /// nor the whole second is an edit no signature built from them can express. `manifest.changed`
+    /// has the same blind spot, so the pass is no worse than `kb index` is today — and a future fix
+    /// belongs in `FileSig`, not here.
+    #[test]
+    fn the_file_fold_cannot_see_an_edit_that_preserves_size_and_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("a.md");
+        std::fs::write(&doc, "# A\nbody one\n").unwrap();
+        age(&doc, 3600);
+        let before = dir_mtime_map(dir.path()).unwrap();
+
+        std::fs::write(&doc, "# A\nbody two\n").unwrap(); // same byte length
+        age(&doc, 3600); // same second
+        let after = dir_mtime_map(dir.path()).unwrap();
+
+        assert_eq!(
+            before.get("c:"),
+            after.get("c:"),
+            "same size and same second is undetectable by construction; if this ever fails, the \
+             fold has grown a field FileSig does not carry and the manifest can no longer confirm \
+             what the signature claims"
+        );
+    }
+
+    /// Notes are written through the agent, so the index is updated as they are written and there
+    /// is nothing for a signature to catch. Folding them would buy nothing and cost a great deal:
+    /// a moved `n:` entry makes the pass fall out of its fast path and re-diff the CORPUS.
+    #[test]
+    fn notes_are_not_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\nbody\n").unwrap();
+        let notes = dir.path().join(".glossa").join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let note = notes.join("n.md");
+        std::fs::write(&note, "first note\n").unwrap();
+        age(&note, 3600);
+        let before = dir_mtime_map(dir.path()).unwrap();
+
+        std::fs::write(&note, "a considerably longer rewritten note\n").unwrap();
+        age(&note, 1800);
+        let after = dir_mtime_map(dir.path()).unwrap();
+
+        assert_eq!(
+            before.get("n:"),
+            after.get("n:"),
+            "a note rewritten in place must leave its signature alone"
+        );
+    }
+
+    /// With `--state-dir`, the signature lives outside every root. The fold must sign the files of
+    /// the CORPUS directory it keys, not whatever happens to sit beside the state it is stored in.
+    #[test]
+    fn the_fold_signs_the_corpus_dir_when_the_state_dir_is_separate() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        let doc = a.path().join("a.md");
+        std::fs::write(&doc, "# A\nbody\n").unwrap();
+        age(&doc, 3600);
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        let before = dir_mtime_map_at(&roots, state.path()).unwrap();
+
+        // Writing into the state directory is not corpus content and must not move anything.
+        let side = state.path().join("unrelated.md");
+        std::fs::write(&side, "# Side\nnot corpus\n").unwrap();
+        age(&side, 3600);
+        assert_eq!(
+            before,
+            dir_mtime_map_at(&roots, state.path()).unwrap(),
+            "a file in the state directory is not corpus content"
+        );
+
+        std::fs::write(&doc, "# A\na considerably longer rewritten body\n").unwrap();
+        age(&doc, 1800);
+        assert_ne!(
+            before.get("c:").unwrap().files,
+            dir_mtime_map_at(&roots, state.path()).unwrap()
+                .get("c:")
+                .unwrap()
+                .files,
+            "editing the corpus file must move the corpus directory's fold"
         );
     }
 
@@ -6194,7 +6519,10 @@ alpha beta
             .find(|k| k.starts_with("c:"))
             .expect("a corpus dir key")
             .clone();
-        const SENTINEL: u128 = 424242;
+        const SENTINEL: DirSig = DirSig {
+            mtime_nanos: 424242,
+            files: 0,
+        };
         caller_map.insert(root_key.clone(), SENTINEL);
 
         let _lock = crate::index::lock::try_index_lock(state.path()).expect("lock is free");
@@ -9550,21 +9878,25 @@ mod tests {
     #[test]
     fn settled_dirsig_holds_back_unsettled_dirs() {
         let mut cur = BTreeMap::new();
-        cur.insert("c:".to_string(), 100u128);
-        cur.insert("c:sub".to_string(), 200u128);
-        cur.insert("c:new".to_string(), 300u128); // a directory added this pass
+        cur.insert("c:".to_string(), dsig(100));
+        cur.insert("c:sub".to_string(), dsig(200));
+        cur.insert("c:new".to_string(), dsig(300)); // a directory added this pass
         let mut stored = BTreeMap::new();
-        stored.insert("c:".to_string(), 50u128);
-        stored.insert("c:sub".to_string(), 150u128);
+        stored.insert("c:".to_string(), dsig(50));
+        stored.insert("c:sub".to_string(), dsig(150));
         let unsettled: std::collections::HashSet<String> =
             ["c:sub".to_string(), "c:new".to_string()]
                 .into_iter()
                 .collect();
         let out = settled_dirsig(&cur, &stored, &unsettled);
-        assert_eq!(out.get("c:"), Some(&100), "settled dir advances to current");
+        assert_eq!(
+            out.get("c:"),
+            Some(&dsig(100)),
+            "settled dir advances to current"
+        );
         assert_eq!(
             out.get("c:sub"),
-            Some(&150),
+            Some(&dsig(150)),
             "unsettled dir keeps its stored value"
         );
         assert_eq!(

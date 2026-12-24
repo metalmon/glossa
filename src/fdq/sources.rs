@@ -129,7 +129,7 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
         });
     }
 
-    for (key, nanos) in read_dirsig(state_base).unwrap_or_default() {
+    for (key, sig) in read_dirsig(state_base).unwrap_or_default() {
         let Some(rel) = corpus_dir_key(&key, roots) else {
             continue;
         };
@@ -139,11 +139,11 @@ pub fn snapshot(idx: &DocIndex, roots: &[Root], state_base: &Path) -> anyhow::Re
             kind: EntryKind::Dir,
             depth,
             chunks: None,
-            mtime_secs: dirsig_secs(nanos),
+            mtime_secs: dirsig_secs(sig.mtime_nanos),
             size: None,
             is_note: false,
             indexed: true,
-            mtime_is_settled: nanos != 0,
+            mtime_is_settled: sig.mtime_nanos != 0,
         });
     }
 
@@ -235,10 +235,24 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    /// Takes bare folder dates: every fixture here is about the mtime half, which is the only half
+    /// `fd` reads, so they say `1_700_000_000_000_000_000` and this builds the stored shape.
     fn put_dirsig(base: &Path, map: &BTreeMap<String, u128>) {
+        let map: BTreeMap<String, crate::index::store::DirSig> = map
+            .iter()
+            .map(|(k, &mtime_nanos)| {
+                (
+                    k.clone(),
+                    crate::index::store::DirSig {
+                        mtime_nanos,
+                        files: 0,
+                    },
+                )
+            })
+            .collect();
         let g = base.join(".glossa");
         std::fs::create_dir_all(&g).unwrap();
-        std::fs::write(g.join("dirsig"), serde_json::to_string(map).unwrap()).unwrap();
+        std::fs::write(g.join("dirsig"), serde_json::to_string(&map).unwrap()).unwrap();
     }
 
     fn chunk(key: &str, ft: &str) -> Chunk {
