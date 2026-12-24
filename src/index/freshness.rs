@@ -246,6 +246,32 @@ mod tests {
     }
 
     /// The share of wall time is what stays fixed, across three orders of magnitude of pass cost.
+    /// What an operator GETS for a duty outside 1..50, since nothing rejects one and nothing logs
+    /// one — `interval_for` clamps silently. Recorded rather than left to be discovered, now that
+    /// the share is a knob an operator sets rather than a constant.
+    ///
+    /// The 50 % row is the most expensive state reachable by setting one number: the interval equals
+    /// the pass, so the corpus is walked half of all wall time, indefinitely.
+    #[test]
+    fn the_duty_knob_is_clamped_at_both_ends_rather_than_rejected() {
+        let pass = Duration::from_secs(69); // the measured 62,313-directory corpus
+        assert_eq!(
+            interval_for(pass, 0),
+            interval_for(pass, 1),
+            "0 % is taken as 1 %, which is a near-hour interval on any corpus"
+        );
+        assert_eq!(
+            interval_for(pass, 200),
+            interval_for(pass, 50),
+            "200 % is taken as 50 %"
+        );
+        assert_eq!(
+            interval_for(pass, 50),
+            pass,
+            "at 50 % the interval equals the pass: the corpus is walked half of all wall time"
+        );
+    }
+
     /// A period could not: the same number cannot serve a 200-document folder and a
     /// 62,313-directory share.
     #[test]

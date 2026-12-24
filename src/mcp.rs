@@ -4653,8 +4653,47 @@ alpha
     /// Two schedulers existed here, each with its own `next_interval` and its own copy of these
     /// tests: the server's loop and the library service an embedding host runs. Both loops are real
     /// and stay (they sequence `generalize` differently), but the arithmetic is one function now.
+    /// The knob reaches the server's loop. This is the wiring, and the wiring is what can rot: the
+    /// duty was a constant here, so the one deployment that needs it — a corpus whose roots are all
+    /// network shares, where a watcher can never help — could not change it.
+    #[test]
+    fn the_servers_interval_honours_the_duty_knob() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let restore = std::env::var("GLOSSA_FRESHEN_DUTY_PCT").ok();
+        let pass = Duration::from_secs(69);
+
+        std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", "10");
+        let got = GlossaServer::next_interval(pass);
+
+        match restore {
+            Some(v) => std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", v),
+            None => std::env::remove_var("GLOSSA_FRESHEN_DUTY_PCT"),
+        }
+
+        assert_eq!(
+            got,
+            crate::index::freshness::interval_for(pass, 10),
+            "the server must derive its interval at the duty the operator set"
+        );
+        assert_ne!(
+            got,
+            crate::index::freshness::interval_for(pass, crate::index::freshness::DEFAULT_DUTY_PCT),
+            "and must not fall back to the constant it used to carry"
+        );
+    }
+
     #[test]
     fn the_servers_interval_is_the_librarys_derivation_at_the_default_duty() {
+        // Holds the lock and clears the variable: now that the server READS the duty knob, this
+        // assertion is about the default and only holds when nothing has set it. Without the lock a
+        // sibling setting it concurrently would make this flake.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let restore = std::env::var("GLOSSA_FRESHEN_DUTY_PCT").ok();
+        std::env::remove_var("GLOSSA_FRESHEN_DUTY_PCT");
         for pass in [
             Duration::from_millis(5),
             Duration::from_secs(2),
@@ -4669,6 +4708,9 @@ alpha
                 ),
                 "the server must derive its interval from the library, not re-derive it"
             );
+        }
+        if let Some(v) = restore {
+            std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", v);
         }
     }
 

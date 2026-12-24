@@ -2758,6 +2758,24 @@ pub fn min_rescan_ms() -> u64 {
         .unwrap_or(2000)
 }
 
+/// `GLOSSA_FRESHEN_DUTY_PCT` (default [`crate::index::freshness::DEFAULT_DUTY_PCT`], 2) — the share
+/// of wall time freshness passes may occupy, from which the interval between them is derived.
+///
+/// The server's loop had this as a constant, so the one deployment that needs it could not change
+/// it: a corpus whose roots are ALL network shares, where a filesystem watcher can never help and
+/// the scan period is the only lever. Raising it shortens the interval proportionally and costs that
+/// share of wall time; see `docs/configuration.md`.
+///
+/// Not clamped here — [`crate::index::freshness::interval_for`] clamps to 1..50, and clamping in two
+/// places means two places to disagree. An unparsable or absent value is the default, as with both
+/// siblings above.
+pub fn freshen_duty_pct() -> u32 {
+    std::env::var("GLOSSA_FRESHEN_DUTY_PCT")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(crate::index::freshness::DEFAULT_DUTY_PCT)
+}
+
 /// Retry `op` up to `max_retries` times when it fails with an `is_transient` error, sleeping an
 /// exponentially-growing backoff between attempts. A permanent failure returns immediately (0 retries).
 /// Runs under `spawn_blocking` (freshen) or the CLI thread, so a blocking sleep is acceptable.
@@ -5015,6 +5033,36 @@ pub fn freshen_blocking_at_with_budget(
 mod incremental_tests {
     use super::*;
     use std::fs;
+
+    /// Absent or unparsable is the default, as with both siblings. Holds `TEST_ENV_LOCK` because it
+    /// sets a process-wide variable other tests read, and restores whatever was there.
+    #[test]
+    fn the_duty_knob_falls_back_to_the_default_when_unset_or_unparsable() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let restore = std::env::var("GLOSSA_FRESHEN_DUTY_PCT").ok();
+
+        std::env::remove_var("GLOSSA_FRESHEN_DUTY_PCT");
+        assert_eq!(
+            freshen_duty_pct(),
+            crate::index::freshness::DEFAULT_DUTY_PCT,
+            "unset reads as the default"
+        );
+        std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", "fast");
+        assert_eq!(
+            freshen_duty_pct(),
+            crate::index::freshness::DEFAULT_DUTY_PCT,
+            "an unparsable value reads as the default rather than failing the process"
+        );
+        std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", "10");
+        assert_eq!(freshen_duty_pct(), 10, "a number is taken as given");
+
+        match restore {
+            Some(v) => std::env::set_var("GLOSSA_FRESHEN_DUTY_PCT", v),
+            None => std::env::remove_var("GLOSSA_FRESHEN_DUTY_PCT"),
+        }
+    }
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
     /// A corpus whose FIRST indexing came through the freshen path must not be left recorded at a
