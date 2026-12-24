@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn what_json_costs_at_scale() {
         let mut report = String::new();
-        for n in [10_000usize, 100_000, 1_000_000] {
+        for n in [100_000usize, 300_000, 1_000_000] {
             let dir = tempfile::tempdir().unwrap();
             let mut m = Manifest::default();
             for i in 0..n {
@@ -168,6 +168,14 @@ mod tests {
                     },
                 );
             }
+            // Split, because it decides which fix applies: if the cost is SERIALISING, a faster
+            // format is enough; if it is WRITING 70 MB, only not rewriting the whole file helps —
+            // an append-only log, or a store with single-row update.
+            let t_ser = std::time::Instant::now();
+            let json = serde_json::to_string(&m).unwrap();
+            let ser = t_ser.elapsed();
+            assert!(!json.is_empty());
+            drop(json);
             let t0 = std::time::Instant::now();
             m.save(dir.path()).unwrap();
             let save = t0.elapsed();
@@ -179,9 +187,9 @@ mod tests {
             let load = t1.elapsed();
             assert_eq!(back.files.len(), n, "round-trip keeps every entry");
             report.push_str(&format!(
-                "\n  {n:>9} docs: {bytes:>12} bytes | save {save:>9.1?} | load {load:>9.1?} | \
-                 {:.0} bytes/doc",
-                bytes as f64 / n as f64
+                "\n  {n:>9} docs: {bytes:>12} bytes | serialise {ser:>9.1?} | write {:>9.1?} | \
+                 save(total) {save:>9.1?} | load {load:>9.1?}",
+                save.saturating_sub(ser)
             ));
         }
         panic!("MANIFEST COST AT SCALE (harvest run, see this test's doc comment):{report}\n");
