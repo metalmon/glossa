@@ -91,6 +91,16 @@ tokio-rustls = { version = "0.26", optional = true }
 # (rcgen never builds unless `--features tls` is passed), without paying its build cost on every
 # default `cargo test -p glossa` run.
 rcgen = { version = "0.13", optional = true }
+# Filesystem change notification, behind the `watch` feature. 9.0.1 and not 8.x: 9.0.0 fixed the
+# loss of overflow signals and silent watch-registration failures, and added `Event::need_rescan()`,
+# which is how a watcher that lost events says so. Pure Rust, no system library, no build script
+# that fetches — the customer environment is offline.
+#
+# `notify-debouncer-full` is deliberately NOT here. A save through temp-plus-rename produces three
+# to five events, which is what that crate exists to coalesce — but this watcher's whole output is
+# one `AtomicBool`, and five stores to a flag already ARE one wake-up. Add it only if something
+# concrete turns out to be missing, and say in the commit what it was.
+notify = { version = "9.0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
@@ -122,6 +132,12 @@ notebook = []
 # `docs/superpowers/specs/2026-12-21-graph-cargo-feature-design.md`. Every RELEASED row keeps this
 # feature on; it exists for a host that builds glossa itself with `--no-default-features`.
 graph = ["dep:rusqlite"]
+# A filesystem watcher per LOCAL corpus root, so an edit pulls the next freshness pass in instead of
+# waiting out the interval. OFF by default: it costs 21 lock entries and helps local roots only — a
+# network share delivers notifications unreliably or not at all, and partial delivery is worse than
+# none because it looks like it works. The FLAG both freshness loops read is unconditional, so a
+# build without this feature compiles and behaves exactly as before; nothing raises it.
+watch = ["dep:notify"]
 # The MCP/HTTP server half of the crate: the `mcp` module and its CLI plumbing (conn_cap,
 # http_metrics, logreload, sdnotify, service, service_cli, session_idle, tz_export) plus every
 # dependency only they use — rmcp, tokio, axum, tower*, futures. ON by default, because the

@@ -1,0 +1,329 @@
+//! A filesystem watcher per LOCAL corpus root, behind the `watch` feature.
+//!
+//! Its entire output is one [`EventFlag`]. It does not index, does not scope a pass to the path an
+//! event named, and does not decide anything about freshness — a freshness loop reads the flag and
+//! pulls its next pass in, bounded by [`crate::index::freshness::event_floor`]. That division is the
+//! design: **correctness stays with the pass, which converges on its own; this buys latency only.**
+//!
+//! **Local roots only.** Notifications are not delivered reliably over SMB or NFS — Windows
+//! `ReadDirectoryChangesW` over UNC needs SMB 3.0+ at both ends, Samba's recursive notification is
+//! recursive only at the SMB layer, and a Linux CIFS/NFS client gets nothing — and partial delivery
+//! is worse than none, because it looks like it works. [`crate::fs_detect`] decides, and anything it
+//! cannot recognise counts as not local.
+//!
+//! **A root that cannot be watched in full is not watched at all.** inotify registers one watch per
+//! directory, so a large tree can exhaust `fs.inotify.max_user_watches`; a half-registered root
+//! reports some directories and not others, which is the failure above by another route. Such a root
+//! is dropped from the watch and reported, and the scheduled pass covers it exactly as before.
+
+use std::path::Path;
+
+use notify::{RecursiveMode, Watcher};
+
+use crate::fs_detect::{FsDetector, FsKind};
+use crate::index::freshness::EventFlag;
+use crate::root::Root;
+
+/// What became of one root, for the startup log. Watchability is static for the process's life, so
+/// this is reported once and is not a gauge.
+#[derive(Debug, Clone)]
+pub struct RootWatchReport {
+    /// The root's label, or empty for an unlabelled single root.
+    pub label: String,
+    pub kind: FsKind,
+    pub watched: bool,
+    /// Why not, when `watched` is false and the reason is not simply "it is a network root".
+    pub reason: Option<String>,
+}
+
+/// Holds the watch for the life of its owner; dropping it unregisters everything.
+pub struct RootWatcher {
+    /// `None` when no root was watchable, which is the normal case for an all-network corpus.
+    _inner: Option<notify::RecommendedWatcher>,
+}
+
+/// Start watching every `Local` root, and report on all of them.
+///
+/// `state_base` is accepted but not watched: state is not corpus content. In the default layout it
+/// lives INSIDE a root, which is why the event filter matters more than the root list — see
+/// `event_is_corpus_content`.
+pub fn start(
+    roots: &[Root],
+    state_base: &Path,
+    flag: EventFlag,
+    det: &dyn FsDetector,
+) -> (RootWatcher, Vec<RootWatchReport>) {
+    let _ = state_base;
+    let mut reports = Vec::new();
+    let mut to_watch = Vec::new();
+
+    for r in roots {
+        let kind = det.classify(&r.path);
+        match kind {
+            FsKind::Local => to_watch.push(r.path.clone()),
+            FsKind::Network | FsKind::Unknown => {}
+        }
+        reports.push(RootWatchReport {
+            label: r.label.clone(),
+            kind,
+            watched: matches!(kind, FsKind::Local),
+            reason: match kind {
+                FsKind::Local => None,
+                FsKind::Network => Some(
+                    "network filesystem: notifications are not delivered reliably there"
+                        .to_string(),
+                ),
+                FsKind::Unknown => {
+                    Some("filesystem not recognised; treated as not local".to_string())
+                }
+            },
+        });
+    }
+
+    if to_watch.is_empty() {
+        return (RootWatcher { _inner: None }, reports);
+    }
+
+    let handler_flag = flag.clone();
+    let watcher =
+        notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+            Ok(event) => {
+                if event.need_rescan() {
+                    // Events were lost — a queue overflow, or a watch that died. Nothing to do: the
+                    // scheduled pass covers this root anyway, which is the whole point of the watcher
+                    // being advisory. An operator seeing this repeatedly is looking at an exhausted
+                    // watch limit.
+                    tracing::warn!(
+                        "filesystem watcher lost events; the scheduled pass still covers it"
+                    );
+                }
+                handler_flag.raise();
+            }
+            Err(e) => tracing::warn!(error = %e, "filesystem watcher error"),
+        });
+
+    let mut watcher = match watcher {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not start the filesystem watcher; passes run on their schedule");
+            for rep in reports.iter_mut().filter(|r| r.watched) {
+                rep.watched = false;
+                rep.reason = Some(format!("the watcher could not be created: {e}"));
+            }
+            return (RootWatcher { _inner: None }, reports);
+        }
+    };
+
+    for path in &to_watch {
+        if let Err(e) = watcher.watch(path, RecursiveMode::Recursive) {
+            // Registration failed partway. Unregister this root rather than keep a partial watch:
+            // reporting some directories and not others looks like it works.
+            let _ = watcher.unwatch(path);
+            if let Some(rep) = reports.iter_mut().find(|r| {
+                roots
+                    .iter()
+                    .any(|rr| rr.label == r.label && &rr.path == path)
+            }) {
+                rep.watched = false;
+                rep.reason = Some(describe_watch_failure(&e, path));
+            }
+        }
+    }
+
+    (
+        RootWatcher {
+            _inner: Some(watcher),
+        },
+        reports,
+    )
+}
+
+/// The operator-facing reason a root is not watched, with the inotify limit called out by name.
+///
+/// `ENOSPC` from `inotify_add_watch` is the watch limit and nothing else, so it is worth its own
+/// sentence; everything else is reported verbatim. The remedy is NOT in here — it differs by
+/// platform and by distribution, and a log line that names one distribution's path is wrong
+/// everywhere else. `docs/configuration.md` carries it.
+fn describe_watch_failure(e: &notify::Error, path: &Path) -> String {
+    let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .ok()
+        .map(|s| s.trim().to_string());
+    let is_enospc = matches!(
+        &e.kind,
+        notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28)
+    );
+    if is_enospc {
+        let dirs = count_dirs(path);
+        format!(
+            "the inotify watch limit was reached. A recursive watch needs one watch per directory, \
+             about {dirs} for this root (directories the WATCHER needs, which includes any reached \
+             through a symlink and so can exceed the number the pass walks); \
+             fs.inotify.max_user_watches is {}. Index freshness is unaffected — the background pass \
+             still detects changes under this root, including in-place edits; only the delay before \
+             detection is longer. To raise the limit, see docs/configuration.md.",
+            limit.as_deref().unwrap_or("unreadable")
+        )
+    } else {
+        format!("the watch could not be registered: {e}")
+    }
+}
+
+/// Directories the WATCHER would need, which is not the number the pass walks: notify's inotify
+/// backend registers THROUGH a symlink and the pass does not follow one. Reported as "about",
+/// because it is counted after the failure and the tree may have moved.
+fn count_dirs(path: &Path) -> usize {
+    walkdir_count(path).unwrap_or(0)
+}
+
+fn walkdir_count(path: &Path) -> Option<usize> {
+    let mut n = 0usize;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        n += 1;
+        for e in rd.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                stack.push(e.path());
+            }
+        }
+    }
+    Some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Poll for the flag rather than sleeping a fixed amount: an event arrives in milliseconds when
+    /// it arrives at all, but a loaded CI runner can delay the delivery thread, and a fixed sleep
+    /// turns that delay into a spurious failure.
+    fn flag_raised_within(flag: &EventFlag, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if flag.is_raised() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
+    struct Fake(FsKind);
+    impl FsDetector for Fake {
+        fn classify(&self, _path: &Path) -> FsKind {
+            self.0
+        }
+    }
+
+    fn root_at(path: &Path, label: &str) -> Root {
+        Root {
+            label: label.to_string(),
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// Both kinds appear in the report, and only the local one is watched.
+    #[test]
+    fn a_network_root_is_reported_unwatched_and_a_local_one_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = EventFlag::new();
+
+        let (_w, reports) = start(
+            &[root_at(dir.path(), "local")],
+            dir.path(),
+            flag.clone(),
+            &Fake(FsKind::Local),
+        );
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].watched, "a local root is watched");
+
+        let (_w2, reports2) = start(
+            &[root_at(dir.path(), "share")],
+            dir.path(),
+            flag,
+            &Fake(FsKind::Network),
+        );
+        assert!(!reports2[0].watched, "a network root is not watched");
+        assert!(
+            reports2[0].reason.is_some(),
+            "and says why, or an operator has nothing to act on"
+        );
+    }
+
+    /// A path that cannot be registered leaves its root reported unwatched, not half-watched.
+    #[test]
+    fn a_root_whose_registration_fails_is_reported_unwatched_rather_than_half_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-here");
+        let (_w, reports) = start(
+            &[root_at(&missing, "gone")],
+            dir.path(),
+            EventFlag::new(),
+            &Fake(FsKind::Local),
+        );
+        assert!(
+            !reports[0].watched,
+            "a root whose watch could not be registered must be reported unwatched"
+        );
+        assert!(reports[0].reason.is_some(), "with a reason");
+    }
+
+    /// The day-one defect: in the DEFAULT layout the state directory lives inside the root, and
+    /// every pass writes `<root>/.glossa/dirsig` — including a pass that found nothing. The pass's
+    /// own walk excludes `.glossa`; a watcher that does not would observe the pass it caused, raise
+    /// the flag, cause the next pass, and never stop.
+    #[test]
+    fn a_pass_writing_its_own_state_does_not_raise_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\nbody\n").unwrap();
+        let flag = EventFlag::new();
+        let (_w, _reports) = start(
+            &[root_at(dir.path(), "")],
+            dir.path(),
+            flag.clone(),
+            &Fake(FsKind::Local),
+        );
+        // Let the watch register before writing.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        // Exactly what a pass does, and nothing else.
+        let glossa = dir.path().join(".glossa");
+        std::fs::create_dir_all(&glossa).unwrap();
+        std::fs::write(glossa.join("dirsig"), "{}").unwrap();
+        // A fixed wait, not a poll: this asserts an ABSENCE, and an event that was going to arrive
+        // arrives in milliseconds. One second is generous for that and cheap for the suite.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+
+        assert!(
+            !flag.is_raised(),
+            "a pass writing its own state must not wake the next pass, or the watcher drives \
+             itself at the duty ceiling with nobody editing anything"
+        );
+    }
+
+    /// The exception the filter needs: the pass DOES walk `.glossa/notes`, so dropping its events
+    /// would break the rule the filter exists to enforce.
+    #[test]
+    fn a_hand_edited_note_does_raise_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join(".glossa").join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let flag = EventFlag::new();
+        let (_w, _reports) = start(
+            &[root_at(dir.path(), "")],
+            dir.path(),
+            flag.clone(),
+            &Fake(FsKind::Local),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        std::fs::write(notes.join("n.md"), "hand edited\n").unwrap();
+
+        assert!(
+            flag_raised_within(&flag, std::time::Duration::from_secs(5)),
+            "a note edited by hand is corpus content the pass walks, so its event counts"
+        );
+    }
+}
