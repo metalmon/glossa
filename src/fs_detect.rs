@@ -4,6 +4,24 @@
 //! file locks, atomic rename and SQLite WAL are unreliable on network filesystems and
 //! reintroduce the corruption that separation avoids. This module detects that case behind a
 //! trait so the warning logic (Task 9/11) is unit-testable without a real SMB/NFS mount.
+//!
+//! **A second caller now depends on the same answer: per-root watchability.** A filesystem watcher
+//! must never be registered on a network root — it reports some directories and not others, and
+//! partial reporting is worse than none because it looks like it works. That raised the stakes on
+//! being wrong: the state-dir warning treats `Local` and `Unknown` alike, so an over-eager `Local`
+//! cost nothing there, and costs correctness here. Hence `kind_from_magic`'s two whitelists and its
+//! `Unknown` fallthrough.
+//!
+//! **Object storage is covered by the FUSE arm, not by a magic of its own.** S3 has no `f_type`:
+//! s3fs, goofys, rclone and mountpoint-s3 all present as FUSE, so such a root classifies `Network`
+//! and is not watched — which is the right answer, since no events arrive from a bucket. The cost is
+//! that genuinely local FUSE mounts (ntfs-3g on a local disk, encfs over a local directory) are
+//! classified `Network` too and lose the watcher. Latency only, and the safe direction.
+//!
+//! **Accepted gap, Windows:** classification there is `GetDriveTypeW`, and what an object-storage
+//! mount reports depends on the tool — mapped as a network drive it answers `DRIVE_REMOTE`, but some
+//! tools mount as `DRIVE_FIXED` and then classify `Local`. A watcher would be registered on
+//! something that delivers no events. No path inspection can tell those apart.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsKind {
@@ -32,14 +50,56 @@ const CIFS_MAGIC_NUMBER: u64 = 0xff534d42;
 /// FUSE (covers sshfs/rclone-mounted network shares presented as FUSE).
 #[allow(dead_code)]
 const FUSE_SUPER_MAGIC: u64 = 0x65735546;
+/// 9p — a protocol over a transport, used for host filesystem access from VMs and WSL2. Network by
+/// nature, and newly classified as such: with the old `Local` fallthrough it answered "local disk",
+/// which also meant a state directory on 9p drew no warning about locks and atomic rename.
+#[allow(dead_code)]
+const V9FS_MAGIC: u64 = 0x01021997;
+
+// The LOCAL whitelist. It exists because the fallthrough is `Unknown`: without naming these, no
+// Linux root would ever be watchable. Values from `linux/magic.h`.
+/// ext2, ext3 and ext4 all report this.
+#[allow(dead_code)]
+const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+#[allow(dead_code)]
+const XFS_SUPER_MAGIC: u64 = 0x58465342;
+#[allow(dead_code)]
+const BTRFS_SUPER_MAGIC: u64 = 0x9123683E;
+#[allow(dead_code)]
+const TMPFS_MAGIC: u64 = 0x01021994;
+#[allow(dead_code)]
+const RAMFS_MAGIC: u64 = 0x858458f6;
+/// A container's merged root. Local in the sense that matters here — its own change notification
+/// works — even though its layers may come from anywhere.
+#[allow(dead_code)]
+const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c7630;
 
 /// Pure `f_type` magic -> `FsKind` mapping, factored out of the `statfs` call so it is
 /// unit-testable without a syscall (and without `cfg(target_os = "linux")`).
+///
+/// **Both arms are whitelists; the fallthrough is `Unknown`.** It used to be `Local`, which meant
+/// every filesystem absent from the network arm — 9p, GlusterFS, Lustre, AFS, BeeGFS — answered
+/// "local disk". That is safe for the state-dir warning, whose `Local | Unknown` arm treats the two
+/// alike, but not for the per-root watchability decision built on top of it: a filesystem watcher
+/// registered on a share reports some directories and not others, and partial reporting is worse
+/// than none because it looks like it works. Being wrong towards `Unknown` costs latency until the
+/// next scheduled pass; being wrong towards `Local` costs correctness.
+///
+/// **Adding a filesystem to the local arm is how a root becomes watchable.** Magics are from the
+/// kernel's `linux/magic.h`; do not add one from memory.
 #[allow(dead_code)]
 fn kind_from_magic(magic: u64) -> FsKind {
     match magic {
-        NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_MAGIC_NUMBER | FUSE_SUPER_MAGIC => FsKind::Network,
-        _ => FsKind::Local,
+        NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_MAGIC_NUMBER | FUSE_SUPER_MAGIC | V9FS_MAGIC => {
+            FsKind::Network
+        }
+        EXT4_SUPER_MAGIC
+        | XFS_SUPER_MAGIC
+        | BTRFS_SUPER_MAGIC
+        | TMPFS_MAGIC
+        | RAMFS_MAGIC
+        | OVERLAYFS_SUPER_MAGIC => FsKind::Local,
+        _ => FsKind::Unknown,
     }
 }
 
@@ -62,11 +122,55 @@ impl FsDetector for SysFsDetector {
             }
             kind_from_magic(st.f_type as u64)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            kind_from_windows_path(path)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = path;
             FsKind::Unknown
         }
+    }
+}
+
+/// Windows classification: the path's PREFIX decides, and only a drive letter needs a syscall.
+///
+/// Parsed through `std::path::Prefix` rather than by matching on the string, because the extended
+/// forms matter and string matching gets them wrong: `\\?\UNC\server\share` is a share while
+/// `\\?\C:\x` is a disk, and both begin with the same four characters.
+///
+/// A relative path answers `Unknown` — there is no drive to ask about, and guessing the process's
+/// current drive would be classifying something the caller did not name.
+#[cfg(windows)]
+fn kind_from_windows_path(path: &std::path::Path) -> FsKind {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    // The DRIVE_* values live under `System::WindowsProgramming`, not beside `GetDriveTypeW` —
+    // hence the second feature in `Cargo.toml`.
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE,
+    };
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return FsKind::Unknown;
+    };
+    let disk = match prefix.kind() {
+        // A share is a share however it is spelled; no call needed.
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return FsKind::Network,
+        Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d,
+        // A device namespace path (`\\.\PhysicalDrive0`) is not a corpus root.
+        Prefix::DeviceNS(..) | Prefix::Verbatim(..) => return FsKind::Unknown,
+    };
+    // `GetDriveTypeW` wants a root like `C:\`, NUL-terminated and wide.
+    let root: Vec<u16> = [disk as u16, b':' as u16, b'\\' as u16, 0].to_vec();
+    // SAFETY: `root` is a NUL-terminated UTF-16 buffer that outlives the call.
+    match unsafe { GetDriveTypeW(root.as_ptr()) } {
+        DRIVE_REMOTE => FsKind::Network,
+        DRIVE_FIXED | DRIVE_RAMDISK => FsKind::Local,
+        // DRIVE_REMOVABLE, DRIVE_CDROM, DRIVE_NO_ROOT_DIR, DRIVE_UNKNOWN: not something to put a
+        // recursive watch on, and not something to call local either.
+        _ => FsKind::Unknown,
     }
 }
 
@@ -91,6 +195,35 @@ pub fn state_dir_network_warning(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    /// The Windows arm, as far as it can be asserted without provisioning drives: a UNC path is a
+    /// share by inspection, a relative path names no drive, and the system drive is fixed.
+    #[test]
+    #[cfg(windows)]
+    fn a_unc_path_is_network_and_a_relative_one_is_unknown() {
+        assert_eq!(
+            kind_from_windows_path(Path::new(r"\\server\share\corpus")),
+            FsKind::Network,
+            "a UNC path is a share without asking the OS"
+        );
+        assert_eq!(
+            kind_from_windows_path(Path::new(r"\\?\UNC\server\share\corpus")),
+            FsKind::Network,
+            "and so is its extended-length spelling, which string matching would call a disk"
+        );
+        assert_eq!(
+            kind_from_windows_path(Path::new(r"corpus\docs")),
+            FsKind::Unknown,
+            "a relative path names no drive to classify"
+        );
+        // The drive the test binary runs from is a fixed disk on every CI runner and dev box.
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            kind_from_windows_path(&cwd),
+            FsKind::Local,
+            "the working directory is on a fixed disk"
+        );
+    }
 
     /// A magic nobody matched must answer `Unknown`, not `Local`.
     ///

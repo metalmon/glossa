@@ -94,6 +94,14 @@ rcgen = { version = "0.13", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+# `GetDriveTypeW`, for classifying a root as local or network (`fs_detect`). `windows-sys` was
+# already in the lock three times over, but TRANSITIVELY — via `windows-service` (0.52), `fs4`/
+# `console` (0.59) and a dozen crates at 0.61 — so a DIRECT entry is required. 0.61 is pinned to the
+# version that already has the most dependents, so no fourth copy appears.
+windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_WindowsProgramming",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

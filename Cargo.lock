@@ -3467,6 +3467,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq 2.12.1",
  "windows-service",
+ "windows-sys 0.61.2",
  "zip 9.6.0",
 ]
 
