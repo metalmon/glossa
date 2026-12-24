@@ -2251,6 +2251,18 @@ fn collect_dir_mtimes(
             continue;
         }
         let path = entry.path();
+        // MEASURED 2026-12-24, CI, 150 directories x 60 files (9 151 entries), per shape:
+        //
+        //   |         | `fs::metadata` per dir | `entry.metadata` per dir | `entry.metadata` per FILE |
+        //   | linux   | 5.1 ms                 | 3.8 ms                   | 12.0 ms                   |
+        //   | windows | 66.7 ms                | 39.4 ms                  | 39.3 ms                   |
+        //
+        // Two things follow. This `std::fs::metadata(path)` is a SECOND stat beside the one the
+        // walk already made — 41 % of the walk wasted on Windows, 25 % on Linux — and
+        // `entry.metadata()` answers it for free. And a per-FILE walk is free on Windows (the
+        // enumeration carries the metadata, as `std::fs::DirEntry::metadata` documents) and costs
+        // 1.3 us per file on Linux, so a per-file directory signature — which is what would let this
+        // pass see an in-place EDIT at all — is affordable on both. Neither is done here yet.
         let nanos = std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
@@ -4773,74 +4785,6 @@ mod incremental_tests {
         assert!(
             !index_is_stale(&m),
             "and the corpus is therefore not flagged stale forever"
-        );
-    }
-
-    /// HARVEST: what it costs to learn every FILE's mtime during the directory walk we already do.
-    ///
-    /// The question this answers decides whether the background pass can catch an in-place EDIT at
-    /// all. Today it cannot: `freshen_blocking_reporting_at` returns `Fresh` when the directory map
-    /// matches the stored dirsig, and an in-place edit moves no directory's mtime — so only
-    /// `read`/`get_source_file`'s per-document check or `--force` ever notices one.
-    ///
-    /// `std::fs::DirEntry::metadata` is documented as needing NO extra system call on Windows (the
-    /// enumeration already carries it) and a `stat` per entry on Unix. If that holds through
-    /// `ignore`'s walker, the pass can compute a per-FILE signature for the price it already pays on
-    /// Windows, and the whole second mechanism is unnecessary there.
-    ///
-    /// Three shapes over one tree:
-    ///   (a) today — `std::fs::metadata(path)` per DIRECTORY, a second stat beside the walk's own;
-    ///   (b) `entry.metadata()` per directory — the same answer without the second stat;
-    ///   (c) `entry.metadata()` per FILE — the proposal.
-    #[test]
-    fn what_a_per_file_walk_costs() {
-        use ignore::WalkBuilder;
-        let c = tempfile::tempdir().unwrap();
-        let (dirs, per_dir) = (150usize, 60usize);
-        for d in 0..dirs {
-            let dd = c.path().join(format!("sub{d:03}"));
-            fs::create_dir_all(&dd).unwrap();
-            for f in 0..per_dir {
-                fs::write(dd.join(format!("f{f:03}.md")), b"body").unwrap();
-            }
-        }
-
-        let walk = || WalkBuilder::new(c.path()).build();
-
-        let t = std::time::Instant::now();
-        let mut n_a = 0u64;
-        for e in walk().flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let _ = std::fs::metadata(e.path()).and_then(|m| m.modified());
-                n_a += 1;
-            }
-        }
-        let a = t.elapsed();
-
-        let t = std::time::Instant::now();
-        let mut n_b = 0u64;
-        for e in walk().flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let _ = e.metadata().ok().and_then(|m| m.modified().ok());
-                n_b += 1;
-            }
-        }
-        let b = t.elapsed();
-
-        let t = std::time::Instant::now();
-        let mut n_c = 0u64;
-        for e in walk().flatten() {
-            let _ = e.metadata().ok().and_then(|m| m.modified().ok());
-            n_c += 1;
-        }
-        let cc = t.elapsed();
-
-        panic!(
-            "PER-FILE WALK COST ({dirs} dirs x {per_dir} files):
-               (a) fs::metadata per dir  : {a:>9.1?}  ({n_a} dirs)
-               (b) entry.metadata per dir: {b:>9.1?}  ({n_b} dirs)
-               (c) entry.metadata per FILE: {cc:>9.1?}  ({n_c} entries)
-"
         );
     }
 
