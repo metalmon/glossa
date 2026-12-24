@@ -1038,26 +1038,16 @@ impl GlossaServer {
         }
     }
 
-    /// How long to wait before the next freshness pass, from what the last one COST.
+    /// How long to wait before the next freshness pass, from what the last one COST, at the default
+    /// duty share.
     ///
-    /// A fixed period cannot be right for both a 200-document folder and a 62,313-directory share,
-    /// and picking one means picking it wrong for one of them. What is constant across both is the
-    /// share of wall time worth spending to ask "did anything change", so that share is the knob:
-    /// `pass x (100/duty - 1)` makes `pass / (pass + interval)` equal the duty exactly.
-    ///
-    /// Floor and ceiling because neither end extrapolates: a millisecond-cheap corpus would
-    /// otherwise be swept continuously, and a corpus whose pass takes many minutes would drift past
-    /// any useful lag. The floor also keeps the derived interval clear of the process-wide
-    /// `min_rescan_ms` (2 s), whose window `freshen` re-checks internally and which would otherwise
-    /// silently swallow passes.
-    ///
-    /// Pure so it is unit-testable without a clock, the same reason `maintenance_due` is.
+    /// This loop and the library's [`crate::index::freshness::Freshness::run`] are two by design —
+    /// this one sequences `generalize` after each pass, which a shared loop would take away — but
+    /// the arithmetic was two as well, each with its own duty constant, its own clamps and its own
+    /// copy of the tests. `interval_for` is the one derivation now; why the share is the knob and
+    /// why both ends are clamped is documented there, once.
     fn next_interval(last_pass: Duration) -> Duration {
-        const DUTY_PCT: u32 = 2;
-        const FLOOR: Duration = Duration::from_secs(60);
-        const CEILING: Duration = Duration::from_secs(3600);
-        let factor = 100 / DUTY_PCT - 1;
-        last_pass.saturating_mul(factor).clamp(FLOOR, CEILING)
+        crate::index::freshness::interval_for(last_pass, crate::index::freshness::DEFAULT_DUTY_PCT)
     }
 
     /// Test convenience: the pre-split single-root shape — one co-located root that is both the sole
@@ -4648,41 +4638,31 @@ alpha
         );
     }
 
+    /// The server's interval is the LIBRARY's derivation at the default duty, not a second copy of
+    /// it. What the interval must actually be — the duty share, both clamps, and the floor clearing
+    /// `min_rescan_ms` — is pinned once, beside that derivation in `index::freshness`; this is the
+    /// wiring, and the wiring is the part that can rot.
+    ///
+    /// Two schedulers existed here, each with its own `next_interval` and its own copy of these
+    /// tests: the server's loop and the library service an embedding host runs. Both loops are real
+    /// and stay (they sequence `generalize` differently), but the arithmetic is one function now.
     #[test]
-    fn the_interval_holds_the_duty_share_across_three_orders_of_magnitude() {
-        // pass / (pass + interval) == 2%, i.e. interval == pass * 49.
-        for secs in [2u64, 10, 60] {
-            let pass = Duration::from_secs(secs);
-            let interval = GlossaServer::next_interval(pass);
-            let duty = pass.as_secs_f64() / (pass.as_secs_f64() + interval.as_secs_f64());
-            assert!(
-                (duty - 0.02).abs() < 0.001,
-                "pass {secs}s -> interval {interval:?}, duty {duty}"
+    fn the_servers_interval_is_the_librarys_derivation_at_the_default_duty() {
+        for pass in [
+            Duration::from_millis(5),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+        ] {
+            assert_eq!(
+                GlossaServer::next_interval(pass),
+                crate::index::freshness::interval_for(
+                    pass,
+                    crate::index::freshness::DEFAULT_DUTY_PCT
+                ),
+                "the server must derive its interval from the library, not re-derive it"
             );
         }
-    }
-
-    /// Neither end extrapolates, so both are clamped — and the floor exists for a second reason
-    /// beyond "do not sweep a tiny corpus continuously": it keeps the derived interval clear of the
-    /// process-wide `min_rescan_ms` (2 s), whose window `freshen` re-checks internally and which
-    /// would otherwise swallow passes with nothing in the log to say so.
-    #[test]
-    fn the_interval_is_clamped_at_both_ends() {
-        assert_eq!(
-            GlossaServer::next_interval(Duration::from_millis(5)),
-            Duration::from_secs(60),
-            "a corpus whose pass is milliseconds lands on the floor"
-        );
-        assert_eq!(
-            GlossaServer::next_interval(Duration::from_secs(600)),
-            Duration::from_secs(3600),
-            "a corpus whose pass is ten minutes lands on the ceiling"
-        );
-        assert!(
-            GlossaServer::next_interval(Duration::from_millis(5))
-                > Duration::from_millis(crate::index::store::min_rescan_ms() * 2),
-            "the floor must clear the process-wide min-rescan window by a wide margin"
-        );
     }
 
     #[test]

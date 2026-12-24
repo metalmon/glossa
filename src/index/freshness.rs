@@ -29,6 +29,31 @@ use std::time::Duration;
 use crate::index::freshen::{Freshener, Outcome, ReaderSwap};
 use crate::root::Root;
 
+/// The share of wall time a freshness loop spends asking "did anything change", when the caller
+/// does not say otherwise.
+pub const DEFAULT_DUTY_PCT: u32 = 2;
+
+/// How long to wait after a pass that took `last_pass`, so that passes occupy `duty_pct` of wall
+/// time. **The one derivation in the tree** — both loops call it: this module's [`Freshness::run`],
+/// which an embedding host drives, and `GlossaServer`'s own maintenance loop, which sequences
+/// `generalize` after each pass and therefore stays a separate loop. The loops are two by design;
+/// the arithmetic must not be, or they drift and nothing notices.
+///
+/// `pass * (100/duty - 1)` makes `pass / (pass + interval)` equal the duty exactly, which is the
+/// correct reading of "share of wall time" — not the sloppier `pass / interval`.
+///
+/// Both ends are clamped because neither extrapolates: a millisecond-cheap corpus would otherwise be
+/// swept continuously, and one whose pass takes many minutes would drift past any useful lag. The
+/// floor carries a second reason — it keeps the derived interval clear of the process-wide
+/// `min_rescan_ms` (2 s), whose window `freshen` re-checks internally and which would otherwise
+/// swallow passes with nothing in the log to say so.
+pub fn interval_for(last_pass: Duration, duty_pct: u32) -> Duration {
+    const FLOOR: Duration = Duration::from_secs(60);
+    const CEILING: Duration = Duration::from_secs(3600);
+    let factor = 100 / duty_pct.clamp(1, 50) - 1;
+    last_pass.saturating_mul(factor).clamp(FLOOR, CEILING)
+}
+
 /// Keeps an index current for a set of corpus roots.
 pub struct Freshness {
     freshener: Arc<Freshener>,
@@ -56,7 +81,7 @@ impl Freshness {
                     .with_lock_timeout(Duration::ZERO)
                     .with_cancel(stop.clone()),
             ),
-            duty_pct: 2,
+            duty_pct: DEFAULT_DUTY_PCT,
             fixed_interval: None,
             stop,
         }
@@ -101,10 +126,8 @@ impl Freshness {
 
     /// Keep the index current until `stop` is raised: pass, wait, repeat.
     ///
-    /// The wait is derived from what the last pass COST, so the share of wall time spent stays at
-    /// `with_duty_pct` regardless of corpus size, clamped to a 60 s floor and a 1 h ceiling (neither
-    /// end extrapolates: a millisecond-cheap corpus would otherwise be swept continuously, and one
-    /// whose pass takes many minutes would drift past any useful lag).
+    /// The wait is [`interval_for`] at `with_duty_pct`, so the share of wall time spent stays put
+    /// regardless of corpus size; the clamps and their reasons are documented there.
     ///
     /// Only a pass that RAN counts toward the next interval. A contended or skipped tick measures
     /// nothing and would otherwise collapse the interval to the floor.
@@ -126,18 +149,11 @@ impl Freshness {
         self.stop.clone()
     }
 
-    /// How long to wait after a pass that took `last_pass`.
-    ///
-    /// `pass * (100/duty - 1)` makes `pass / (pass + interval)` equal the duty exactly, which is the
-    /// correct reading of "share of wall time" — not the sloppier `pass / interval`.
+    /// How long to wait after a pass that took `last_pass`: [`interval_for`] at this service's
+    /// duty, unless the caller pinned a fixed period.
     pub fn next_interval(&self, last_pass: Duration) -> Duration {
-        const FLOOR: Duration = Duration::from_secs(60);
-        const CEILING: Duration = Duration::from_secs(3600);
-        if let Some(fixed) = self.fixed_interval {
-            return fixed;
-        }
-        let factor = 100 / self.duty_pct - 1;
-        last_pass.saturating_mul(factor).clamp(FLOOR, CEILING)
+        self.fixed_interval
+            .unwrap_or_else(|| interval_for(last_pass, self.duty_pct))
     }
 
     /// Sleep in slices so a raised stop flag is noticed promptly rather than at the end of an hour.
