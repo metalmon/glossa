@@ -4796,61 +4796,60 @@ mod incremental_tests {
         );
     }
 
-    /// The walk's two sources of a DIRECTORY's mtime are NOT the same value on Windows, which is
-    /// why `collect_dir_mtimes` still pays a second stat.
+    /// A walk entry's metadata for a DIRECTORY is a SNAPSHOT on Windows, and that is why
+    /// `collect_dir_mtimes` still pays a second stat.
     ///
-    /// This test was written the other way round, to prove that dropping that stat was safe. CI
-    /// rejected it the same hour: for a directory written into during the walk, the entry's metadata
-    /// was 1.76 ms behind a fresh stat (`134425554779790902` against `134425554779808499`). A child
-    /// directory's metadata comes from the PARENT's enumeration, so it is a snapshot taken before
-    /// the walk reached the child — and a stale directory mtime is exactly the change this map
-    /// exists to notice.
+    /// Written twice wrongly before this. First as "the two sources always agree", to justify
+    /// dropping that stat — CI refused it, measuring a child directory 1.76 ms behind a fresh stat.
+    /// Then as "on Windows at least one directory always disagrees", which is not an invariant at
+    /// all: whether they differ depends on whether anything touched the directory between the
+    /// parent's enumeration and the comparison, so it passed once and failed the next run. Both
+    /// times I generalised from a single sample.
     ///
-    /// On Linux the two ARE identical, by construction: `walkdir` stats the path there anyway. So
-    /// the assertion is split by platform rather than dropped, and it is the Windows half that
-    /// carries the warning.
+    /// So the situation is CONSTRUCTED rather than sampled: enumerate first, modify afterwards,
+    /// compare last. On Windows the entry hands back what the parent's enumeration captured and
+    /// therefore cannot see the later write; on Unix `walkdir` stats the path when asked, so it
+    /// does. Deterministic on both.
     ///
-    /// What this does NOT say, and the distinction is the whole basis of the per-file signature
-    /// work: a FILE's metadata comes from the enumeration of its own directory — the read happening
-    /// at that moment — and a separate probe found it current on local Windows, on SMB and on NFS4,
-    /// including a write by one client read by another.
+    /// What this does NOT say: a FILE's metadata comes from the enumeration of its own directory —
+    /// the read happening at that moment — and a probe found it current on local Windows, on SMB
+    /// and on NFS4 including cross-client. The per-file signature work rests on that distinction.
     #[test]
-    fn the_walks_two_metadata_sources_disagree_on_windows() {
+    fn a_walk_entrys_directory_metadata_is_a_snapshot_on_windows() {
         use ignore::WalkBuilder;
         let c = tempfile::tempdir().unwrap();
-        fs::create_dir_all(c.path().join("a").join("deep")).unwrap();
-        fs::create_dir_all(c.path().join("b")).unwrap();
-        fs::write(c.path().join("a").join("one.md"), "x").unwrap();
-        fs::write(c.path().join("b").join("two.md"), "y").unwrap();
+        let target = c.path().join("sub");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("before.md"), "x").unwrap();
 
-        let mut compared = 0usize;
-        let mut disagreed = 0usize;
-        for e in WalkBuilder::new(c.path()).build().flatten() {
-            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let from_entry = e.metadata().ok().and_then(|m| m.modified().ok());
-            let from_path = std::fs::metadata(e.path())
-                .ok()
-                .and_then(|m| m.modified().ok());
-            compared += 1;
-            if from_entry != from_path {
-                disagreed += 1;
-            }
-        }
-        assert!(
-            compared >= 4,
-            "precondition: the fixture has directories to compare, got {compared}"
-        );
+        // Enumerate to completion FIRST, so every entry's cached metadata predates what follows.
+        let entries: Vec<_> = WalkBuilder::new(c.path())
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .collect();
+        let sub = entries
+            .iter()
+            .find(|e| e.path() == target)
+            .expect("the subdirectory is in the walk");
+
+        // Now move the directory's mtime, provably after the enumeration above.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(target.join("after.md"), "y").unwrap();
+
+        let from_entry = sub.metadata().ok().and_then(|m| m.modified().ok());
+        let from_path = std::fs::metadata(&target)
+            .ok()
+            .and_then(|m| m.modified().ok());
         if cfg!(windows) {
-            assert!(
-                disagreed > 0,
-                "on Windows a child directory's metadata is the parent's enumeration snapshot, so                  at least one of {compared} directories must differ from a fresh stat — if this                  ever stops being true, the second stat in `collect_dir_mtimes` can go"
+            assert_ne!(
+                from_entry, from_path,
+                "on Windows the entry carries the parent enumeration's snapshot, so it cannot see a                  write that happened afterwards — which is the stale directory mtime that makes the                  second stat in `collect_dir_mtimes` necessary"
             );
         } else {
             assert_eq!(
-                disagreed, 0,
-                "on Unix `walkdir` stats the path, so the two sources are the same call"
+                from_entry, from_path,
+                "on Unix `walkdir` stats the path when asked, so both see the later write"
             );
         }
     }
