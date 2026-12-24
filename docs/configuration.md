@@ -129,6 +129,59 @@ structural change (roots, `state_dir`, `bind`, `transport`, TLS paths) needs a p
 it is not part of the `SIGHUP` reload path (which covers only the log-level file, a forced
 freshen, and re-reading TLS cert/key/client-CA bytes in a `--features tls` build).
 
+## Freshness latency, and the inotify watch limit
+
+The index is kept current by a background pass that walks the corpus directories and re-extracts
+what moved. Two settings govern how quickly an edit becomes searchable.
+
+**`[retrieval].freshen_duty_pct`** (default 2) is the share of wall time those passes may occupy.
+The interval between them is derived from it, so raising it shortens the interval proportionally
+and costs that share. The default puts a large corpus on the one-hour ceiling, which matches the
+usual practice for a scheduled full scan. Raise it only when every corpus root is a network share:
+a filesystem watcher cannot serve one, so the scan period is the only lever there. On a local root
+a watcher gives seconds instead, which is the better trade.
+
+**A watcher**, in a build with the `watch` feature, makes an edit under a LOCAL root pull the next
+pass in rather than waiting out the interval. Network roots are never watched — notifications are
+not delivered reliably over SMB or NFS, and partial delivery is worse than none because it looks
+like it works. The startup log says which roots are watched and which are not.
+
+### The watch limit is a Linux concern, and only Linux
+
+On Linux a recursive watch registers **one watch per directory**, against
+`fs.inotify.max_user_watches`. A root with more directories than that limit allows is reported as
+not watched and left to the scheduled pass — index freshness is unaffected, only the delay before
+an edit is noticed. The warning names the current limit and how many watches the root needed.
+
+To see the current limit — no tool and no privilege required:
+
+```
+cat /proc/sys/fs/inotify/max_user_watches
+```
+
+To raise it for the current boot:
+
+```
+sudo sysctl -w fs.inotify.max_user_watches=524288
+```
+
+To persist it, write the same setting to a `.conf` file your distribution's sysctl reads —
+`/etc/sysctl.d/` on systemd distributions, `/etc/sysctl.conf` on older ones. **Follow your
+distribution's own convention for the filename**; the mechanisms differ and this document does not
+guess. On a systemd distribution:
+
+```
+echo 'fs.inotify.max_user_watches = 524288' | sudo tee /etc/sysctl.d/60-glossa-inotify.conf
+```
+
+Each watch consumes non-swappable kernel memory — approximately 1 KiB per watch by the commonly
+documented figure, so a 60 000-directory root is on the order of 60 MiB. That figure is not one we
+have measured; it is here so an operator raising the limit knows they are buying kernel memory.
+
+**On Windows there is nothing to configure.** `ReadDirectoryChangesW` watches a whole subtree
+through a single handle, so there is no per-directory count to exhaust. Its failure mode is a
+buffer overflow under a high rate of change, which the engine logs and the scheduled pass covers.
+
 ## Precedence + secret rule
 
 Per-setting precedence is **flag > env > file > default**, as stated above. The one setting

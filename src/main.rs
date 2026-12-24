@@ -943,6 +943,10 @@ pub(crate) fn run_serve(
     handle_signals: bool,
     on_transport_ready: Option<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<()> {
+    // Kept before the move: the filesystem watcher is built AFTER the server, because it needs the
+    // server's event flag, but it needs the roots too and `new` consumes them.
+    #[cfg(feature = "watch")]
+    let watch_roots = (p.roots.clone(), p.state_base.clone());
     let server = glossa::mcp::GlossaServer::new(
         p.roots,
         p.state_base,
@@ -1022,6 +1026,31 @@ pub(crate) fn run_serve(
         // as an indexer -- it used to get it from the per-call pass this change removes. The split
         // this `if` used to express ("freshness everywhere, the heavy generalize only on an
         // indexer") moved INSIDE the loop, over the half it actually describes.
+        // Started BEFORE the loop and held for the life of this function: dropping it unregisters
+        // every watch. Its only effect is to raise the server's event flag, which the loop already
+        // reads — nothing here decides anything about freshness.
+        #[cfg(feature = "watch")]
+        let _root_watcher = {
+            let (w, reports) = glossa::index::watch::start(
+                &watch_roots.0,
+                &watch_roots.1,
+                server.event_flag(),
+                &glossa::fs_detect::SysFsDetector,
+            );
+            for r in &reports {
+                let label = if r.label.is_empty() {
+                    "<unlabeled>"
+                } else {
+                    &r.label
+                };
+                match (&r.watched, &r.reason) {
+                    (true, _) => tracing::info!(root = label, kind = ?r.kind, "root is watched: an edit pulls the next freshness pass in"),
+                    (false, Some(why)) => tracing::info!(root = label, kind = ?r.kind, reason = %why, "root is NOT watched; the scheduled pass covers it"),
+                    (false, None) => tracing::info!(root = label, kind = ?r.kind, "root is NOT watched; the scheduled pass covers it"),
+                }
+            }
+            w
+        };
         tokio::spawn(server.clone().maintenance_loop(cancel.clone()));
         match transport {
             McpTransport::Stdio => {
