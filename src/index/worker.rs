@@ -893,7 +893,10 @@ impl Worker {
             &self.state_base,
             cancel,
         )?;
-        if crate::index::store::read_dirsig(&self.state_base).as_ref() == Some(&cur) {
+        // `read_dirsig_announcing`, not `read_dirsig`: this gate bypasses
+        // `freshen_blocking_reporting_at` entirely, so an upgrade met by a server with a worker
+        // would otherwise be announced nowhere at all.
+        if crate::index::store::read_dirsig_announcing(&self.state_base).as_ref() == Some(&cur) {
             // Already at the state we observed: nothing moved, and that is a pass that ran.
             return Ok(Done::Passed(crate::index::store::IndexStats::default()));
         }

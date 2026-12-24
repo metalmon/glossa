@@ -2372,7 +2372,7 @@ fn file_fold_hash(name: &std::ffi::OsStr, md: &std::fs::Metadata, now: u64) -> O
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    if now >= mtime_secs && now - mtime_secs < FRESH_WINDOW_SECS {
+    if within_fresh_window(now, mtime_secs) {
         return None;
     }
     // `DefaultHasher` is not stable across Rust releases, which looks like a bug and is not one: a
@@ -2912,12 +2912,15 @@ fn age(p: &Path, secs_ago: i64) {
 ///
 /// Keyed by state directory, not a process-global `Once`: a server serving several roots has a
 /// signature per root, and each one that needs announcing must still be announced.
+///
+/// Once per EPISODE, not once per process: [`clear_absent_dirsig_announcement`] forgets the key as
+/// soon as a readable signature comes back. A permanently unreadable signature is a real state — the
+/// spec accepts two binaries sharing one state directory ping-ponging the format — and an operator
+/// diagnosing that perpetual re-diff should not be left with one line from hours ago. It also makes
+/// a reused temp path behave.
 fn announce_absent_dirsig_once(state_base: &Path) {
-    static ANNOUNCED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::OnceLock::new();
-    let announced = ANNOUNCED.get_or_init(Default::default);
-    let mut g = announced.lock().unwrap_or_else(|e| e.into_inner());
-    if !g.insert(state_base.to_path_buf()) {
+    let mut g = announced_dirs().lock().unwrap_or_else(|e| e.into_inner());
+    if !g.insert(abs_root(state_base)) {
         return;
     }
     #[cfg(test)]
@@ -2926,6 +2929,38 @@ fn announce_absent_dirsig_once(state_base: &Path) {
         state_base = %state_base.display(),
         "no readable directory signature: re-diffing every directory once, spread across passes"
     );
+}
+
+/// The state directories whose missing signature has already been announced. Keyed by
+/// [`abs_root`], so `--state-dir ./s` and its absolute form are one directory and not two.
+fn announced_dirs() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static ANNOUNCED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ANNOUNCED.get_or_init(Default::default)
+}
+
+/// Re-arm [`announce_absent_dirsig_once`] for this state directory: a readable signature is back,
+/// so the next absence is a new episode and says so.
+fn clear_absent_dirsig_announcement(state_base: &Path) {
+    announced_dirs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&abs_root(state_base));
+}
+
+/// The signature read every pass starts with, with the upgrade announcement attached.
+///
+/// Both pass entry points — the one-shot [`freshen_blocking_reporting_at`] and the worker's
+/// `run_pass`, which bypasses it entirely — go through here, so the line fires once wherever the
+/// pass is driven from. Routing only the one-shot path meant an MCP server, which always has a
+/// worker when one is configured, announced the upgrade zero times.
+pub(crate) fn read_dirsig_announcing(state_base: &Path) -> Option<BTreeMap<String, DirSig>> {
+    let stored = read_dirsig(state_base);
+    match &stored {
+        Some(_) => clear_absent_dirsig_announcement(state_base),
+        None => announce_absent_dirsig_once(state_base),
+    }
+    stored
 }
 
 /// Test-only record of the order a pass does its two walks in, as a sequence of `"map"`/`"delta"`.
@@ -3963,6 +3998,25 @@ fn now_secs() -> u64 {
 /// (freshens are throttled), so steady state stays cheap.
 const FRESH_WINDOW_SECS: u64 = 10;
 
+/// Is a file with this mtime too recent to be trusted as settled? The one comparison, shared by
+/// both places that ask — the fold in `file_fold_hash` and the mid-copy hold in the dirsig advance.
+///
+/// `saturating_sub`, and that is the whole point of the function existing. Written out as
+/// `now >= mtime_secs && now - mtime_secs < FRESH_WINDOW_SECS` — which is what both sites said — a
+/// file dated AFTER `now` fails the first half and reads as SETTLED. Those are the files that matter
+/// most: `now` is sampled when a walk starts, that walk runs for up to a minute on a large tree, so
+/// a file being appended during it is routinely dated later than `now`. Folding such a file gives it
+/// a new `(mtime, size)` on every pass, which the delta confirms every time, and the file is
+/// re-extracted forever — the exact failure this window exists to prevent. Clock skew on a share
+/// produces the same shape from the other direction.
+///
+/// A file dated far in the future therefore stays out of the fold until the clock reaches it. That
+/// is the right trade: its ADDS still move the directory's own mtime, so the pass still sees it
+/// arrive, and an unreadable `(mtime, size)` is exactly what "not settled" means.
+fn within_fresh_window(now: u64, mtime_secs: u64) -> bool {
+    now.saturating_sub(mtime_secs) < FRESH_WINDOW_SECS
+}
+
 /// Given files just indexed under `root` with the signature we recorded for each, re-stat every one
 /// and return the set of `c:`-prefixed parent DIR KEYS (as produced by `dir_mtime_map`) whose
 /// content is NOT settled: the file's current on-disk signature no longer matches what we indexed
@@ -4702,7 +4756,7 @@ pub fn reindex_dirs_at_locked(
                                        // every file. The hold self-clears once the file ages past the window, so steady state stays fast.
     let now = now_secs();
     for (key, sig) in &indexed {
-        if now >= sig.mtime_secs && now - sig.mtime_secs < FRESH_WINDOW_SECS {
+        if within_fresh_window(now, sig.mtime_secs) {
             unsettled.insert(parent_dir_key_at(key, &idx.roots));
         }
     }
@@ -4748,7 +4802,10 @@ fn diff_corpus_dirs(
 /// True iff the `n:`-prefixed (notebook notes) sub-map differs between two dir-mtime maps —
 /// the production rule for whether `reindex_dirs_locked`'s notes pass needs to run because a note
 /// itself moved (as opposed to Finding 2's owner-removed case, which the caller ORs in separately).
-fn notes_submap_changed(before: &BTreeMap<String, DirSig>, after: &BTreeMap<String, DirSig>) -> bool {
+fn notes_submap_changed(
+    before: &BTreeMap<String, DirSig>,
+    after: &BTreeMap<String, DirSig>,
+) -> bool {
     let notes_of = |m: &BTreeMap<String, DirSig>| {
         m.iter()
             .filter(|(k, _)| k.starts_with("n:"))
@@ -4892,14 +4949,8 @@ pub fn freshen_blocking_reporting_at(
     // The FIRST map, and the only one inside a freshen pass. It runs before the lock is taken, so
     // a cancellation here costs nothing but the walk itself.
     let cur = dir_mtime_map_at_cancellable(roots, state_base, cancel)?;
-    let stored_now = read_dirsig(state_base);
-    if stored_now.as_ref() == Some(&cur) {
+    if read_dirsig_announcing(state_base).as_ref() == Some(&cur) {
         return Ok(PassOutcome::Fresh);
-    }
-    // The first read of every pass, so it is where the upgrade is noticed — and where saying it
-    // once rather than once per spread pass belongs.
-    if stored_now.is_none() {
-        announce_absent_dirsig_once(state_base);
     }
     // Task 10 (D1): the wall budget for DISCOVERY (checked between directory keys inside
     // `scan_scoped_delta_at`'s loop) — separate from `lock_deadline` below, which only bounds how
@@ -5911,7 +5962,10 @@ alpha beta
         .unwrap();
         match out {
             PassOutcome::Ran(s) => {
-                assert_eq!(s.added, 0, "an absent signature must not re-extract anything");
+                assert_eq!(
+                    s.added, 0,
+                    "an absent signature must not re-extract anything"
+                );
                 assert_eq!(s.removed, 0, "nothing was deleted from the corpus");
             }
             other => panic!("expected a pass that re-diffs, got {other:?}"),
@@ -5961,10 +6015,11 @@ alpha beta
         }
 
         for (_, state, roots) in &states {
-            // Two passes over an absent signature. The first announces; the second must not, even
-            // though it re-reads the same absence before the first pass's write lands... which it
-            // does not: the first pass writes a signature, so the second finds one. Remove it
-            // again to put the second pass in exactly the state the first one met.
+            // Two passes, both meeting an absent signature, with nothing reading a readable one in
+            // between — so both are the SAME episode and only the first may speak. The first pass
+            // writes a signature, so it is removed again to put the second in the same state.
+            // (`the_upgrade_announces_again_after_a_readable_signature_came_back` covers the other
+            // half: once a readable signature IS observed, the next absence is a new episode.)
             pass(roots, state.path());
             std::fs::remove_file(state.path().join(".glossa").join("dirsig")).unwrap();
             pass(roots, state.path());
@@ -5978,6 +6033,50 @@ alpha beta
             states[0].1.path(),
             states[1].1.path(),
             "precondition: two distinct state directories, each announced on its own"
+        );
+    }
+
+    /// Once per EPISODE, not once per process. A permanently unreadable signature is a real state —
+    /// two binaries sharing one state directory rewrite each other's format — and an operator
+    /// diagnosing the resulting perpetual re-diff must not be left with one line from hours ago.
+    #[test]
+    fn the_upgrade_announces_again_after_a_readable_signature_came_back() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("seed.md"), "# Seed\nbody\n").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), true).unwrap();
+        let dirsig = state.path().join(".glossa").join("dirsig");
+        let pass = || {
+            freshen_blocking_reporting_at(
+                &roots,
+                state.path(),
+                std::time::Duration::from_secs(5),
+                DiscoveryBudget::Unbounded,
+                None,
+            )
+            .unwrap()
+        };
+
+        std::fs::remove_file(&dirsig).unwrap();
+        pass(); // announces, and writes a signature back
+        assert!(
+            dirsig.is_file(),
+            "precondition: the pass restored a signature"
+        );
+        pass(); // a readable signature: the episode is over
+        std::fs::remove_file(&dirsig).unwrap();
+        pass(); // a NEW episode, and it must say so
+
+        assert_eq!(
+            announce_probe::count(state.path()),
+            2,
+            "a second episode of absence must announce itself rather than inherit the first one's \
+             silence"
         );
     }
 
@@ -6148,6 +6247,35 @@ alpha beta
         );
     }
 
+    /// A file whose mtime is AHEAD of the walk's clock is the most actively-written file there is,
+    /// and must be out of the fold like any other young file.
+    ///
+    /// `now` is sampled once when the walk starts, and the walk can run for a minute on a large
+    /// tree, so a file appended DURING it is routinely dated after `now`. A comparison written as
+    /// `now >= mtime && now - mtime < WINDOW` answers false on its first half for exactly those
+    /// files and folds them in — their `(mtime, size)` then differs on every pass, the delta
+    /// confirms a real change each time, and the file is re-extracted forever. That is verbatim the
+    /// failure the exclusion exists to prevent. Clock skew on a share produces the same shape.
+    #[test]
+    fn a_file_dated_after_the_walks_clock_is_not_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("live.log.md");
+        std::fs::write(&doc, "appended while the walk was running\n").unwrap();
+        age(&doc, -5); // five seconds into the future, as a file written mid-walk appears
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            dir_mtime_map(dir.path()).unwrap().get("c:").unwrap().files,
+            dir_mtime_map(empty.path())
+                .unwrap()
+                .get("c:")
+                .unwrap()
+                .files,
+            "a file dated after the walk's clock must contribute nothing, exactly like one dated \
+             just before it"
+        );
+    }
+
     /// A symlink is not a file the delta inspects — `scan_dir_delta_into` indexes `is_file` entries
     /// only — so it must not reach the fold either. One that did would move a signature the delta
     /// can never confirm: the directory re-diffs, finds nothing, and settles, losing whatever moved
@@ -6168,7 +6296,11 @@ alpha beta
         std::os::unix::fs::symlink("a-considerably-longer-target-name.md", &link).unwrap();
         assert_ne!(
             before.get("c:").unwrap().mtime_nanos,
-            dir_mtime_map(dir.path()).unwrap().get("c:").unwrap().mtime_nanos,
+            dir_mtime_map(dir.path())
+                .unwrap()
+                .get("c:")
+                .unwrap()
+                .mtime_nanos,
             "precondition: replacing the link moved the directory entry, so the walk did see it"
         );
         assert_eq!(
@@ -6259,7 +6391,8 @@ alpha beta
         age(&doc, 1800);
         assert_ne!(
             before.get("c:").unwrap().files,
-            dir_mtime_map_at(&roots, state.path()).unwrap()
+            dir_mtime_map_at(&roots, state.path())
+                .unwrap()
                 .get("c:")
                 .unwrap()
                 .files,
