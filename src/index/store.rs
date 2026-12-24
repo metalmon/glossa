@@ -2189,14 +2189,18 @@ pub fn dir_mtime_map_at_cancellable(
             format!("c:{}", r.label)
         };
         let state = crate::walk::state_ignore(&root, state_base);
-        if !collect_dir_mtimes(&root, true, &prefix, state.as_ref(), &mut map, cancel) {
+        if !collect_dir_mtimes(&root, true, &prefix, state.as_ref(), &mut map, cancel, true) {
             return Err(Cancelled.into());
         }
     }
     let notes_root = state_base.join(".glossa").join("notes");
     if notes_root.is_dir() {
         // Notes are our own tree; the corpus whitelist does not apply to them.
-        if !collect_dir_mtimes(&notes_root, false, "n", None, &mut map, cancel) {
+        // Notes are NOT folded: they are written through the agent, so the index is updated as
+        // they are written and there is nothing for a signature to catch. Folding them would cost
+        // a great deal — a moved `n:` entry drops the pass out of its fast path and re-diffs the
+        // CORPUS — for nothing.
+        if !collect_dir_mtimes(&notes_root, false, "n", None, &mut map, cancel, false) {
             return Err(Cancelled.into());
         }
     }
@@ -2208,10 +2212,11 @@ pub fn dir_mtime_map_at_cancellable(
     Ok(map)
 }
 
-/// Stable hash of every directory's mtime under the corpus (skipping `.glossa`) plus every
-/// directory under `.glossa/notes`. Adding/removing/renaming a file bumps its parent dir's mtime
-/// (and new/removed dirs change the set), so the hash changes; an in-place content edit does not.
-/// Uses nanosecond mtime so a same-second add is still detected. O(dirs), not O(files).
+/// Stable hash of the whole directory map: every corpus directory's signature (skipping `.glossa`)
+/// plus every directory under `.glossa/notes`. Adding/removing/renaming a file bumps its parent
+/// dir's mtime (and new/removed dirs change the set); since the corpus half of each value also
+/// folds the directory's FILES, an in-place content edit changes the hash too. Nanosecond mtime, so
+/// a same-second add is still detected. O(dirs) in the map, O(files) in the walk that built it.
 pub fn dir_mtime_signature(dir: &Path) -> anyhow::Result<u64> {
     let map = dir_mtime_map(dir)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2228,7 +2233,9 @@ pub fn dir_mtime_signature(dir: &Path) -> anyhow::Result<u64> {
 /// cycles) and stays consistent between the two callers (corpus pass vs. `.glossa/notes` pass,
 /// which mirrors how `scan_notes_delta` walks notes with `respect_ignore=false`). Records each
 /// directory entry's path (relative to `base`, prefixed with `key_prefix` to keep corpus and notes
-/// trees distinct in the combined map) and its mtime in nanoseconds.
+/// trees distinct in the combined map), its mtime in nanoseconds, and — when `fold_files` — a fold
+/// over the files directly inside it (see `file_fold_hash`), which is what lets the signature see an
+/// in-place edit that moves no directory entry. The notes walk passes `fold_files: false`.
 /// Returns `false` when the walk stopped early because `cancel` said so — the caller MUST then
 /// discard `map` rather than use it, for the reason in [`dir_mtime_map_at_cancellable`]'s doc.
 #[must_use]
@@ -2239,20 +2246,37 @@ fn collect_dir_mtimes(
     state: Option<&ignore::gitignore::Gitignore>,
     map: &mut BTreeMap<String, DirSig>,
     cancel: CancelCheck<'_>,
+    fold_files: bool,
 ) -> bool {
     let mut wb = WalkBuilder::new(base);
     crate::walk::configure_ignore(&mut wb, respect_ignore);
     // Same matcher as the full walk: a directory this one still descends while the full walk
-    // drops its files can settle as unchanged with nothing in it.
+    // drops its files can settle as unchanged with nothing in it. `is_junk_file` belongs here for
+    // the same reason and was missing: `scan_dir_delta_into` rejects exactly these two, and a file
+    // in the fold that the delta never inspects moves a signature no pass will ever explain.
     let st = state.cloned();
     wb.filter_entry(move |e| {
         e.file_name() != ".glossa"
+            && !crate::walk::is_junk_file(e.file_name())
             && !crate::walk::state_ignored(
                 st.as_ref(),
                 e.path(),
                 e.file_type().map(|t| t.is_dir()).unwrap_or(false),
             )
     });
+    let dir_key = |p: &Path| -> String {
+        let rel = p
+            .strip_prefix(base)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        format!("{key_prefix}:{rel}")
+    };
+    // Accumulated beside `map` and merged after the walk, NOT into `map` directly: a file entry
+    // must not be able to create its parent's entry with `mtime_nanos: 0` before the parent's own
+    // entry arrives, and "the walk yields a parent before its children" is a guarantee this code
+    // should not have to rely on.
+    let mut folds: BTreeMap<String, u64> = BTreeMap::new();
+    let now = now_secs();
     for result in wb.build() {
         // Checked per ENTRY, which is the only place the ~69 s worst case can be interrupted. The
         // caller discards the half-built map, so stopping here writes nothing anywhere.
@@ -2264,6 +2288,13 @@ fn collect_dir_mtimes(
             Err(_) => continue,
         };
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if fold_files {
+                if let (Some(parent), Ok(md)) = (entry.path().parent(), entry.metadata()) {
+                    if let Some(h) = file_fold_hash(entry.file_name(), &md, now) {
+                        *folds.entry(dir_key(parent)).or_default() ^= h;
+                    }
+                }
+            }
             continue;
         }
         let path = entry.path();
@@ -2293,20 +2324,61 @@ fn collect_dir_mtimes(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let rel = path
-            .strip_prefix(base)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let key = format!("{key_prefix}:{rel}");
         map.insert(
-            key,
+            dir_key(path),
             DirSig {
                 mtime_nanos: nanos,
                 files: 0,
             },
         );
     }
+    for (key, files) in folds {
+        // Only a directory the walk actually reached gets a fold. A key with no entry would be a
+        // directory `map` says does not exist, which `diff_corpus_dirs` reads as ADDED.
+        if let Some(sig) = map.get_mut(&key) {
+            sig.files = files;
+        }
+    }
     true
+}
+
+/// One file's contribution to its directory's fold, or `None` when the file must not contribute.
+///
+/// Carries exactly the fields `FileSig` carries — the whole second and the size — plus the name, so
+/// that "the signature moved" implies "the delta will confirm it". An edit those fields cannot
+/// express is an edit this cannot see; `manifest.changed` has the same blind spot, and a fix
+/// belongs there rather than here.
+///
+/// Files younger than `FRESH_WINDOW_SECS` contribute nothing: a file still being copied changes
+/// size and mtime on every write, and a fold that counted it would differ on every pass, so the
+/// `read_dirsig == cur` fast path would miss for as long as the copy ran. The cost is that the
+/// signature moves once more when the file ages in, with no edit behind it — one extra re-diff for
+/// a directory that was just written to, which nothing re-extracts.
+///
+/// The metadata is the walk entry's own, not a fresh `stat`: a FILE's entry metadata comes from the
+/// enumeration of its own directory and is current (probed on local Windows, SMB and NFS4). That is
+/// the opposite of a child DIRECTORY's, which is the parent's snapshot and is why the second
+/// `std::fs::metadata` above has to stay.
+fn file_fold_hash(name: &std::ffi::OsStr, md: &std::fs::Metadata, now: u64) -> Option<u64> {
+    let mtime_secs = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if now >= mtime_secs && now - mtime_secs < FRESH_WINDOW_SECS {
+        return None;
+    }
+    // `DefaultHasher` is not stable across Rust releases, which looks like a bug and is not one: a
+    // reader that computes a different digest finds every directory changed and re-diffs, costing
+    // a pass and losing nothing. That is the same ping-pong two binaries sharing one state
+    // directory already produce, and it is accepted operationally — do not leave an old server
+    // running against an upgraded state directory.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut h);
+    mtime_secs.hash(&mut h);
+    md.len().hash(&mut h);
+    Some(h.finish())
 }
 
 /// True iff a `/`-prefix of `rel` is an indexed corpus document in this pass. `files` contains only
@@ -7387,6 +7459,11 @@ alpha beta
         std::fs::write(dir.path().join("a.md"), b"# A\nx\n").unwrap();
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub").join("b.md"), b"# B\ny\n").unwrap();
+        // Aged so the fold is settled: a file younger than FRESH_WINDOW_SECS contributes nothing
+        // to its directory, so two maps taken either side of that boundary differ with nothing
+        // behind it. Aging makes the equality below deterministic rather than timing-dependent.
+        age(&dir.path().join("a.md"), 3600);
+        age(&dir.path().join("sub").join("b.md"), 3600);
         let m1 = dir_mtime_map(dir.path()).unwrap();
         assert!(m1.contains_key("c:"), "root dir present as c:");
         assert!(m1.contains_key("c:sub"), "subdir present as c:sub");
@@ -7413,6 +7490,9 @@ alpha beta
     fn dir_signature_changes_on_file_add_and_ignores_pure_read() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nx\n").unwrap();
+        // Aged for the reason in `dir_mtime_map_keys_and_changes`: the fold leaves young files out,
+        // so an equality across the ten-second boundary would fail with nothing behind it.
+        age(&dir.path().join("a.md"), 3600);
         let s1 = dir_mtime_signature(dir.path()).unwrap();
         assert_eq!(
             s1,
@@ -7444,6 +7524,8 @@ alpha beta
         std::fs::write(dir.path().join("a.md"), b"# A\nx\n").unwrap();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".git").join("head"), b"placeholder\n").unwrap();
+        // Aged for the reason in `dir_mtime_map_keys_and_changes`.
+        age(&dir.path().join("a.md"), 3600);
         let s1 = dir_mtime_signature(dir.path()).unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -9911,6 +9993,10 @@ mod tests {
         use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"# A\nhello\n").unwrap();
+        // Aged for the reason in `dir_mtime_map_keys_and_changes`: `cur` below is compared against
+        // the map a later freshen wrote, and a file crossing the fold's ten-second boundary between
+        // the two would make them differ with nothing behind it.
+        age(&dir.path().join("a.md"), 3600);
         freshen_blocking(dir.path(), Duration::from_secs(3)).unwrap();
         let idx = DocIndex::open_or_create(dir.path()).unwrap();
         assert!(idx
