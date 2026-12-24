@@ -171,8 +171,11 @@ pub fn start(
 /// this function states. Notes written by the agent sync the manifest themselves and generate no
 /// loop; a HAND-edited note is what the exception is for.
 ///
-/// Matched by path COMPONENT, not by prefix, so the extended-length and verbatim spellings of the
-/// same path answer the same way without any normalisation step.
+/// Matched by path COMPONENT, not by prefix. On Windows that is what makes `C:\x\.glossa\dirsig`
+/// and `\\?\C:\x\.glossa\dirsig` answer alike without a normalisation step — a prefix comparison
+/// would have to know every prefix form. `Path::components` is platform-dependent, so on Linux a
+/// Windows-spelled string is one component and falls through as corpus content; a Linux process
+/// never receives such a path from notify, which is why that costs nothing.
 ///
 /// An event that names no path, or that says events were lost, counts as corpus content: we do not
 /// know what changed, and the cost of being wrong is one pass.
@@ -284,13 +287,15 @@ mod tests {
     /// demonstrate end to end, asserted here without a filesystem or a timing window.
     #[test]
     fn the_filter_drops_state_but_keeps_notes_and_corpus() {
+        // Unix spellings only. `Path::components` is PLATFORM-dependent: on Linux a backslash is an
+        // ordinary character, so `\\?\C:\corpus\.glossa\dirsig` is ONE component with no `.glossa`
+        // in it and the filter rightly lets it through — a Linux process never receives such a path
+        // from notify. The Windows spellings are asserted in the `#[cfg(windows)]` test below.
         for p in [
-            r"C:\corpus\a.md",
             "/corpus/a.md",
             "/corpus/sub/deep/b.md",
             "/corpus/.glossa/notes/n.md",
             "/corpus/.glossa/notes/sub/n.md",
-            r"\\?\C:\corpus\.glossa\notes\n.md",
         ] {
             assert!(
                 path_is_corpus_content(Path::new(p)),
@@ -302,12 +307,39 @@ mod tests {
             "/corpus/.glossa/manifest.json",
             "/corpus/.glossa/index/meta.json",
             "/corpus/.glossa/graph.sqlite-wal",
-            r"\\?\C:\corpus\.glossa\dirsig",
-            r"C:\corpus\.glossa\index\segment.store",
         ] {
             assert!(
                 !path_is_corpus_content(Path::new(p)),
                 "must be dropped, or the pass that wrote it wakes the next one: {p}"
+            );
+        }
+    }
+
+    /// The Windows spellings, where the component match earns its keep: `\\?\C:\x\.glossa\dirsig`
+    /// and `C:\x\.glossa\dirsig` are the same directory, and a prefix comparison would have to know
+    /// about every prefix form to say so. Windows-only because these are not paths anywhere else.
+    #[test]
+    #[cfg(windows)]
+    fn the_filter_sees_through_every_windows_path_spelling() {
+        for p in [
+            r"C:\corpus\.glossa\dirsig",
+            r"\\?\C:\corpus\.glossa\dirsig",
+            r"C:\corpus\.glossa\index\segment.store",
+            r"\\server\share\corpus\.glossa\manifest.json",
+        ] {
+            assert!(
+                !path_is_corpus_content(Path::new(p)),
+                "must be dropped whatever the spelling: {p}"
+            );
+        }
+        for p in [
+            r"C:\corpus\a.md",
+            r"\\?\C:\corpus\.glossa\notes\n.md",
+            r"C:\corpus\.glossa\notes\sub\n.md",
+        ] {
+            assert!(
+                path_is_corpus_content(Path::new(p)),
+                "must be kept whatever the spelling: {p}"
             );
         }
     }
