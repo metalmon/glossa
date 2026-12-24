@@ -1041,8 +1041,15 @@ impl GlossaServer {
     /// How long to wait before the next freshness pass, from what the last one COST, at the default
     /// duty share.
     ///
-    /// This loop and the library's [`crate::index::freshness::Freshness::run`] are two by design —
-    /// this one sequences `generalize` after each pass, which a shared loop would take away — but
+    /// This loop and the library's [`crate::index::freshness::Freshness::run`] are two by design,
+    /// and the reason is `generalize`'s own cadence rather than the pass's: `mark_dirty` fires from
+    /// the `index` tool and from the indexing worker's `on_committed` hook — so from every `read`
+    /// that queues an urgent job — not only from this loop's pass. The `POLL_MS` tick plus
+    /// `DEBOUNCE_MS` is that second, faster schedule. Folding this onto `run`, which wakes only to
+    /// run a pass, would make a document indexed by a `read` wait for the next PASS to have its
+    /// derived layer rebuilt — up to the one-hour ceiling instead of about five seconds. (The
+    /// sequencing of `generalize` after the pass is a real benefit but does not require a second
+    /// loop; an after-pass hook would give that much. The cadence is what requires it.) But
     /// the arithmetic was two as well, each with its own duty constant, its own clamps and its own
     /// copy of the tests. `interval_for` is the one derivation now; why the share is the knob and
     /// why both ends are clamped is documented there, once.
