@@ -92,6 +92,49 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    /// A magic nobody matched must answer `Unknown`, not `Local`.
+    ///
+    /// `Local` was the fallthrough, which meant every filesystem absent from the table below —
+    /// 9p, GlusterFS, Lustre, AFS, BeeGFS among them — classified as local disk. That is the one
+    /// answer that cannot be given safely for something unrecognised: a filesystem watcher
+    /// registered on a share reports some directories and not others, which looks like it works.
+    ///
+    /// Once the fallthrough stops answering `Local`, the magics that ARE local have to be named, or
+    /// nothing is ever watchable. Values below are from the kernel's `linux/magic.h`, read on the
+    /// Astra stand 2026-12-24 — not from memory.
+    #[test]
+    fn an_unrecognised_filesystem_is_unknown_rather_than_local() {
+        assert_eq!(
+            kind_from_magic(0xdeadbeef),
+            FsKind::Unknown,
+            "a magic nobody matched is Unknown: being wrong this way costs latency, the other way \
+             puts a watcher on a share"
+        );
+        assert_eq!(kind_from_magic(0x01021997), FsKind::Network, "V9FS_MAGIC");
+
+        // The local whitelist, which only exists because the fallthrough no longer covers it.
+        for (magic, name) in [
+            (0xEF53u64, "EXT4_SUPER_MAGIC (ext2/3/4)"),
+            (0x58465342, "XFS_SUPER_MAGIC"),
+            (0x9123683E, "BTRFS_SUPER_MAGIC"),
+            (0x01021994, "TMPFS_MAGIC"),
+            (0x858458f6, "RAMFS_MAGIC"),
+            (0x794c7630, "OVERLAYFS_SUPER_MAGIC"),
+        ] {
+            assert_eq!(kind_from_magic(magic), FsKind::Local, "{name}");
+        }
+
+        // And the network ones already in the table are untouched.
+        for (magic, name) in [
+            (0x6969u64, "NFS_SUPER_MAGIC"),
+            (0x517B, "SMB_SUPER_MAGIC"),
+            (0xFF534D42, "CIFS_SUPER_MAGIC"),
+            (0x65735546, "FUSE_SUPER_MAGIC"),
+        ] {
+            assert_eq!(kind_from_magic(magic), FsKind::Network, "{name}");
+        }
+    }
+
     struct Fake(FsKind);
     impl FsDetector for Fake {
         fn classify(&self, _p: &Path) -> FsKind {
