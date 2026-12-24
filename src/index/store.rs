@@ -2290,7 +2290,11 @@ fn collect_dir_mtimes(
             Err(_) => continue,
         };
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if fold_files {
+            // `is_file`, not "anything that is not a directory": `scan_dir_delta_into` indexes only
+            // `is_file` entries, so a symlink folded here would be a signature the delta can never
+            // confirm — the directory would re-diff, find nothing, and settle, losing whatever
+            // moved it. The fold must cover exactly the files the delta inspects.
+            if fold_files && entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 if let (Some(parent), Ok(md)) = (entry.path().parent(), entry.metadata()) {
                     if let Some(h) = file_fold_hash(entry.file_name(), &md, now) {
                         *folds.entry(dir_key(parent)).or_default() ^= h;
@@ -6141,6 +6145,36 @@ alpha beta
             m1.get("c:").unwrap().files,
             m2.get("c:").unwrap().files,
             "an empty directory and a junk-only directory must fold alike"
+        );
+    }
+
+    /// A symlink is not a file the delta inspects — `scan_dir_delta_into` indexes `is_file` entries
+    /// only — so it must not reach the fold either. One that did would move a signature the delta
+    /// can never confirm: the directory re-diffs, finds nothing, and settles, losing whatever moved
+    /// it. Unix-only because creating a symlink on Windows needs a privilege CI does not have.
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_is_not_folded_because_the_delta_does_not_inspect_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("a.md");
+        std::fs::write(&doc, "# A\nbody\n").unwrap();
+        age(&doc, 3600);
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink("a.md", &link).unwrap();
+        let before = dir_mtime_map(dir.path()).unwrap();
+
+        // Retarget it: a symlink's own size is its target's length, so folding it would move.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("a-considerably-longer-target-name.md", &link).unwrap();
+        assert_ne!(
+            before.get("c:").unwrap().mtime_nanos,
+            dir_mtime_map(dir.path()).unwrap().get("c:").unwrap().mtime_nanos,
+            "precondition: replacing the link moved the directory entry, so the walk did see it"
+        );
+        assert_eq!(
+            before.get("c:").unwrap().files,
+            dir_mtime_map(dir.path()).unwrap().get("c:").unwrap().files,
+            "a symlink must contribute nothing to the fold"
         );
     }
 
