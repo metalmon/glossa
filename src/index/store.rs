@@ -4776,6 +4776,74 @@ mod incremental_tests {
         );
     }
 
+    /// HARVEST: what it costs to learn every FILE's mtime during the directory walk we already do.
+    ///
+    /// The question this answers decides whether the background pass can catch an in-place EDIT at
+    /// all. Today it cannot: `freshen_blocking_reporting_at` returns `Fresh` when the directory map
+    /// matches the stored dirsig, and an in-place edit moves no directory's mtime — so only
+    /// `read`/`get_source_file`'s per-document check or `--force` ever notices one.
+    ///
+    /// `std::fs::DirEntry::metadata` is documented as needing NO extra system call on Windows (the
+    /// enumeration already carries it) and a `stat` per entry on Unix. If that holds through
+    /// `ignore`'s walker, the pass can compute a per-FILE signature for the price it already pays on
+    /// Windows, and the whole second mechanism is unnecessary there.
+    ///
+    /// Three shapes over one tree:
+    ///   (a) today — `std::fs::metadata(path)` per DIRECTORY, a second stat beside the walk's own;
+    ///   (b) `entry.metadata()` per directory — the same answer without the second stat;
+    ///   (c) `entry.metadata()` per FILE — the proposal.
+    #[test]
+    fn what_a_per_file_walk_costs() {
+        use ignore::WalkBuilder;
+        let c = tempfile::tempdir().unwrap();
+        let (dirs, per_dir) = (150usize, 60usize);
+        for d in 0..dirs {
+            let dd = c.path().join(format!("sub{d:03}"));
+            fs::create_dir_all(&dd).unwrap();
+            for f in 0..per_dir {
+                fs::write(dd.join(format!("f{f:03}.md")), b"body").unwrap();
+            }
+        }
+
+        let walk = || WalkBuilder::new(c.path()).build();
+
+        let t = std::time::Instant::now();
+        let mut n_a = 0u64;
+        for e in walk().flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let _ = std::fs::metadata(e.path()).and_then(|m| m.modified());
+                n_a += 1;
+            }
+        }
+        let a = t.elapsed();
+
+        let t = std::time::Instant::now();
+        let mut n_b = 0u64;
+        for e in walk().flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let _ = e.metadata().ok().and_then(|m| m.modified().ok());
+                n_b += 1;
+            }
+        }
+        let b = t.elapsed();
+
+        let t = std::time::Instant::now();
+        let mut n_c = 0u64;
+        for e in walk().flatten() {
+            let _ = e.metadata().ok().and_then(|m| m.modified().ok());
+            n_c += 1;
+        }
+        let cc = t.elapsed();
+
+        panic!(
+            "PER-FILE WALK COST ({dirs} dirs x {per_dir} files):
+               (a) fs::metadata per dir  : {a:>9.1?}  ({n_a} dirs)
+               (b) entry.metadata per dir: {b:>9.1?}  ({n_b} dirs)
+               (c) entry.metadata per FILE: {cc:>9.1?}  ({n_c} entries)
+"
+        );
+    }
+
     /// A question about document names and chunk COUNTS must not read a single chunk's text.
     ///
     /// `iter_chunks` fetches the whole stored record per chunk — body included — so `fd` and `glob`,
