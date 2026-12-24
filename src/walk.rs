@@ -47,6 +47,21 @@ pub(crate) fn configure_ignore(wb: &mut WalkBuilder, respect_ignore: bool) {
     wb.standard_filters(respect_ignore);
     wb.require_git(!respect_ignore);
     wb.ignore_case_insensitive(true);
+    // Stated rather than inherited. `ignore` already defaults this to false, so nothing changes
+    // today — but three things now DEPEND on it and none of them said so:
+    //
+    // - A corpus root is the boundary the operator consented to index. A symlink inside it can
+    //   point at /etc, a home directory or another share, and following one silently widens what
+    //   becomes searchable beyond what was agreed to.
+    // - A symlink to an ancestor is an unbounded walk, and a symlink to a sibling indexes the same
+    //   bytes under two keys.
+    // - The filesystem watcher must watch exactly what this walks (`index::watch`), and notify
+    //   follows symlinks by DEFAULT. Matching it against a default we never wrote down is matching
+    //   it against nothing.
+    //
+    // A corpus whose documents genuinely live elsewhere adds that location as another ROOT, which
+    // is explicit, appears in the startup log, and is classified for watchability on its own.
+    wb.follow_links(false);
 }
 
 /// The file name, under `.glossa/`, of the type whitelist that used to be seeded into the corpus.

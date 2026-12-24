@@ -92,9 +92,10 @@ pub fn start(
     //   raises an event — and a pass opens every file it extracts. The watcher would drive itself
     //   through the corpus, which no path filter can stop because those are genuine corpus paths.
     //   `CORE` is create, remove and the three modify kinds: exactly the changes a pass would act on.
-    // - **Symlinks must not be followed.** The pass walks with `follow_links(false)`, so a followed
-    //   symlink puts the watcher on directories the pass never visits — events for files that will
-    //   never be indexed, and watch-limit pressure for nothing.
+    // - **Symlinks must not be followed**, because the pass does not: `walk::configure_ignore` says
+    //   so explicitly, and a corpus root is the boundary an operator consented to index. A followed
+    //   symlink would put the watcher on directories the pass never visits — events for files that
+    //   will never be indexed, and watch-limit pressure for nothing.
     let config = notify::Config::default()
         .with_event_kinds(notify::EventKindMask::CORE)
         .with_follow_symlinks(false);
