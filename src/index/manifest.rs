@@ -142,56 +142,50 @@ impl Manifest {
 mod tests {
     use super::*;
 
-    /// What JSON actually costs at scale, measured on the real `Manifest::load`/`save` rather than
-    /// extrapolated from 504 entries.
+    /// What a manifest COSTS per document, pinned so a format regression cannot pass quietly.
     ///
-    /// The question it answers: whether the manifest needs a different format at all, and if so
-    /// from how many documents. Synthetic on purpose — the largest manifest on the development
-    /// machine is 96 KB, and the corpus with a 731 MB index carries a 6.7 KB one, because manifest
-    /// size tracks DOCUMENTS and index size tracks CHUNKS.
+    /// Measured 2026-12-24 on CI, three repeats per size on both platforms. The numbers, because
+    /// the ledger had only an extrapolation from 504 entries and the decision rested on it:
     ///
-    /// HARVEST RUN: the assertion below is deliberately impossible so the numbers reach the log —
-    /// `cargo test` hides the output of a passing test and CI has no `--nocapture`. It is replaced
-    /// by a real budget in the next commit.
+    /// | docs | file | save (linux) | save (windows) | load (both) |
+    /// |------|------|--------------|----------------|-------------|
+    /// | 100k | 6.9 MB | 18 ms | 22 ms | 33-47 ms |
+    /// | 1M | 70 MB | 0.15-0.20 s | **4.2-6.7 s** | 0.36-0.45 s |
+    ///
+    /// So JSON itself is not the cost anywhere: serialising and parsing are cheap, and reading 70 MB
+    /// takes 0.4 s on both platforms (the server caches it by mtime besides). The one expensive
+    /// operation is WRITING a large file on Windows — thirty times slower than Linux for identical
+    /// bytes, which is a per-file cost we do not control except by writing less. At the sizes
+    /// actually in view (tens of thousands of documents) there is no problem to fix: 18-24 ms.
+    ///
+    /// This test keeps the SIZE, not the timings: bytes-per-document reproduced across all six
+    /// measurements, while the times vary threefold with runner load. The size is also what a real
+    /// regression would move — reverting to `to_string_pretty` would roughly double it.
     #[test]
-    fn what_json_costs_at_scale() {
-        let mut report = String::new();
-        for n in [100_000usize, 1_000_000] {
-            let mut m = Manifest::default();
-            for i in 0..n {
-                m.files.insert(
-                    format!("docs/sub{:03}/file{:07}.pdf", i % 500, i),
-                    FileSig {
-                        mtime_secs: 1_700_000_000 + i as u64,
-                        size: 4096 + i as u64,
-                    },
-                );
-            }
-            // THREE repeats, because the first harvest reported 5.2 s for a save the second
-            // measured at 205 ms — same code, same size. One sample made noise look like a 225x
-            // nonlinearity and sent the whole analysis after the write path. Every number below is
-            // printed per repeat; a conclusion needs the spread, not a figure.
-            for rep in 1..=3 {
-                let dir = tempfile::tempdir().unwrap();
-                let t0 = std::time::Instant::now();
-                m.save(dir.path()).unwrap();
-                let save = t0.elapsed();
-                let bytes = std::fs::metadata(manifest_path(dir.path()))
-                    .map(|md| md.len())
-                    .unwrap_or(0);
-                let t1 = std::time::Instant::now();
-                let back = Manifest::load(dir.path());
-                let load = t1.elapsed();
-                assert_eq!(back.files.len(), n, "round-trip keeps every entry");
-                report.push_str(&format!(
-                    "
-  {n:>9} docs rep{rep}: {bytes:>10} bytes | save {save:>9.1?} | load                      {load:>9.1?}"
-                ));
-            }
+    fn a_manifest_costs_about_seventy_bytes_per_document() {
+        let n = 100_000usize;
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::default();
+        for i in 0..n {
+            m.files.insert(
+                format!("docs/sub{:03}/file{:07}.pdf", i % 500, i),
+                FileSig {
+                    mtime_secs: 1_700_000_000 + i as u64,
+                    size: 4096 + i as u64,
+                },
+            );
         }
-        panic!(
-            "MANIFEST COST AT SCALE (harvest run, see this test's doc comment):{report}
-"
+        m.save(dir.path()).unwrap();
+        let bytes = std::fs::metadata(manifest_path(dir.path())).unwrap().len();
+        let per = bytes as f64 / n as f64;
+        assert!(
+            (60.0..90.0).contains(&per),
+            "about 70 bytes per document, compact: got {per:.0} ({bytes} bytes for {n}). Below 60              means the shape changed; above 90 means something re-expanded the JSON."
+        );
+        assert_eq!(
+            Manifest::load(dir.path()).files.len(),
+            n,
+            "and it round-trips every entry"
         );
     }
 
