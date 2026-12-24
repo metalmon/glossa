@@ -156,8 +156,7 @@ mod tests {
     #[test]
     fn what_json_costs_at_scale() {
         let mut report = String::new();
-        for n in [100_000usize, 300_000, 1_000_000] {
-            let dir = tempfile::tempdir().unwrap();
+        for n in [100_000usize, 1_000_000] {
             let mut m = Manifest::default();
             for i in 0..n {
                 m.files.insert(
@@ -168,31 +167,32 @@ mod tests {
                     },
                 );
             }
-            // Split, because it decides which fix applies: if the cost is SERIALISING, a faster
-            // format is enough; if it is WRITING 70 MB, only not rewriting the whole file helps —
-            // an append-only log, or a store with single-row update.
-            let t_ser = std::time::Instant::now();
-            let json = serde_json::to_string(&m).unwrap();
-            let ser = t_ser.elapsed();
-            assert!(!json.is_empty());
-            drop(json);
-            let t0 = std::time::Instant::now();
-            m.save(dir.path()).unwrap();
-            let save = t0.elapsed();
-            let bytes = std::fs::metadata(manifest_path(dir.path()))
-                .map(|md| md.len())
-                .unwrap_or(0);
-            let t1 = std::time::Instant::now();
-            let back = Manifest::load(dir.path());
-            let load = t1.elapsed();
-            assert_eq!(back.files.len(), n, "round-trip keeps every entry");
-            report.push_str(&format!(
-                "\n  {n:>9} docs: {bytes:>12} bytes | serialise {ser:>9.1?} | write {:>9.1?} | \
-                 save(total) {save:>9.1?} | load {load:>9.1?}",
-                save.saturating_sub(ser)
-            ));
+            // THREE repeats, because the first harvest reported 5.2 s for a save the second
+            // measured at 205 ms — same code, same size. One sample made noise look like a 225x
+            // nonlinearity and sent the whole analysis after the write path. Every number below is
+            // printed per repeat; a conclusion needs the spread, not a figure.
+            for rep in 1..=3 {
+                let dir = tempfile::tempdir().unwrap();
+                let t0 = std::time::Instant::now();
+                m.save(dir.path()).unwrap();
+                let save = t0.elapsed();
+                let bytes = std::fs::metadata(manifest_path(dir.path()))
+                    .map(|md| md.len())
+                    .unwrap_or(0);
+                let t1 = std::time::Instant::now();
+                let back = Manifest::load(dir.path());
+                let load = t1.elapsed();
+                assert_eq!(back.files.len(), n, "round-trip keeps every entry");
+                report.push_str(&format!(
+                    "
+  {n:>9} docs rep{rep}: {bytes:>10} bytes | save {save:>9.1?} | load                      {load:>9.1?}"
+                ));
+            }
         }
-        panic!("MANIFEST COST AT SCALE (harvest run, see this test's doc comment):{report}\n");
+        panic!(
+            "MANIFEST COST AT SCALE (harvest run, see this test's doc comment):{report}
+"
+        );
     }
 
     #[test]
