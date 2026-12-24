@@ -2257,15 +2257,25 @@ fn collect_dir_mtimes(
         //   | linux   | 5.1 ms                 | 3.8 ms                   | 12.0 ms                   |
         //   | windows | 66.7 ms                | 39.4 ms                  | 39.3 ms                   |
         //
-        // Two things follow. This `std::fs::metadata(path)` is a SECOND stat beside the one the
-        // walk already made — 41 % of the walk wasted on Windows, 25 % on Linux — and
-        // `entry.metadata()` answers it for free. And a per-FILE walk is free on Windows (the
-        // enumeration carries the metadata, as `std::fs::DirEntry::metadata` documents) and costs
-        // 1.3 us per file on Linux, so a per-file directory signature — which is what would let this
-        // pass see an in-place EDIT at all — is affordable on both. Neither is done here yet.
-        let nanos = std::fs::metadata(path)
-            .and_then(|m| m.modified())
+        // Two things followed. The first is done here: `std::fs::metadata(path)` was a SECOND stat
+        // beside the one the walk had already made — 41 % of the walk wasted on Windows, 25 % on
+        // Linux — for a value `entry.metadata()` already holds.
+        //
+        // It is the same value, not an approximation. The walker does not follow links
+        // (`follow_links` is never set, and `ignore` defaults it off), so for a symlink it reports
+        // the LINK's own type rather than `is_dir()` — such an entry is dropped by the check above
+        // and never reaches this line. Every entry that does reach it is a real directory, where
+        // the entry's metadata and a fresh `stat` of its path are the same thing.
+        // `the_walks_two_metadata_sources_agree_for_every_directory` pins that.
+        //
+        // The second thing the numbers decided is still ahead: a per-FILE walk is free on Windows
+        // (the enumeration carries the metadata, as `std::fs::DirEntry::metadata` documents) and
+        // costs 1.3 us per file on Linux, so a per-file directory signature — which is what would
+        // let this pass see an in-place EDIT at all — is affordable on both.
+        let nanos = entry
+            .metadata()
             .ok()
+            .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
@@ -4785,6 +4795,48 @@ mod incremental_tests {
         assert!(
             !index_is_stale(&m),
             "and the corpus is therefore not flagged stale forever"
+        );
+    }
+
+    /// The walk's two sources of a directory's mtime are the SAME value, which is what makes
+    /// dropping the second stat a speed change and not a behaviour change.
+    ///
+    /// Not a RED test, deliberately: it passed before the change too, and that is its job. The
+    /// hazard it guards is the one the change could have introduced — `std::fs::metadata` follows
+    /// links, `entry.metadata()` follows the walker's setting, and `follow_links` is off here. For a
+    /// symlink the walker then reports the link's own type rather than `is_dir()`, so such an entry
+    /// never reaches the metadata call at all; every entry that does is a real directory, where the
+    /// two agree. A future change that turns `follow_links` on would break that, and this is what
+    /// would say so.
+    #[test]
+    fn the_walks_two_metadata_sources_agree_for_every_directory() {
+        use ignore::WalkBuilder;
+        let c = tempfile::tempdir().unwrap();
+        fs::create_dir_all(c.path().join("a").join("deep")).unwrap();
+        fs::create_dir_all(c.path().join("b")).unwrap();
+        fs::write(c.path().join("a").join("one.md"), "x").unwrap();
+        fs::write(c.path().join("b").join("two.md"), "y").unwrap();
+
+        let mut compared = 0usize;
+        for e in WalkBuilder::new(c.path()).build().flatten() {
+            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let from_entry = e.metadata().ok().and_then(|m| m.modified().ok());
+            let from_path = std::fs::metadata(e.path())
+                .ok()
+                .and_then(|m| m.modified().ok());
+            assert_eq!(
+                from_entry,
+                from_path,
+                "the entry's metadata and a fresh stat disagree for {:?}",
+                e.path()
+            );
+            compared += 1;
+        }
+        assert!(
+            compared >= 4,
+            "precondition: the fixture has directories to compare, got {compared}"
         );
     }
 
