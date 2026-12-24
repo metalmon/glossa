@@ -54,6 +54,42 @@ pub fn interval_for(last_pass: Duration, duty_pct: u32) -> Duration {
     last_pass.saturating_mul(factor).clamp(FLOOR, CEILING)
 }
 
+/// How long `generalize` waits after the last indexing change before refreshing the derived layer.
+///
+/// Lifted out of `GlossaServer::maintenance_loop`'s body, where it was a function-local const, so
+/// that [`event_floor`] can clear it without writing 5 s twice. The server's loop is the only thing
+/// that RUNS `generalize`; the floor only has to know the number.
+pub const DEBOUNCE_MS: u64 = 5_000;
+
+/// The shortest gap a filesystem event may force between the END of one pass attempt and the start
+/// of the next.
+///
+/// An event does not run a pass; it pulls `next_pass_at` earlier, and never earlier than this.
+/// Three terms, each of which an earlier draft of the design got wrong by leaving out:
+///
+/// - **`last_pass_cost * 3`** caps the duty at 25 % at any event rate. Without it a sustained writer
+///   turns a 2 % duty into 100 % — the failure the interval's own 60 s floor exists to prevent,
+///   re-created on every corpus. Three rather than one because a pass is not free to interrupt: it
+///   holds the index lock through the worker, so a search's urgent refresh cancels it and the walk
+///   is re-paid.
+/// - **[`DEBOUNCE_MS`]**, or an event-driven cadence starves `generalize`: under a sustained writer
+///   every pass moves documents, every `mark_dirty` re-stamps `last_change`, and `maintenance_due`
+///   never comes true. Today's 60 s interval hides this entirely.
+/// - **`min_rescan_ms`**, which gates the server's pass outright from the START of the previous one.
+///   A pass rejected by it is a no-op that re-times the loop from `elapsed ~ 0` onto the 60 s
+///   interval floor with the flag already spent, making an edit wait LONGER than with no watcher.
+///   At the defaults this term is dead (2 s < 5 s); it is here for an operator who raises
+///   `GLOSSA_MIN_RESCAN_MS` above `DEBOUNCE_MS + cost` on a slow share.
+///
+/// Note it takes the cost of the last pass that RAN. An attempt that went nowhere measured nothing,
+/// and the floor is still counted from the end of that attempt — see the loop.
+pub fn event_floor(last_pass_cost: Duration) -> Duration {
+    last_pass_cost
+        .saturating_mul(3)
+        .max(Duration::from_millis(DEBOUNCE_MS))
+        .max(Duration::from_millis(crate::index::store::min_rescan_ms()))
+}
+
 /// Keeps an index current for a set of corpus roots.
 pub struct Freshness {
     freshener: Arc<Freshener>,
@@ -246,6 +282,37 @@ mod tests {
     }
 
     /// The share of wall time is what stays fixed, across three orders of magnitude of pass cost.
+    /// The three gates a pulled-in pass has to clear, each demonstrated by a cost that makes it
+    /// dominate. An event that lands a pass inside any of them is worse than no event at all.
+    #[test]
+    fn the_event_floor_clears_every_gate_a_pulled_in_pass_would_hit() {
+        // A sub-second pass: DEBOUNCE_MS dominates. A ~1 s pass cadence re-stamps `last_change` on
+        // every pass that moves a document, so `maintenance_due` never comes true and the derived
+        // layer freezes for as long as writing continues.
+        assert_eq!(
+            event_floor(Duration::from_millis(100)),
+            Duration::from_millis(DEBOUNCE_MS),
+            "below the generalize debounce, an event-driven cadence starves generalize"
+        );
+
+        // A 69 s pass (the measured 62,313-directory corpus): `cost * 3` dominates, capping the
+        // duty at 25 %.
+        assert_eq!(
+            event_floor(Duration::from_secs(69)),
+            Duration::from_secs(207),
+            "three times the cost is a 25 % duty ceiling at any event rate"
+        );
+
+        // Whatever the cost, the floor clears `min_rescan_ms`. That gate rejects the server's pass
+        // outright, and a rejected pass re-times the loop from `elapsed ~ 0` onto the 60 s interval
+        // floor with the flag already spent — slower than having no watcher.
+        assert!(
+            event_floor(Duration::from_millis(1))
+                >= Duration::from_millis(crate::index::store::min_rescan_ms()),
+            "a pass inside the min-rescan window is a no-op that costs the event"
+        );
+    }
+
     /// An embedding host's explicit `with_duty_pct` must win over the ambient environment. The
     /// server reads `GLOSSA_FRESHEN_DUTY_PCT` because its duty was a constant with no other way in;
     /// this service takes its duty from its caller, and an environment variable set for some other
