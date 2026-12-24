@@ -236,6 +236,7 @@ impl Freshness {
             &self.event_flag,
             || self.pass(),
             |cost| self.next_interval(cost),
+            |cost| self.event_floor_for(cost),
             |d, fl, s, f| self.sleep_interruptibly(d, fl, s, f),
         );
     }
@@ -244,6 +245,19 @@ impl Freshness {
     /// is shutting down, so a `SIGTERM` unwinds a pass instead of waiting it out.
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         self.stop.clone()
+    }
+
+    /// The earliest a filesystem event may end a wait, after a pass that took `last_pass`.
+    ///
+    /// The process-wide `min_rescan_ms` is read HERE rather than inside `run_loop`, for the same
+    /// reason `interval_for` takes its duty as a parameter: a loop that reads an ambient variable
+    /// cannot be driven deterministically by a test, and two sibling tests pin that variable to
+    /// 600 s. Twice now a version that read it one level down answered with their window.
+    fn event_floor_for(&self, last_pass: Duration) -> Duration {
+        event_floor(
+            last_pass,
+            Duration::from_millis(crate::index::store::min_rescan_ms()),
+        )
     }
 
     /// How long to wait after a pass that took `last_pass`: [`interval_for`] at this service's
@@ -300,6 +314,7 @@ fn run_loop(
     flag: &EventFlag,
     mut pass: impl FnMut() -> Outcome,
     mut interval: impl FnMut(Duration) -> Duration,
+    floor_for: impl Fn(Duration) -> Duration,
     sleep: impl Fn(Duration, Duration, &AtomicBool, &EventFlag) -> bool,
 ) {
     let mut wait = Duration::ZERO; // the first pass is immediate
@@ -311,10 +326,7 @@ fn run_loop(
         // flag that shortens a wait is still raised when that wait begins, so only the sleep can
         // tell "end early, the floor has passed" from "end immediately". One expression of the
         // rule, in the one place that can enforce it.
-        let floor = event_floor(
-            last_ran_cost,
-            Duration::from_millis(crate::index::store::min_rescan_ms()),
-        );
+        let floor = floor_for(last_ran_cost);
         if !sleep(wait, floor, stop, flag) {
             return;
         }
@@ -361,6 +373,7 @@ impl FreshnessWithReader {
             &self.inner.event_flag,
             || self.pass(),
             |cost| self.inner.next_interval(cost),
+            |cost| self.inner.event_floor_for(cost),
             |d, fl, s, f| self.inner.sleep_interruptibly(d, fl, s, f),
         );
     }
@@ -414,6 +427,10 @@ mod tests {
                 }
             },
             |cost| interval_for(cost, DEFAULT_DUTY_PCT),
+            // A FIXED min-rescan window, not the process-wide one: two sibling tests pin that
+            // variable to 600 s, and a 600 s floor is larger than the interval, so `min` left the
+            // wait untouched and this test saw no pull-in at all.
+            |cost| event_floor(cost, Duration::from_secs(2)),
             |d, floor, _s, f| {
                 // Record what the loop would actually wait: the scheduled wait, or the floor when
                 // an event is pending, which is what the real sleep resolves these two into.
