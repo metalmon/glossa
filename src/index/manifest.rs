@@ -142,6 +142,51 @@ impl Manifest {
 mod tests {
     use super::*;
 
+    /// What JSON actually costs at scale, measured on the real `Manifest::load`/`save` rather than
+    /// extrapolated from 504 entries.
+    ///
+    /// The question it answers: whether the manifest needs a different format at all, and if so
+    /// from how many documents. Synthetic on purpose — the largest manifest on the development
+    /// machine is 96 KB, and the corpus with a 731 MB index carries a 6.7 KB one, because manifest
+    /// size tracks DOCUMENTS and index size tracks CHUNKS.
+    ///
+    /// HARVEST RUN: the assertion below is deliberately impossible so the numbers reach the log —
+    /// `cargo test` hides the output of a passing test and CI has no `--nocapture`. It is replaced
+    /// by a real budget in the next commit.
+    #[test]
+    fn what_json_costs_at_scale() {
+        let mut report = String::new();
+        for n in [10_000usize, 100_000, 1_000_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut m = Manifest::default();
+            for i in 0..n {
+                m.files.insert(
+                    format!("docs/sub{:03}/file{:07}.pdf", i % 500, i),
+                    FileSig {
+                        mtime_secs: 1_700_000_000 + i as u64,
+                        size: 4096 + i as u64,
+                    },
+                );
+            }
+            let t0 = std::time::Instant::now();
+            m.save(dir.path()).unwrap();
+            let save = t0.elapsed();
+            let bytes = std::fs::metadata(manifest_path(dir.path()))
+                .map(|md| md.len())
+                .unwrap_or(0);
+            let t1 = std::time::Instant::now();
+            let back = Manifest::load(dir.path());
+            let load = t1.elapsed();
+            assert_eq!(back.files.len(), n, "round-trip keeps every entry");
+            report.push_str(&format!(
+                "\n  {n:>9} docs: {bytes:>12} bytes | save {save:>9.1?} | load {load:>9.1?} | \
+                 {:.0} bytes/doc",
+                bytes as f64 / n as f64
+            ));
+        }
+        panic!("MANIFEST COST AT SCALE (harvest run, see this test's doc comment):{report}\n");
+    }
+
     #[test]
     fn roundtrips_and_detects_change() {
         let dir = tempfile::tempdir().unwrap();
