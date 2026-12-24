@@ -83,11 +83,52 @@ pub const DEBOUNCE_MS: u64 = 5_000;
 ///
 /// Note it takes the cost of the last pass that RAN. An attempt that went nowhere measured nothing,
 /// and the floor is still counted from the end of that attempt — see the loop.
-pub fn event_floor(last_pass_cost: Duration) -> Duration {
+///
+/// **`min_rescan` is a parameter, not a read.** An earlier draft called `min_rescan_ms()` in here,
+/// which made the answer depend on a process-wide variable: two existing tests pin that variable to
+/// 600 s and run in parallel, so this one's assertions saw their window and CI reported
+/// `left: 600s, right: 5s`. `interval_for` beside it takes its duty as a parameter for the same
+/// reason. The loops read the variable; the arithmetic stays pure.
+pub fn event_floor(last_pass_cost: Duration, min_rescan: Duration) -> Duration {
     last_pass_cost
         .saturating_mul(3)
         .max(Duration::from_millis(DEBOUNCE_MS))
-        .max(Duration::from_millis(crate::index::store::min_rescan_ms()))
+        .max(min_rescan)
+}
+
+/// "Something changed on disk" — raised by a filesystem watcher, read by a freshness loop.
+///
+/// Unconditional, not behind the `watch` feature: an `AtomicBool` costs nothing, both loops read it
+/// in every build, and without a watcher nothing ever raises it. That keeps `#[cfg]` out of the
+/// loops entirely, so a `--no-default-features` build cannot stop compiling because a flag vanished.
+///
+/// **The discipline is take-before, put-back-after.** [`take`](Self::take) snapshots and clears
+/// BEFORE a pass runs. Clearing after would lose an edit that landed, during the pass, in a
+/// directory the pass had already walked. A pass that did not `Ran` puts the event back — it
+/// measured nothing and changed nothing, so the wake-up it consumed is still owed.
+#[derive(Clone, Default)]
+pub struct EventFlag(Arc<AtomicBool>);
+
+impl EventFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// A watcher saw something. Idempotent: five events before one pass are one wake-up, which is
+    /// why no debouncing crate is needed between the two.
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    /// Snapshot and clear, before a pass.
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::Relaxed)
+    }
+    /// Return an event a pass did not spend.
+    pub fn put_back(&self) {
+        self.raise();
+    }
+    pub fn is_raised(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// Keeps an index current for a set of corpus roots.
@@ -98,6 +139,8 @@ pub struct Freshness {
     /// Set to pin a fixed period and ignore `duty_pct` entirely.
     fixed_interval: Option<Duration>,
     stop: Arc<AtomicBool>,
+    /// Raised by a watcher, read by the loop. Present in every build — see [`EventFlag`].
+    event_flag: EventFlag,
 }
 
 impl Freshness {
@@ -120,6 +163,7 @@ impl Freshness {
             duty_pct: DEFAULT_DUTY_PCT,
             fixed_interval: None,
             stop,
+            event_flag: EventFlag::new(),
         }
     }
 
@@ -173,9 +217,10 @@ impl Freshness {
     pub fn run(&self, stop: &AtomicBool) {
         run_loop(
             stop,
+            &self.event_flag,
             || self.pass(),
             |cost| self.next_interval(cost),
-            |d, s| self.sleep_interruptibly(d, s),
+            |d, s, f| self.sleep_interruptibly(d, s, f),
         );
     }
 
@@ -194,7 +239,7 @@ impl Freshness {
 
     /// Sleep in slices so a raised stop flag is noticed promptly rather than at the end of an hour.
     /// Returns false when the caller asked to stop.
-    fn sleep_interruptibly(&self, total: Duration, stop: &AtomicBool) -> bool {
+    fn sleep_interruptibly(&self, total: Duration, stop: &AtomicBool, _flag: &EventFlag) -> bool {
         const SLICE: Duration = Duration::from_millis(250);
         let mut left = total;
         loop {
@@ -215,13 +260,14 @@ impl Freshness {
 /// between them.
 fn run_loop(
     stop: &AtomicBool,
+    flag: &EventFlag,
     mut pass: impl FnMut() -> Outcome,
     mut interval: impl FnMut(Duration) -> Duration,
-    sleep: impl Fn(Duration, &AtomicBool) -> bool,
+    sleep: impl Fn(Duration, &AtomicBool, &EventFlag) -> bool,
 ) {
     let mut wait = Duration::ZERO; // the first pass is immediate
     loop {
-        if !sleep(wait, stop) {
+        if !sleep(wait, stop, flag) {
             return;
         }
         let started = std::time::Instant::now();
@@ -255,9 +301,10 @@ impl FreshnessWithReader {
     pub fn run(&self, stop: &AtomicBool) {
         run_loop(
             stop,
+            &self.inner.event_flag,
             || self.pass(),
             |cost| self.inner.next_interval(cost),
-            |d, s| self.inner.sleep_interruptibly(d, s),
+            |d, s, f| self.inner.sleep_interruptibly(d, s, f),
         );
     }
 
@@ -282,6 +329,88 @@ mod tests {
     }
 
     /// The share of wall time is what stays fixed, across three orders of magnitude of pass cost.
+    /// Drive `run_loop` with a scripted pass and a sleep closure that records what it was asked to
+    /// wait for, so the loop's arithmetic is observable without a clock or a corpus.
+    ///
+    /// `outcomes` is consumed one per turn; the loop is stopped when they run out.
+    fn waits_for(
+        outcomes: Vec<Outcome>,
+        flag: &EventFlag,
+        raise_during_pass: bool,
+    ) -> Vec<Duration> {
+        let stop = AtomicBool::new(false);
+        let waits = std::cell::RefCell::new(Vec::new());
+        let left = std::cell::RefCell::new(outcomes.into_iter());
+        run_loop(
+            &stop,
+            flag,
+            || match left.borrow_mut().next() {
+                Some(o) => {
+                    if raise_during_pass {
+                        flag.raise();
+                    }
+                    o
+                }
+                None => {
+                    stop.store(true, Ordering::Relaxed);
+                    Outcome::Skipped
+                }
+            },
+            |cost| interval_for(cost, DEFAULT_DUTY_PCT),
+            |d, _s, _f| {
+                waits.borrow_mut().push(d);
+                true
+            },
+        );
+        waits.into_inner()
+    }
+
+    /// An event shortens the next wait to the floor, and to nothing shorter.
+    #[test]
+    fn an_event_pulls_the_next_pass_in_but_not_past_the_floor() {
+        let flag = EventFlag::new();
+        let cost = Duration::from_secs(10);
+        // One pass that RAN, with an event arriving while it ran.
+        let waits = waits_for(vec![Outcome::Ran(Default::default())], &flag, true);
+        // waits[0] is the loop's immediate first pass; waits[1] is the one under test.
+        assert_eq!(waits[0], Duration::ZERO, "the first pass is immediate");
+        assert!(
+            waits[1] < interval_for(cost, DEFAULT_DUTY_PCT),
+            "an event must pull the next pass in from the scheduled interval, got {:?}",
+            waits[1]
+        );
+        assert!(
+            waits[1] >= Duration::from_millis(DEBOUNCE_MS),
+            "but never inside the floor, which is what bounds the duty and clears generalize's \
+             debounce, got {:?}",
+            waits[1]
+        );
+    }
+
+    /// Only `Ran` spends the event. `Outcome` has five variants and the four others all leave the
+    /// edit un-walked — `Cancelled` is the live one, a search's urgent refresh killing the walk.
+    #[test]
+    fn only_a_pass_that_ran_spends_the_event() {
+        for outcome in [
+            Outcome::Skipped,
+            Outcome::Contended,
+            Outcome::Failed("disk".into()),
+            Outcome::Cancelled,
+        ] {
+            let flag = EventFlag::new();
+            flag.raise();
+            let _ = waits_for(vec![outcome.clone()], &flag, false);
+            assert!(
+                flag.is_raised(),
+                "a pass that did not run must leave the event owed, got it spent for {outcome:?}"
+            );
+        }
+        let flag = EventFlag::new();
+        flag.raise();
+        let _ = waits_for(vec![Outcome::Ran(Default::default())], &flag, false);
+        assert!(!flag.is_raised(), "a pass that RAN spends the event");
+    }
+
     /// The three gates a pulled-in pass has to clear, each demonstrated by a cost that makes it
     /// dominate. An event that lands a pass inside any of them is worse than no event at all.
     #[test]
@@ -289,8 +418,12 @@ mod tests {
         // A sub-second pass: DEBOUNCE_MS dominates. A ~1 s pass cadence re-stamps `last_change` on
         // every pass that moves a document, so `maintenance_due` never comes true and the derived
         // layer freezes for as long as writing continues.
+        // 2 s is the `min_rescan_ms` default. Passed in rather than read, so two sibling tests that
+        // pin that variable to 600 s cannot decide this one's answer — which is exactly what they
+        // did before `event_floor` took it as a parameter.
+        let min_rescan = Duration::from_secs(2);
         assert_eq!(
-            event_floor(Duration::from_millis(100)),
+            event_floor(Duration::from_millis(100), min_rescan),
             Duration::from_millis(DEBOUNCE_MS),
             "below the generalize debounce, an event-driven cadence starves generalize"
         );
@@ -298,7 +431,7 @@ mod tests {
         // A 69 s pass (the measured 62,313-directory corpus): `cost * 3` dominates, capping the
         // duty at 25 %.
         assert_eq!(
-            event_floor(Duration::from_secs(69)),
+            event_floor(Duration::from_secs(69), min_rescan),
             Duration::from_secs(207),
             "three times the cost is a 25 % duty ceiling at any event rate"
         );
@@ -306,10 +439,13 @@ mod tests {
         // Whatever the cost, the floor clears `min_rescan_ms`. That gate rejects the server's pass
         // outright, and a rejected pass re-times the loop from `elapsed ~ 0` onto the 60 s interval
         // floor with the flag already spent — slower than having no watcher.
-        assert!(
-            event_floor(Duration::from_millis(1))
-                >= Duration::from_millis(crate::index::store::min_rescan_ms()),
-            "a pass inside the min-rescan window is a no-op that costs the event"
+        // And a window an operator raised above the other two terms dominates in turn.
+        let wide = Duration::from_secs(600);
+        assert_eq!(
+            event_floor(Duration::from_millis(1), wide),
+            wide,
+            "a pass inside the min-rescan window is a no-op that costs the event, so the floor \
+             must clear whatever window the operator set"
         );
     }
 
