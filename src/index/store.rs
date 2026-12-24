@@ -2257,25 +2257,23 @@ fn collect_dir_mtimes(
         //   | linux   | 5.1 ms                 | 3.8 ms                   | 12.0 ms                   |
         //   | windows | 66.7 ms                | 39.4 ms                  | 39.3 ms                   |
         //
-        // Two things followed. The first is done here: `std::fs::metadata(path)` was a SECOND stat
-        // beside the one the walk had already made — 41 % of the walk wasted on Windows, 25 % on
-        // Linux — for a value `entry.metadata()` already holds.
+        // A SECOND stat beside the one the walk already made, and it has to stay. Measured
+        // 2026-12-24 at 150 directories: 66.7 ms against 39.4 ms on Windows and 5.1 against 3.8 on
+        // Linux, so dropping it looked like 41 % of the walk. It was tried, and CI rejected it the
+        // same hour: on Windows a child directory's metadata comes from the PARENT's enumeration and
+        // is therefore a snapshot taken before we got here — measured 1.76 ms stale for a directory
+        // written into during the walk, which is exactly the change this map exists to notice.
+        // `the_walks_two_metadata_sources_disagree_on_windows` pins the fact. On Linux the two are
+        // identical by construction (`walkdir` stats the path there anyway), which is why only the
+        // Windows job failed.
         //
-        // It is the same value, not an approximation. The walker does not follow links
-        // (`follow_links` is never set, and `ignore` defaults it off), so for a symlink it reports
-        // the LINK's own type rather than `is_dir()` — such an entry is dropped by the check above
-        // and never reaches this line. Every entry that does reach it is a real directory, where
-        // the entry's metadata and a fresh `stat` of its path are the same thing.
-        // `the_walks_two_metadata_sources_agree_for_every_directory` pins that.
-        //
-        // The second thing the numbers decided is still ahead: a per-FILE walk is free on Windows
-        // (the enumeration carries the metadata, as `std::fs::DirEntry::metadata` documents) and
-        // costs 1.3 us per file on Linux, so a per-file directory signature — which is what would
-        // let this pass see an in-place EDIT at all — is affordable on both.
-        let nanos = entry
-            .metadata()
+        // The distinction that matters for what comes next: a FILE's metadata comes from the
+        // enumeration of its OWN directory — the read happening right here — and is current, which a
+        // separate probe confirmed on local Windows, SMB and NFS4 including cross-client. A
+        // per-file directory signature is therefore sound where this was not.
+        let nanos = std::fs::metadata(path)
+            .and_then(|m| m.modified())
             .ok()
-            .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
@@ -4798,18 +4796,26 @@ mod incremental_tests {
         );
     }
 
-    /// The walk's two sources of a directory's mtime are the SAME value, which is what makes
-    /// dropping the second stat a speed change and not a behaviour change.
+    /// The walk's two sources of a DIRECTORY's mtime are NOT the same value on Windows, which is
+    /// why `collect_dir_mtimes` still pays a second stat.
     ///
-    /// Not a RED test, deliberately: it passed before the change too, and that is its job. The
-    /// hazard it guards is the one the change could have introduced — `std::fs::metadata` follows
-    /// links, `entry.metadata()` follows the walker's setting, and `follow_links` is off here. For a
-    /// symlink the walker then reports the link's own type rather than `is_dir()`, so such an entry
-    /// never reaches the metadata call at all; every entry that does is a real directory, where the
-    /// two agree. A future change that turns `follow_links` on would break that, and this is what
-    /// would say so.
+    /// This test was written the other way round, to prove that dropping that stat was safe. CI
+    /// rejected it the same hour: for a directory written into during the walk, the entry's metadata
+    /// was 1.76 ms behind a fresh stat (`134425554779790902` against `134425554779808499`). A child
+    /// directory's metadata comes from the PARENT's enumeration, so it is a snapshot taken before
+    /// the walk reached the child — and a stale directory mtime is exactly the change this map
+    /// exists to notice.
+    ///
+    /// On Linux the two ARE identical, by construction: `walkdir` stats the path there anyway. So
+    /// the assertion is split by platform rather than dropped, and it is the Windows half that
+    /// carries the warning.
+    ///
+    /// What this does NOT say, and the distinction is the whole basis of the per-file signature
+    /// work: a FILE's metadata comes from the enumeration of its own directory — the read happening
+    /// at that moment — and a separate probe found it current on local Windows, on SMB and on NFS4,
+    /// including a write by one client read by another.
     #[test]
-    fn the_walks_two_metadata_sources_agree_for_every_directory() {
+    fn the_walks_two_metadata_sources_disagree_on_windows() {
         use ignore::WalkBuilder;
         let c = tempfile::tempdir().unwrap();
         fs::create_dir_all(c.path().join("a").join("deep")).unwrap();
@@ -4818,6 +4824,7 @@ mod incremental_tests {
         fs::write(c.path().join("b").join("two.md"), "y").unwrap();
 
         let mut compared = 0usize;
+        let mut disagreed = 0usize;
         for e in WalkBuilder::new(c.path()).build().flatten() {
             if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
@@ -4826,18 +4833,26 @@ mod incremental_tests {
             let from_path = std::fs::metadata(e.path())
                 .ok()
                 .and_then(|m| m.modified().ok());
-            assert_eq!(
-                from_entry,
-                from_path,
-                "the entry's metadata and a fresh stat disagree for {:?}",
-                e.path()
-            );
             compared += 1;
+            if from_entry != from_path {
+                disagreed += 1;
+            }
         }
         assert!(
             compared >= 4,
             "precondition: the fixture has directories to compare, got {compared}"
         );
+        if cfg!(windows) {
+            assert!(
+                disagreed > 0,
+                "on Windows a child directory's metadata is the parent's enumeration snapshot, so                  at least one of {compared} directories must differ from a fresh stat — if this                  ever stops being true, the second stat in `collect_dir_mtimes` can go"
+            );
+        } else {
+            assert_eq!(
+                disagreed, 0,
+                "on Unix `walkdir` stats the path, so the two sources are the same call"
+            );
+        }
     }
 
     /// A question about document names and chunk COUNTS must not read a single chunk's text.
