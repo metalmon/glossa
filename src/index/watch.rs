@@ -85,9 +85,25 @@ pub fn start(
     }
 
     let handler_flag = flag.clone();
-    let watcher =
-        notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+    // `Config::default()` subscribes to `CORE | ACCESS_OPEN | ACCESS_CLOSE` and follows symlinks.
+    // Both defaults are wrong here, and the first is a self-trigger worse than the `.glossa` one:
+    //
+    // - **ACCESS_* must go.** `ACCESS_OPEN` becomes `inotify`'s `IN_OPEN`, so every file OPEN
+    //   raises an event — and a pass opens every file it extracts. The watcher would drive itself
+    //   through the corpus, which no path filter can stop because those are genuine corpus paths.
+    //   `CORE` is create, remove and the three modify kinds: exactly the changes a pass would act on.
+    // - **Symlinks must not be followed.** The pass walks with `follow_links(false)`, so a followed
+    //   symlink puts the watcher on directories the pass never visits — events for files that will
+    //   never be indexed, and watch-limit pressure for nothing.
+    let config = notify::Config::default()
+        .with_event_kinds(notify::EventKindMask::CORE)
+        .with_follow_symlinks(false);
+    let watcher = notify::RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| match res {
             Ok(event) => {
+                if !event_is_corpus_content(&event) {
+                    return;
+                }
                 if event.need_rescan() {
                     // Events were lost — a queue overflow, or a watch that died. Nothing to do: the
                     // scheduled pass covers this root anyway, which is the whole point of the watcher
@@ -100,7 +116,9 @@ pub fn start(
                 handler_flag.raise();
             }
             Err(e) => tracing::warn!(error = %e, "filesystem watcher error"),
-        });
+        },
+        config,
+    );
 
     let mut watcher = match watcher {
         Ok(w) => w,
@@ -136,6 +154,43 @@ pub fn start(
         },
         reports,
     )
+}
+
+/// Does this event concern something the freshness pass would actually walk?
+///
+/// **The day-one defect this exists for:** in the DEFAULT layout `state_base` IS the primary root
+/// (`root.rs:288`), so state lives at `<root>/.glossa`. Every pass writes `<root>/.glossa/dirsig`,
+/// including a pass that found nothing — that is the no-op fast path's whole job. The pass's own
+/// walk never sees it, because `collect_dir_mtimes` rejects `.glossa` in `filter_entry`. A watcher
+/// that does not would observe the pass it just caused: pass, event, pass, forever, at the duty
+/// ceiling, with nobody editing anything.
+///
+/// **`.glossa/notes` is the exception**, because the pass DOES walk notes (`store.rs:2056`). A
+/// blanket `.glossa` filter would drop an event the pass would have acted on, breaking the very rule
+/// this function states. Notes written by the agent sync the manifest themselves and generate no
+/// loop; a HAND-edited note is what the exception is for.
+///
+/// Matched by path COMPONENT, not by prefix, so the extended-length and verbatim spellings of the
+/// same path answer the same way without any normalisation step.
+///
+/// An event that names no path, or that says events were lost, counts as corpus content: we do not
+/// know what changed, and the cost of being wrong is one pass.
+fn event_is_corpus_content(event: &notify::Event) -> bool {
+    if event.need_rescan() || event.paths.is_empty() {
+        return true;
+    }
+    event.paths.iter().any(|p| path_is_corpus_content(p))
+}
+
+/// `true` unless the path lies inside a `.glossa` directory other than its `notes` subtree.
+fn path_is_corpus_content(p: &Path) -> bool {
+    let mut parts = p.components();
+    while let Some(c) = parts.next() {
+        if c.as_os_str() == ".glossa" {
+            return matches!(parts.next(), Some(next) if next.as_os_str() == "notes");
+        }
+    }
+    true
 }
 
 /// The operator-facing reason a root is not watched, with the inotify limit called out by name.
@@ -221,6 +276,38 @@ mod tests {
         Root {
             label: label.to_string(),
             path: path.to_path_buf(),
+        }
+    }
+
+    /// The filter, as a pure function over paths — the cases the two live-watcher tests below
+    /// demonstrate end to end, asserted here without a filesystem or a timing window.
+    #[test]
+    fn the_filter_drops_state_but_keeps_notes_and_corpus() {
+        for p in [
+            r"C:\corpus\a.md",
+            "/corpus/a.md",
+            "/corpus/sub/deep/b.md",
+            "/corpus/.glossa/notes/n.md",
+            "/corpus/.glossa/notes/sub/n.md",
+            r"\\?\C:\corpus\.glossa\notes\n.md",
+        ] {
+            assert!(
+                path_is_corpus_content(Path::new(p)),
+                "must be treated as corpus content: {p}"
+            );
+        }
+        for p in [
+            "/corpus/.glossa/dirsig",
+            "/corpus/.glossa/manifest.json",
+            "/corpus/.glossa/index/meta.json",
+            "/corpus/.glossa/graph.sqlite-wal",
+            r"\\?\C:\corpus\.glossa\dirsig",
+            r"C:\corpus\.glossa\index\segment.store",
+        ] {
+            assert!(
+                !path_is_corpus_content(Path::new(p)),
+                "must be dropped, or the pass that wrote it wakes the next one: {p}"
+            );
         }
     }
 
