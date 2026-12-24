@@ -3323,6 +3323,17 @@ pub fn index_dir_at_locked(
     // `delta.changed`, and the notes pass reuses the same `notes_changed`/`notes_removed`. Under
     // `force`/schema-migrate the manifest was reset, so every file/note shows up as changed and is
     // re-added.
+    // Walked BEFORE the delta, and the only map this pass takes — both dirsig write sites below
+    // settle from this one. Settling from a map walked AFTER the delta loses edits rather than
+    // delaying them: a file edited after `scan_delta_at` read its `file_sig`, but before a
+    // post-pass walk reached its directory, would have its NEW state folded into the stored
+    // signature while the manifest kept the OLD one. The next pass then compares equal, answers
+    // `Fresh`, and the edit stays invisible until something else moves in that directory — the
+    // exact failure the fold exists to remove, masked by the fold itself.
+    // `reindex_dirs_at_locked` takes its caller's pre-pass map for the same reason.
+    // The `Result` is carried rather than unwrapped here: a failed map read must leave the dirsig
+    // alone at WHICHEVER site runs, and that rule now has to hold in two places instead of one.
+    let pre_pass_map = dir_mtime_map_at(roots, state_base);
     let mut delta = scan_delta_at(roots, state_base, &manifest)?;
     if !force
         && delta.changed.is_empty()
@@ -3337,8 +3348,8 @@ pub fn index_dir_at_locked(
         // `added` and does a full re-walk plus a full re-extraction -- on the measured
         // 62,313-directory tree, the whole corpus, from one transient I/O error. No data is lost;
         // the cost is a complete reindex nobody asked for and nothing reported.
-        match dir_mtime_map_at(roots, state_base) {
-            Ok(cur) => write_dirsig(state_base, &cur),
+        match &pre_pass_map {
+            Ok(cur) => write_dirsig(state_base, cur),
             Err(e) => tracing::warn!(
                 error = %e,
                 "could not read the directory map; leaving the dirsig as it was (the next pass re-diffs)"
@@ -3544,9 +3555,9 @@ pub fn index_dir_at_locked(
     // Same rule as the fast path above: no map, no dirsig write. The alternative -- an empty map
     // through `unwrap_or_default` -- wipes the stored dirsig and costs a full re-walk of the corpus
     // on the next pass.
-    let Ok(cur) = dir_mtime_map_at(roots, state_base) else {
+    let Ok(cur) = &pre_pass_map else {
         tracing::warn!(
-            "could not read the directory map after indexing; leaving the dirsig as it was \
+            "could not read the directory map before indexing; leaving the dirsig as it was \
              (the next pass re-diffs)"
         );
         stats.empty_mount_holds = delta.empty_mount_roots.len();
@@ -3560,12 +3571,12 @@ pub fn index_dir_at_locked(
     hold_back_empty_mount_roots(
         &idx.roots,
         &delta.empty_mount_roots,
-        &cur,
+        cur,
         &stored,
         &mut unsettled,
     );
     stats.unsettled_holds = unsettled.len();
-    write_dirsig(state_base, &settled_dirsig(&cur, &stored, &unsettled));
+    write_dirsig(state_base, &settled_dirsig(cur, &stored, &unsettled));
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     stats.unfiltered_roots = delta.unfiltered_roots;
     stats.filtered_by_type = delta.filtered_by_type;
@@ -5963,6 +5974,68 @@ alpha beta
             states[0].1.path(),
             states[1].1.path(),
             "precondition: two distinct state directories, each announced on its own"
+        );
+    }
+
+    /// The property the whole design exists for: a background pass, on its own, makes an in-place
+    /// edit searchable. No `read` of the document, no `--force` — before this change `search` kept
+    /// answering with the old text forever, because no directory entry moves when a file's content
+    /// is rewritten and the signature was built from directory mtimes alone.
+    #[test]
+    fn a_freshness_pass_finds_text_edited_in_place() {
+        use crate::root::Root;
+        let a = tempfile::tempdir().unwrap();
+        let doc = a.path().join("alpha.md");
+        std::fs::write(&doc, "# Alpha\nalpha original body\n").unwrap();
+        age(&doc, 7200);
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: String::new(),
+            path: a.path().into(),
+        }];
+        assert_eq!(
+            index_dir_at(&roots, state.path(), true).unwrap().added,
+            1,
+            "precondition: the original text was indexed"
+        );
+        let dirs_before = dir_mtime_map_at(&roots, state.path()).unwrap();
+
+        std::fs::write(&doc, "# Alpha\nalpha rewritten body, a little longer\n").unwrap();
+        age(&doc, 3600);
+        assert_eq!(
+            dirs_before.get("c:").unwrap().mtime_nanos,
+            dir_mtime_map_at(&roots, state.path())
+                .unwrap()
+                .get("c:")
+                .unwrap()
+                .mtime_nanos,
+            "precondition: the edit moved no directory entry, so the old signature could not see it"
+        );
+
+        match freshen_blocking_reporting_at(
+            &roots,
+            state.path(),
+            std::time::Duration::from_secs(5),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap()
+        {
+            PassOutcome::Ran(_) => {}
+            other => panic!("expected the pass to run, got {other:?}"),
+        }
+
+        let idx = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
+        assert!(
+            idx.search("rewritten", 10)
+                .unwrap()
+                .iter()
+                .any(|h| h.path.ends_with("alpha.md")),
+            "the pass alone must make the new text searchable"
+        );
+        assert!(
+            idx.search("original", 10).unwrap().is_empty(),
+            "and must not leave the old text behind"
         );
     }
 
