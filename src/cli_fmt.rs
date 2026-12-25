@@ -3,6 +3,36 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::io::IsTerminal;
 use std::path::Path;
 
+/// The braille spinner frames every bar in this module uses. One const because there are three
+/// styles now and a fourth would otherwise be a fourth copy of the same ten strings.
+const TICKS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Re-aim an existing [`progress_bar`] at a new phase: `label` becomes the prefix, `total` becomes
+/// the denominator, and the position restarts at 0.
+///
+/// `total = None` swaps in a template WITHOUT `[{pos}/{len}]`, which is the whole reason this is a
+/// function. indicatif renders an unset length as `0/0` rather than omitting it, so a phase that
+/// cannot know its denominator — an indexing pass's walk, which is what discovers how many files
+/// there are — would otherwise sit at `[0/0]` and read as broken. Same switch
+/// [`progress_bar_bytes`] already makes for a download with no `Content-Length`.
+///
+/// A hidden bar (not a TTY) takes all of this and draws nothing, so callers never branch.
+pub fn set_phase(pb: &ProgressBar, label: &str, total: Option<u64>) {
+    let template = if total.is_some() {
+        "{spinner:.white} {prefix} [{pos}/{len}] {wide_bar:.white} {elapsed_precise}{msg}"
+    } else {
+        "{spinner:.white} {prefix} {elapsed_precise}{msg}"
+    };
+    pb.set_style(
+        ProgressStyle::with_template(template)
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .tick_strings(TICKS),
+    );
+    pb.set_prefix(label.to_string());
+    pb.set_length(total.unwrap_or(0));
+    pb.set_position(0);
+}
+
 /// The one canonical progress bar for the whole toolkit (kbx + kb). Braille spinner + width-adaptive
 /// `{wide_bar}`, steady 90ms tick. Returns a hidden bar when `no_progress` or stderr isn't a TTY, so
 /// callers never branch. Callers set their own `{prefix}` (stage word) and drive `{msg}`/`inc`.
@@ -16,7 +46,7 @@ pub fn progress_bar(len: u64, no_progress: bool) -> ProgressBar {
             "{spinner:.white} {prefix} [{pos}/{len}] {wide_bar:.white} {elapsed_precise}{msg}",
         )
         .unwrap_or_else(|_| ProgressStyle::default_bar())
-        .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
+        .tick_strings(TICKS),
     );
     pb.enable_steady_tick(std::time::Duration::from_millis(90));
     pb
@@ -45,7 +75,7 @@ pub fn progress_bar_bytes(len: Option<u64>, no_progress: bool) -> ProgressBar {
     pb.set_style(
         ProgressStyle::with_template(template)
             .unwrap_or_else(|_| ProgressStyle::default_bar())
-            .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
+            .tick_strings(TICKS),
     );
     pb.enable_steady_tick(std::time::Duration::from_millis(90));
     pb

@@ -2322,31 +2322,36 @@ fn main() -> anyhow::Result<()> {
             // (so the bar runs as a spinner with no `[pos/len]`), and the phases after it each
             // announce their own. Hidden when stderr is not a terminal, so a redirected `kb index`
             // still prints its summary and nothing else.
+            //
+            // Attached ONLY on a terminal, and that condition is load-bearing rather than tidy:
+            // `progress_bar` hides itself when stderr is not a tty, so attaching it anyway would
+            // draw nothing AND silence the pass — a redirected `kb index > log` would lose the
+            // per-file lines it has always written. No tty ⇒ no sink ⇒ byte-identical old output.
+            let interactive = std::io::IsTerminal::is_terminal(&std::io::stderr());
             let pb = std::sync::Arc::new(glossa::cli_fmt::progress_bar(0, false));
             let bar = pb.clone();
             let sink: glossa::index::progress::Sink = std::sync::Arc::new(move |p| {
                 use glossa::index::progress::Progress;
                 let Progress { phase, done, total } = p;
+                // Every phase opens with a `done == 0` tick, which is the signal to re-aim the bar;
+                // `set_phase` also picks the template, dropping `[pos/len]` for a phase with no
+                // denominator so the walk does not render as `[0/0]`.
                 if done == 0 {
-                    bar.set_prefix(phase.label());
-                    match total {
-                        Some(n) => bar.set_length(n),
-                        // No denominator: indicatif renders `{pos}/{len}` as 0/0 rather than
-                        // omitting it, so say what is happening in the message instead of showing
-                        // a ratio that means nothing.
-                        None => bar.set_length(0),
-                    }
-                    bar.set_position(0);
+                    glossa::cli_fmt::set_phase(&bar, phase.label(), total);
                 } else {
                     bar.set_position(done);
                 }
             });
-            let stats = glossa::index::store::index_dir_at_with_progress(
-                &rr.roots,
-                &rr.state_base,
-                force,
-                &sink,
-            )?;
+            let stats = if interactive {
+                glossa::index::store::index_dir_at_with_progress(
+                    &rr.roots,
+                    &rr.state_base,
+                    force,
+                    &sink,
+                )?
+            } else {
+                glossa::index::store::index_dir_at(&rr.roots, &rr.state_base, force)?
+            };
             // Cleared BEFORE any other output: the CLI contract is one canonical summary block on
             // stdout, and a live bar on stderr while that prints is the collision this project has
             // already paid for once.
