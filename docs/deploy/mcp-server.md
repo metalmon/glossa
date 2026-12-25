@@ -64,6 +64,7 @@ third, lowest-priority source: a [deployment config file](#deployment-config-fil
 | `--transport stdio\|streamable-http` | `GLOSSA_MCP_TRANSPORT` | `stdio` |
 | `--bind <addr>` | `GLOSSA_MCP_BIND` | `127.0.0.1:8080` |
 | `--profile reader\|editor\|full` | — | `editor` |
+| `--no-watch` (suppress the filesystem watcher) | `GLOSSA_NO_WATCH` | unset (watcher on where compiled in) |
 | `--allowed-host <h>` (repeatable) | — | loopback only |
 | `--auth-token <TOKEN>` (bearer on `/mcp`; 401 on miss) | `GLOSSA_MCP_TOKEN` | none (unauthenticated) |
 | `--auth-token-file <path>` (the same token from a file; the path, not the secret, goes into the service's command line) | `GLOSSA_MCP_TOKEN_FILE` | none |

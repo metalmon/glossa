@@ -473,6 +473,14 @@ enum Cmd {
         /// accepted no-op so existing launch commands don't break; it still forces images off.
         #[arg(short = 'N', long = "noimage", env = "GLOSSA_NO_IMAGE", hide = true)]
         no_image: bool,
+        /// Do not register a filesystem watcher, even in a build that has one. The scheduled
+        /// freshness pass still keeps the index correct — the watcher only buys latency — so this
+        /// costs seconds-to-searchable, nothing else. Reach for it on Linux, where one inotify
+        /// watch per directory comes out of a budget the whole user shares; on Windows the watcher
+        /// is one handle per root and there is nothing to save. Accepted (and inert) in a build
+        /// without the `watch` feature, so one launch command works against both.
+        #[arg(long = "no-watch", env = "GLOSSA_NO_WATCH")]
+        no_watch: bool,
         /// Enable image output in the `read` tool — embedded figures and `page_image`, served as
         /// JPEG. OFF by default: a figure-heavy page's base64 image payload can overflow the stdio
         /// JSON-RPC frame and drop the connection. Safe to enable on `--transport streamable-http`.
@@ -911,6 +919,11 @@ pub(crate) struct ServeParams {
     pub profile: glossa::mcp::Profile,
     pub trace: bool,
     pub no_graph: bool,
+    /// `--no-watch` / `GLOSSA_NO_WATCH` / `[retrieval].watch = false` — suppress the filesystem
+    /// watcher in a build that has one. Carried here rather than read from the env at the watcher
+    /// site so the Windows Service path, which stashes these params before the SCM dispatcher
+    /// starts, decides the same way the foreground path does.
+    pub no_watch: bool,
     pub no_image: bool,
     pub no_source_file: bool,
     /// Enable the retrieval anti-loop dedup (`--dedup`); default `config::defaults::DEDUP` (off).
@@ -947,6 +960,10 @@ pub(crate) fn run_serve(
     // server's event flag, but it needs the roots too and `new` consumes them.
     #[cfg(feature = "watch")]
     let watch_roots = (p.roots.clone(), p.state_base.clone());
+    // Read alongside the roots and for the same reason. Also read in BOTH builds: a launch command
+    // carrying `--no-watch` must mean the same thing against a binary without the feature, and
+    // saying so costs one log line instead of a silent difference between two artifacts.
+    let no_watch = p.no_watch;
     let server = glossa::mcp::GlossaServer::new(
         p.roots,
         p.state_base,
@@ -1030,7 +1047,17 @@ pub(crate) fn run_serve(
         // every watch. Its only effect is to raise the server's event flag, which the loop already
         // reads — nothing here decides anything about freshness.
         #[cfg(feature = "watch")]
-        let _root_watcher = {
+        let _root_watcher = if no_watch {
+            // Asked off. Say so at the same place and in the same shape as the other outcomes:
+            // "no line about watching" must never be one of the answers, or an operator cannot
+            // tell a suppressed watcher from a build that has none, nor from a root that nothing
+            // could register. The pass is untouched — this costs latency, not correctness.
+            tracing::info!(
+                "filesystem watching is disabled (--no-watch / GLOSSA_NO_WATCH / \
+                 [retrieval].watch = false); freshness passes run on their schedule"
+            );
+            None
+        } else {
             let (w, reports) = glossa::index::watch::start(
                 &watch_roots.0,
                 &watch_roots.1,
@@ -1056,13 +1083,14 @@ pub(crate) fn run_serve(
                     (false, None) => tracing::info!(root = label, kind = ?r.kind, "root is NOT watched; the scheduled pass covers it"),
                 }
             }
-            w
+            Some(w)
         };
         // Reporting is unconditional in the spec, so a build without the feature says so rather
         // than saying nothing — otherwise "no line about watching" is ambiguous between "not
         // compiled in" and "compiled in and every root was unwatchable".
         #[cfg(not(feature = "watch"))]
         tracing::info!(
+            requested_off = no_watch,
             "filesystem watching is not compiled into this build; freshness passes run on their \
              schedule"
         );
@@ -1691,6 +1719,19 @@ fn export_env_overrides(c: &glossa::config::DeploymentConfig) {
         pick_env_file(
             "GLOSSA_FRESHEN_DUTY_PCT",
             c.retrieval.freshen_duty_pct.map(|n| n.to_string()),
+        ),
+    );
+    // Polarity flips here, and only here: the file says what it wants (`watch = false`) while the
+    // env var and the CLI switch are negative, to match `--no-graph`. `watch = true` exports
+    // nothing — "on" is already the default, and exporting `GLOSSA_NO_WATCH=false` would make a
+    // later reader see the variable as SET, which is a different thing from absent.
+    export_if_resolved(
+        "GLOSSA_NO_WATCH",
+        pick_env_file(
+            "GLOSSA_NO_WATCH",
+            c.retrieval
+                .watch
+                .and_then(|on| (!on).then(|| "true".to_string())),
         ),
     );
     // [limits]/overload — Spec C (all env-only serve guards). Each is opt-in (no built-in default
@@ -2597,6 +2638,7 @@ fn main() -> anyhow::Result<()> {
             profile,
             trace,
             no_graph,
+            no_watch,
             no_image,
             vision,
             source_file,
@@ -2724,6 +2766,7 @@ fn main() -> anyhow::Result<()> {
                     profile: glossa::mcp::Profile::from(profile),
                     trace,
                     no_graph,
+                    no_watch,
                     // Images are opt-in via --vision; the legacy --noimage still forces them off.
                     no_image: no_image || !vision,
                     // get_source_file is opt-in via --source-file (off by default).

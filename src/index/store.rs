@@ -2776,6 +2776,30 @@ pub fn freshen_duty_pct() -> u32 {
         .unwrap_or(crate::index::freshness::DEFAULT_DUTY_PCT)
 }
 
+/// `GLOSSA_NO_WATCH` (`kb mcp --no-watch`, `[retrieval].watch = false`) — do not register a
+/// filesystem watcher even in a build that has one.
+///
+/// It exists because shipping the `watch` feature in the release artifacts removed the only way to
+/// turn the watcher off: a customer running a signed offline binary cannot rebuild. On Windows the
+/// watcher costs one handle per root and nothing per second, so this is not a performance knob —
+/// it is for the Linux case, where one inotify watch per directory is drawn from a budget shared by
+/// the whole user (62 313 directories on the measured corpus here). A root that cannot be
+/// registered in full is already dropped with a warning, which protects US; it does not protect the
+/// neighbouring process that wanted those watches.
+///
+/// Accepts the usual spellings so neither `=1` nor `=true` surprises an operator. Anything else,
+/// including an unparsable value, leaves the watcher on — the same fail-to-default as every knob
+/// above, and the safe direction, since the pass stays correct either way.
+pub fn watch_disabled() -> bool {
+    std::env::var("GLOSSA_NO_WATCH")
+        .ok()
+        .map(|s| {
+            let v = s.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes" || v == "on"
+        })
+        .unwrap_or(false)
+}
+
 /// Retry `op` up to `max_retries` times when it fails with an `is_transient` error, sleeping an
 /// exponentially-growing backoff between attempts. A permanent failure returns immediately (0 retries).
 /// Runs under `spawn_blocking` (freshen) or the CLI thread, so a blocking sleep is acceptable.
@@ -5070,6 +5094,46 @@ mod incremental_tests {
             "an unparsable value reads as the default rather than failing the process"
         );
         assert_eq!(numeric, 10, "a number is taken as given");
+    }
+
+    /// Same env discipline as the duty-knob test above: take `TEST_ENV_LOCK`, read every case
+    /// FIRST, restore, and only then assert — an assertion that fires before the restore would
+    /// leave `GLOSSA_NO_WATCH` set for the rest of the process, and the thing it would leak into is
+    /// a later test that starts a watcher.
+    #[test]
+    fn the_watch_switch_is_off_unless_asked_and_takes_the_usual_spellings() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let restore = std::env::var("GLOSSA_NO_WATCH").ok();
+
+        std::env::remove_var("GLOSSA_NO_WATCH");
+        let unset = watch_disabled();
+        let mut spellings = Vec::new();
+        for v in ["1", "true", "TRUE", " yes ", "on"] {
+            std::env::set_var("GLOSSA_NO_WATCH", v);
+            spellings.push((v, watch_disabled()));
+        }
+        std::env::set_var("GLOSSA_NO_WATCH", "0");
+        let zero = watch_disabled();
+        std::env::set_var("GLOSSA_NO_WATCH", "maybe");
+        let unparsable = watch_disabled();
+
+        match restore {
+            Some(v) => std::env::set_var("GLOSSA_NO_WATCH", v),
+            None => std::env::remove_var("GLOSSA_NO_WATCH"),
+        }
+
+        assert!(!unset, "unset leaves the watcher on");
+        for (v, got) in spellings {
+            assert!(got, "{v:?} should disable the watcher");
+        }
+        assert!(!zero, "`0` leaves the watcher on");
+        assert!(
+            !unparsable,
+            "an unparsable value leaves the watcher ON — the pass stays correct either way, so \
+             that is the safe direction to fail in"
+        );
     }
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).

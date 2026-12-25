@@ -111,6 +111,8 @@ for r in &reports {
 
 An event never runs a pass directly. It pulls the next one earlier, and never earlier than a floor that bounds the duty at 25 % however fast the edits come.
 
+A host decides for itself whether to call `start` at all, so it needs no switch from us — but `kb` ships one (`--no-watch` / `GLOSSA_NO_WATCH` / `[retrieval].watch = false`) because its users cannot rebuild it, and the reason is worth knowing before you register watches in someone else's process: on Linux inotify takes one watch per directory from `fs.inotify.max_user_watches`, a budget shared by the whole user, so a large corpus can starve a neighbour. On Windows it is one handle per root and the question does not arise.
+
 **Local roots only.** A network root is never watched: notifications are not delivered reliably over SMB or NFS, and partial delivery is worse than none because it looks like it works. Those roots keep the scheduled pass, which converges on its own — that is the division the whole design rests on: **correctness is the pass's job; the watcher buys latency.**
 
 ## What the library does not give you

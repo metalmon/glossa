@@ -106,6 +106,13 @@ pub struct RetrievalSection {
     /// all network shares, where a filesystem watcher cannot help.
     #[serde(default)]
     pub freshen_duty_pct: Option<u32>,
+    /// Register a filesystem watcher per local corpus root — maps to `GLOSSA_NO_WATCH` with the
+    /// polarity flipped (`watch = false` → `GLOSSA_NO_WATCH=true`), because the CLI switch is
+    /// negative to match `--no-graph` while a config file reads better saying what it wants off.
+    /// Default (unset) is on in a build that has the `watch` feature, and a no-op in one that does
+    /// not. See [`crate::index::store::watch_disabled`] for why the switch exists at all.
+    #[serde(default)]
+    pub watch: Option<bool>,
 }
 
 /// `[logging]` — Spec C. `format` = `json|text` (→ `GLOSSA_LOG_FORMAT`); `level` = RUST_LOG-style.
@@ -255,6 +262,7 @@ read_retry_backoff_ms = 200
 freshen_deadline_ms = 3000
 min_rescan_ms = 300
 freshen_duty_pct = 7
+watch = false
 
 [logging]
 format = "json"
@@ -281,6 +289,7 @@ level = "info"
         assert_eq!(cfg.retrieval.read_retries, Some(3));
         assert_eq!(cfg.retrieval.min_rescan_ms, Some(300));
         assert_eq!(cfg.retrieval.freshen_duty_pct, Some(7));
+        assert_eq!(cfg.retrieval.watch, Some(false));
         assert_eq!(cfg.logging.format.as_deref(), Some("json"));
         let tls = cfg.tls.expect("[tls] present");
         assert_eq!(

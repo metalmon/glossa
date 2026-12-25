@@ -58,6 +58,15 @@ min_rescan_ms = 2000             # default: 2000 — minimum spacing between fre
 # section is `deny_unknown_fields`, so an older binary refuses to start rather than warning. The
 # keys above predate the deployed binaries; this one does not. Uncomment it when you mean to tune it.
 # freshen_duty_pct = 2           # default: 2
+# Register a filesystem watcher per LOCAL root, so an edit pulls the next pass in within seconds
+# instead of waiting out the interval. Default on in a build that has the `watch` feature; inert in
+# one that does not. Set it to false on Linux when the inotify budget is contested — one watch per
+# directory is drawn from a per-USER limit, so a large corpus can starve a neighbouring process.
+# On Windows there is nothing to save: one handle per root, and nothing per second when idle.
+# Equivalent to `kb mcp --no-watch` / `GLOSSA_NO_WATCH=true`; the flag wins over the env var, which
+# wins over this file. Commented out for the same reason as the key above — an older binary refuses
+# to load a [retrieval] section carrying a key it does not know.
+# watch = false                  # default: true (where compiled in)
 
 [logging]                      # Spec C
 format = "json"                # "json" (one object per line) or "text" (default)

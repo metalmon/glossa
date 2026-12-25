@@ -4,6 +4,40 @@ Every runtime knob glossa reads, in one place: environment variables, the `--con
 and how the two combine with CLI flags. For the full CLI flag surface these mirror, see
 [cli-reference.md](cli-reference.md).
 
+## Which file does a setting go in
+
+There are **two** TOML files and they are not interchangeable. Read this before reaching for either,
+because one of the two ways to get it wrong is silent.
+
+| | Deployment config (`--config`, [glossa.toml](deploy/glossa.toml)) | Corpus config (`<corpus>/.glossa/ontology.toml`) |
+|---|---|---|
+| **What it describes** | one PROCESS — this server's role | one CORPUS — these documents |
+| **Where it lives** | anywhere you put it; named on the command line | inside the corpus's own `.glossa/`, travels with it |
+| **Who reads it** | `kb index` (reads `[corpus]`) and `kb mcp` (reads everything) | `kb` *and* the `kbx` toolkit, so eval and serving agree |
+| **Sections** | `[corpus]` `[server]` `[tls]` `[limits]` `[retrieval]` `[logging]` | the ontology itself, plus `[retrieval]` `[verify]` `[verify.nli]` `[rerank]` |
+| **An unknown key** | **fails the whole file to load**, naming the key | **is silently ignored** |
+
+**`[retrieval]` exists in both files and means different things.** This is the one real trap, so the
+keys are listed side by side:
+
+| `[retrieval]` in the deployment config | `[retrieval]` in `ontology.toml` |
+|---|---|
+| `read_retries`, `read_retry_backoff_ms`, `freshen_deadline_ms`, `min_rescan_ms`, `freshen_duty_pct`, `watch` | `sim_weight`, `spine_weight`, `bridge`, `search_limit` |
+| *how hard this server works to stay current* | *how this corpus is retrieved from* |
+
+Put a corpus key in the deployment config and the server refuses to start, pointing at the key —
+annoying, but it tells you. Put a server key in `ontology.toml` and **nothing happens at all**: the
+corpus file is read key by key, with no unknown-key check, so the setting is simply never seen. If a
+knob you set appears to do nothing, suspect this first and check which file it is in.
+
+**The rule of thumb:** would you still want this setting if you copied the corpus to another
+machine? Yes ⇒ `ontology.toml`. No, it belongs to this process ⇒ the deployment config. Ports, TLS,
+limits, logging, retry and freshness behaviour are the process. Retrieval weights, search depth, the
+grounding gate and the reranker are the corpus.
+
+Anything with no file home at all is a CLI flag or an environment variable, and those override both
+files per setting — see Precedence below.
+
 ## Precedence
 
 **CLI flag > environment variable > config file > built-in default**, resolved independently per
@@ -43,6 +77,7 @@ ignored) — set it via `--auth-token` or `GLOSSA_MCP_TOKEN` instead. See
 | `GLOSSA_READ_RETRY_BACKOFF_MS` | `200` | Base retry backoff (doubles each attempt). |
 | `GLOSSA_FRESHEN_DEADLINE_MS` | `3000` | Wall-clock budget for the awaited freshen walk+reindex on the read path. |
 | `GLOSSA_MIN_RESCAN_MS` | `2000` | Minimum spacing between freshen stat-walks (absorbs SMB/NFS attribute-cache lag). |
+| `GLOSSA_NO_WATCH` | unset (watcher on) | Suppress the filesystem watcher in a build that has one. Also `kb mcp --no-watch`. Accepts `1`/`true`/`yes`/`on`; anything else, including an unparsable value, leaves it on. |
 | `GLOSSA_SEARCH_REFRESH_MS` | `3000` | How long `search` waits for a stale hit to be re-indexed before dropping it and answering from the rest. Also bounds how long the indexing worker spins for a peer process's `index.lock`. |
 | `GLOSSA_READ_REFRESH_MS` | `60000` | How long `read`, `get_source_file` and the `index` tool wait for the one document they were asked for. Much larger than the search budget: there is nothing else to answer with, so giving up means serving the previously indexed text with a caveat. |
 | `RUST_LOG` | `info,tantivy=warn,pdf_oxide=error` | `tracing`-style log-level filter. Reloadable at runtime — see [security-and-operations.md](security-and-operations.md#reliability--lifecycle). |
@@ -121,6 +156,7 @@ rather than duplicating the file.
 | `[retrieval].freshen_deadline_ms` | `GLOSSA_FRESHEN_DEADLINE_MS` |
 | `[retrieval].min_rescan_ms` | `GLOSSA_MIN_RESCAN_MS` |
 | `[retrieval].freshen_duty_pct` | `GLOSSA_FRESHEN_DUTY_PCT` |
+| `[retrieval].watch` | `GLOSSA_NO_WATCH` (polarity flipped: `watch = false` ⇒ `GLOSSA_NO_WATCH=true`) / `kb mcp --no-watch` |
 | `[logging].format` | `GLOSSA_LOG_FORMAT` |
 | `[logging].level` | `RUST_LOG` (env still overrides the file) |
 
@@ -152,6 +188,19 @@ no watchable root. A host embedding the library takes the feature itself (see
 never watched — notifications are not delivered reliably over SMB or NFS, and partial delivery is
 worse than none because it looks like it works. The startup log says which roots are watched and
 which are not.
+
+**Turning the watcher off: `kb mcp --no-watch`, `GLOSSA_NO_WATCH=true`, or `[retrieval].watch =
+false`** (flag beats env beats file, as everywhere else). This is not a performance knob. When
+nothing changes the watcher costs nothing per second — it is a thread asleep on a channel, with no
+polling — and on Windows it is one handle per root however large the corpus. The one real cost is
+on Linux, where inotify takes **one watch per directory** out of `fs.inotify.max_user_watches`, a
+budget the whole *user* shares: the corpus measured here has 62 313 directories, and a root that
+cannot be registered in full is dropped with the warning below, which protects glossa and not the
+neighbouring process that wanted those watches. So turn it off when the budget is contested, or
+when a corpus is published static and you would rather the deployment hold still. The scheduled
+pass is untouched either way — correctness is its job, and the watcher only buys latency — and a
+build with the watcher suppressed says so on startup rather than going quiet, because "no line
+about watching" must never be one of the answers.
 
 ### The watch limit is a Linux concern, and only Linux
 

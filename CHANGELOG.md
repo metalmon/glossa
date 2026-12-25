@@ -26,6 +26,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   floor that bounds the duty at 25 % however fast the edits come. Measured: 30 edits in 61 seconds
   produced 13 passes, not 30.
 
+- **An off switch for the watcher: `kb mcp --no-watch`, `GLOSSA_NO_WATCH`,
+  `[retrieval].watch = false`.** Shipping the feature in the release artifacts removed the only way
+  to turn the watcher off, and a customer running a signed offline binary cannot rebuild. It is not
+  a performance knob — idle, the watcher costs nothing per second, and on Windows it is one handle
+  per root at any corpus size. It is for Linux, where inotify takes one watch per directory out of a
+  budget the whole user shares. A suppressed watcher says so on startup rather than going quiet.
+
 - **`[retrieval].freshen_duty_pct` / `GLOSSA_FRESHEN_DUTY_PCT`** — the share of wall time freshness
   passes may occupy, from which the interval between them is derived. **The default is unchanged at
   2 %.** The knob exists for the one deployment a watcher can never serve: a corpus whose roots are
