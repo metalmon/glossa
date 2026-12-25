@@ -15,9 +15,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the delta compares, so a pass alone makes the new text searchable. Measured on a Linux tree of
   76,743 entries: 215 ms against 70 ms for the directory-only walk, which is the cost of the change.
 
-- **A filesystem watcher, behind the new `watch` cargo feature (off by default).** An edit under a
-  LOCAL root pulls the next freshness pass in instead of waiting out the interval — measured at 1.3
-  s against roughly 50 s on a small corpus. Network roots are never watched: notifications are not
+- **A filesystem watcher, behind the new `watch` cargo feature.** An edit under a LOCAL root pulls
+  the next freshness pass in instead of waiting out the interval — measured at 1.3 s against roughly
+  50 s on a small corpus. The feature is off by default for a host that builds glossa itself, and
+  **on in every Linux and Windows release artifact**; the macOS rows are built without it, because
+  the filesystem classifier has no macOS arm and would report a plainly local disk as unrecognised. Network roots are never watched: notifications are not
   delivered reliably over SMB or NFS, and partial delivery is worse than none because it looks like
   it works. The startup log names every root, its filesystem kind, and why it is not watched when it
   is not. An event never runs a pass directly; it moves the next one earlier and never inside a

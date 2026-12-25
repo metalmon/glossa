@@ -98,9 +98,19 @@ jobs:
           # CoreML, plain CPU) — and it is the filename an operator picks from, so it now names the
           # engine instead.
           #
+          # `watch` is on every row EXCEPT the three macOS ones, and that is deliberate rather than
+          # an omission: the watcher only registers a root whose filesystem `fs_detect` classifies
+          # as local, and `SysFsDetector` answers `Unknown` on every target that is not Linux or
+          # Windows (it reads `statfs` magic / the path prefix; there is no macOS arm). So a macOS
+          # build with the feature would watch nothing and log "filesystem not recognised" for a
+          # plainly local disk, which reads as a bug. Without it the same build says "filesystem
+          # watching is not compiled into this build", which is the truth. Add a macOS arm to
+          # `fs_detect` (`f_fstypename`: apfs/hfs local, smbfs/nfs network) before adding `watch`
+          # to those three rows.
+          #
           # No engine at all: BM25 retrieval only. `kbi` cannot exist here — it has nothing to serve.
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "", crt_static: true }
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls,graph,watch", kbx_flags: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: none, kb_flags: "--no-default-features --features tls,graph,watch", kbx_flags: "", crt_static: true }
           - { os: macos-latest,   target: aarch64-apple-darwin,     archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "" }
           - { os: macos-latest,   target: x86_64-apple-darwin,      archive: tar.gz, engine: none, kb_flags: "--no-default-features --features tls,graph", kbx_flags: "" }
           # Every ENGINE row also carries `http-scorer`. A build without it ignores
@@ -111,7 +121,7 @@ jobs:
           #
           # ONNX Runtime, SELF-CONTAINED: the provider rides ort's bundled download, nothing to
           # install on the target.
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: directml, kb_flags: "--features nli-directml,tls,http-scorer", kbx_flags: "--features nli-directml,http-scorer", build_server: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: directml, kb_flags: "--features nli-directml,tls,http-scorer,watch", kbx_flags: "--features nli-directml,http-scorer", build_server: true }
           - { os: macos-latest,   target: aarch64-apple-darwin,     archive: tar.gz, engine: coreml,   kb_flags: "--features nli-coreml,tls,http-scorer",   kbx_flags: "--features nli-coreml,http-scorer",   build_server: true }
           # NOTE: no x86_64-apple-darwin engine row — ort-sys ships no `download-binaries` ONNX
           # Runtime for Intel Mac ("no prebuilt binaries available for target x86_64-apple-darwin"),
@@ -134,11 +144,11 @@ jobs:
           # TensorRT providers from the unpacked cuda13 row left `scorer = loaded`, `ep_active = cpu`
           # unchanged and cut it from 470 MB to 190 MB.) Same fetch step as cuda13, copying only the
           # runtime core — see the `engine` filter there.
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: cpu,    kb_flags: "--features nli-cpu,tls,http-scorer", kbx_flags: "--features nli-cpu,http-scorer", build_server: true }
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: cpu,    kb_flags: "--features nli-cpu,tls,http-scorer,watch", kbx_flags: "--features nli-cpu,http-scorer", build_server: true }
           # ONNX Runtime, LOAD-DYNAMIC: nothing is linked at build time, so the GPU-capable runtime
           # travels with the archive (cuda13, fetched below) or is supplied by the operator (rocm).
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer", kbx_flags: "--features nli-cuda,http-scorer", build_server: true, crt_static: true }
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer", kbx_flags: "--features nli-cuda,http-scorer", build_server: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer,watch", kbx_flags: "--features nli-cuda,http-scorer", build_server: true, crt_static: true }
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: cuda13, kb_flags: "--features nli-cuda,tls,http-scorer,watch", kbx_flags: "--features nli-cuda,http-scorer", build_server: true }
           # ROCm ships no runtime of its own: Microsoft publishes NO ROCm build of ONNX Runtime for
           # any platform (the `onnxruntime-gpu` PyPI line builds against CUDA alone — 13 as of the
           # 1.27.x/1.28.x versions pinned below — and no ROCm package is published anywhere), so
@@ -150,15 +160,15 @@ jobs:
           # archive, two providers, picked at runtime by `device`. The row name no longer describes
           # all of its contents; renaming it touches the delivery kit's layout, so that is a
           # separate decision (see ENGINE-NOTES below).
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: rocm,   kb_flags: "--features nli-rocm,nli-vitisai,tls,http-scorer", kbx_flags: "--features nli-rocm,nli-vitisai,http-scorer", build_server: true }
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: rocm,   kb_flags: "--features nli-rocm,nli-vitisai,tls,http-scorer,watch", kbx_flags: "--features nli-rocm,nli-vitisai,http-scorer", build_server: true }
           # The pure-Rust engine: burn with the Vulkan/SPIR-V backend. NOT ONNX Runtime at all, so
           # there is nothing to install or bundle — any vendor's card with a Vulkan driver. This is
           # the practical answer for AMD, where no ROCm runtime is published. `kb` names the backend
           # through glossa's own `nli-burn-vulkan` (its `nli-burn` is code-only); `kbx` gets it from
           # kb-eval's `nli-burn`. No `build_server` yet: `kbi` still holds concrete ORT types, so it
           # joins these rows with the change that makes the server engine-agnostic.
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: vulkan, kb_flags: "--features nli-burn-vulkan,tls,http-scorer", kbx_flags: "--features nli-burn,http-scorer", build_server: true }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: vulkan, kb_flags: "--features nli-burn-vulkan,tls,http-scorer", kbx_flags: "--features nli-burn,http-scorer", build_server: true, crt_static: true }
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, archive: tar.gz, engine: vulkan, kb_flags: "--features nli-burn-vulkan,tls,http-scorer,watch", kbx_flags: "--features nli-burn,http-scorer", build_server: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   archive: zip,    engine: vulkan, kb_flags: "--features nli-burn-vulkan,tls,http-scorer,watch", kbx_flags: "--features nli-burn,http-scorer", build_server: true, crt_static: true }
     steps:
       - uses: actions/checkout@v4
 

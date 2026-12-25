@@ -54,12 +54,14 @@ jobs:
       - name: cargo clippy (glossa, library only — no server)
         run: cargo clippy -p glossa --all-targets --locked --no-default-features -- -D warnings
 
-      # Lean release config — NO default features (no notebook, no constraint): exactly what the
-      # release binary ships, so nothing outside a feature may hard-depend on notebook/constraint.
-      # `server` is named explicitly: it IS a default feature, and the tests here drive the `kb`
-      # binary, which does not exist without it.
+      # Lean release config — NO default features (no notebook, no constraint): the shape the
+      # `none` release row ships, so nothing outside a feature may hard-depend on notebook or
+      # constraint. `server` is named explicitly because it IS a default feature and the tests here
+      # drive the `kb` binary, which does not exist without it; `graph` and `watch` are named
+      # because that row carries them (`tls` pulls `server` and is exercised on its own below, so
+      # it is left out rather than paying for aws-lc twice).
       - name: cargo test (glossa, no default features — release config)
-        run: cargo test -p glossa --release --locked --no-default-features --features server
+        run: cargo test -p glossa --release --locked --no-default-features --features "server graph watch"
 
       # Full build — every feature EXCEPT the mutually-exclusive burn engine. `--all-features` is
       # no longer usable here: glossa now has two mutually-exclusive NLI engines (`nli`/`nli-dynamic`

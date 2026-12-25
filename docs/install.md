@@ -41,6 +41,13 @@ it when you want BM25 retrieval and nothing else, not as the safe default.
 
 macOS Intel (`x86_64-apple-darwin`) has **only** the `none` archive.
 
+The **filesystem watcher** (an edit under a local root pulls the next freshness pass in within
+seconds rather than at the interval) is built into every Linux and Windows archive, whatever the
+engine, and into no macOS archive — the filesystem classifier it depends on has no macOS arm yet,
+so it would watch nothing there. A macOS install keeps the scheduled pass, which is what keeps the
+index correct on every platform anyway; see
+[configuration.md](configuration.md#freshness-latency-and-the-inotify-watch-limit).
+
 `glossa-{version}-{target}-cuda13-nvidia-runtime` is **not** an install target: it carries NVIDIA's
 CUDA 13 / cuDNN 9 libraries and no `kb` at all. Download it next to a `cuda13` install on a host
 that lacks those libraries, and unpack it beside `kb`. A host with no NVIDIA card does not need it:
