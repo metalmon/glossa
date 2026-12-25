@@ -15,7 +15,7 @@ glossa = { git = "https://github.com/metalmon/glossa", tag = "v0.5.14", default-
 pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "83156619902d559dd6fd7e388176ab214ee3322a" }
 ```
 
-**A git dependency, not a version.** `glossa` is not published to crates.io — the crate holding that name there is somebody else's — so there is no `version = "0.5"` to ask for. Pin a tag rather than a branch: a moving dependency makes `--locked` builds irreproducible, which is the property the offline delivery rests on.
+**A git dependency, not a version.** `glossa` is not published to crates.io — the crate holding that name there is somebody else's — so there is no `version = "0.5"` to ask for. Pin something that cannot move: a branch makes `--locked` builds irreproducible, which is the property the offline delivery rests on. A `tag` is fine; `rev = "<the commit the tag names>"` is stricter and is what one host chose, since what the build needs is the commit and a tag is a movable label pointing at it — we have in fact moved one. Note that `git rev-parse v0.5.14` prints the SHA of the annotated tag OBJECT, not of the commit; `git rev-list -1 v0.5.14` prints the commit, and that is the value to put in `rev`.
 
 **`[patch.crates-io]` is the part that bites, and it is the one thing this page cannot do for you.** Cargo applies a `[patch]` section **only from the top-level workspace** that declares it — never from a dependency's manifest. glossa's own manifest carries one, and it does nothing for your build. So without the block above you silently get upstream `pdf_oxide 0.3.78` instead of the patched fork, and lose all three patches. What that costs, each measured on real documents rather than imagined:
 
