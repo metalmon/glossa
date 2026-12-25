@@ -60,9 +60,17 @@ pub fn start(
     let mut to_watch = Vec::new();
 
     for r in roots {
-        let kind = det.classify(&r.path);
+        // ABSOLUTISED, like every other consumer of a root in this tree. Classifying `r.path` as
+        // given answered `Unknown` for a perfectly local corpus whenever the root arrived relative
+        // — `kb mcp latency-corpus` from its parent directory — because a relative path carries no
+        // drive prefix to ask `GetDriveTypeW` about, and Linux `statfs` would resolve it against the
+        // process's cwd instead of the root. Found by RUNNING the server, not by a test: the unit
+        // tests all pass absolute temp paths, and the reviews read the function rather than its
+        // caller.
+        let path = crate::index::store::abs_root(&r.path);
+        let kind = det.classify(&path);
         match kind {
-            FsKind::Local => to_watch.push(r.path.clone()),
+            FsKind::Local => to_watch.push(path.clone()),
             FsKind::Network | FsKind::Unknown => {}
         }
         reports.push(RootWatchReport {
@@ -149,7 +157,7 @@ pub fn start(
             // duplicate labels — a guarantee this code has no reason to depend on.
             if let Some(rep) = roots
                 .iter()
-                .position(|rr| &rr.path == path)
+                .position(|rr| &crate::index::store::abs_root(&rr.path) == path)
                 .and_then(|i| reports.get_mut(i))
             {
                 rep.watched = false;
@@ -393,6 +401,42 @@ mod tests {
         assert!(
             reports2[0].reason.is_some(),
             "and says why, or an operator has nothing to act on"
+        );
+    }
+
+    /// A RELATIVE root still classifies by what it points at.
+    ///
+    /// The regression this pins was found by running `kb mcp latency-corpus` from the parent
+    /// directory: the root arrived relative, the classifier saw no drive prefix, answered `Unknown`,
+    /// and a perfectly local corpus went unwatched. Every other test here passes an absolute temp
+    /// path, which is exactly why none of them caught it, and two reviews read the function instead
+    /// of its caller.
+    #[test]
+    fn a_relative_root_is_classified_by_what_it_resolves_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("corpus");
+        std::fs::create_dir_all(&sub).unwrap();
+        // The process's current directory is global state, like an env var, and this test has to
+        // move it to have a relative path mean anything. `TEST_ENV_LOCK` is the tree's one mutex for
+        // exactly that kind of change, so it is taken here even though no variable is set.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::current_dir().unwrap();
+        // The real detector, not the fake: the point is that the PATH reaches it in a usable form.
+        std::env::set_current_dir(dir.path()).unwrap();
+        let (_w, reports) = start(
+            &[root_at(Path::new("corpus"), "")],
+            Path::new("corpus"),
+            EventFlag::new(),
+            &crate::fs_detect::SysFsDetector,
+        );
+        std::env::set_current_dir(prev).unwrap();
+
+        assert!(
+            reports[0].watched,
+            "a relative root on local disk must still be watched, got {:?}",
+            reports[0]
         );
     }
 
