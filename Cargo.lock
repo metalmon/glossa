@@ -3413,7 +3413,7 @@ dependencies = [
 
 [[package]]
 name = "glossa"
-version = "0.5.13"
+version = "0.5.14"
 dependencies = [
  "anyhow",
  "arc-swap",
