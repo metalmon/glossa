@@ -234,17 +234,43 @@ members = ["eval", "constraint", "glossa-nli"]
 #    codes then reach the "Direct Unicode" fallback, which emits the raw code AS a character, so a
 #    document comes out with the right NUMBER of characters and the wrong characters. Measured on
 #    two real documents: 0 Cyrillic characters where the reference extractor reads 24 813 and
-#    15 946. Reported as yfedoseev/pdf_oxide#3345; DROP THIS PATCH when that is released.
+#    15 946. Reported as yfedoseev/pdf_oxide#3345, FIXED in 0.3.81 — upstream now matches an entry
+#    by shape instead of by line, which is the better fix. DROP THIS PATCH on the move to 0.3.81.
 # 2. The outline item tree had no depth or cycle guard, and a self-referential `/First` overflowed
 #    the stack — which aborts the process rather than unwinding, so no `catch_unwind` could hold
-#    it. Also upstream's bug; drop it when fixed there.
+#    it. Also upstream's bug. This line used to say "drop it when fixed there" and named no issue,
+#    because none was ever filed — we said we would track it upstream and did not. It was fixed
+#    there anyway: 0.3.81's `get_outline` carries a `visited` set and `MAX_OUTLINE_DEPTH` (checked
+#    in the published source, not in the tracker). DROP THIS PATCH on the move to 0.3.81 as well.
+#
+#    What that move ALSO buys, and the reason it is a fix rather than tidying: this fork still
+#    aborts on a cyclic NAMED destination. `normalize_dest_value` returns a `/D` value without
+#    requiring an array, and `resolve_named_destination` restarts the indirection budget at 0 while
+#    `DEST_MAX_INDIRECTION` is checked only in the `Reference` arm — so `/Dests << /a << /D (a) >> >>`
+#    against an item whose `/Dest` is `(a)` recurses until the stack dies. 0.3.81 closes it:
+#    `resolve_destination_at` checks its budget at the top for every variant and the name arms carry
+#    `steps + 1`. Ledger item G.
 # 3. A document whose EVERY page is a picture of a document returns no text. Such a file had no
 #    authoring step, and the layer somebody's software added over the pictures cannot be judged
 #    from inside the library: measured on scanned orders and certificates, pages that render as
 #    Cyrillic came back as fluent Latin with every character wrong and the character count right,
-#    and they passed every quality signal the library has. This one is OURS — a deliberate
-#    divergence in extraction semantics, not a bug fix — so it does not go upstream and does not
-#    expire with 1 and 2. The judgement is the document's, not the page's: a manual that merely
+#    and they passed every quality signal the library has.
+#
+#    This one is OURS and does not expire with 1 and 2. It is not a bug fix but a SUPPRESSION
+#    RULE, and the distinction is about purpose rather than correctness. A PDF library's job is to
+#    report what the file says: a layer whose every code maps IS the file's own text, and a viewer,
+#    a form-filler and a signature checker all want it — upstream returning it is right for
+#    upstream. Our job is to put text in an index and serve it to an agent as evidence, where text
+#    that is wrong and looks right is worse than no text at all, because absence is a visible gap
+#    and wrongness is invisible. Same observation, opposite correct answers.
+#
+#    So it cannot go upstream AS A DEFAULT. It could go as an option — `AutoExtractOptions` is
+#    where such a flag would live — and that is a live choice, not a closed one; nobody has
+#    offered it. What cannot be offered is detection, which is the part upstream would need: the
+#    substituting converter maps every code, so `garbled_ratio` stays low and the page reaches
+#    `classify_from_signals` as scan-dominant WITH usable text. 0.3.81's new
+#    `MappingEvidence::Unmapped` catches codes that map to NOTHING, which is the other failure;
+#    its `Mapped` arm still says "the text is the file's own, whatever its words look like". The judgement is the document's, not the page's: a manual that merely
 #    draws its contents page as one image keeps its text, and on two real corpora that
 #    distinction saved 4 990 correct characters while still emptying every broken scan.
 #
