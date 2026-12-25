@@ -347,9 +347,21 @@ impl Freshener {
             {
                 crate::index::worker::Done::Passed(stats) => Outcome::Ran(stats),
                 crate::index::worker::Done::Contended => Outcome::Contended,
-                crate::index::worker::Done::Cancelled | crate::index::worker::Done::TimedOut => {
-                    Outcome::Cancelled
-                }
+                crate::index::worker::Done::Cancelled => Outcome::Cancelled,
+                // UNREACHABLE on this path, and kept separate rather than folded into the arm
+                // above so it cannot be read as "these two mean the same thing". They do not:
+                // `Cancelled` means nothing ran and nothing will; `TimedOut` means the CALLER
+                // stopped waiting while the job stays queued or running and WILL land. We take
+                // `wait_for_completion`, which has no deadline, so only `wait(within)` can produce
+                // `TimedOut` — that is the read path, where it correctly becomes
+                // `Freshness::StaleUnrefreshed` and a caveat, because the work continuing does not
+                // help the answer being served right now.
+                //
+                // If anyone switches this call to `wait(..)`, this mapping becomes a lie before it
+                // becomes reachable: it would report a stopped pass while the pass runs, which is
+                // exactly the incident the comment above records — statistics vanished and
+                // `index_warm` never warmed. Give it its own `Outcome` variant then, not this one.
+                crate::index::worker::Done::TimedOut => Outcome::Cancelled,
                 crate::index::worker::Done::Failed(e) => Outcome::Failed(e),
                 crate::index::worker::Done::Ran(_) => Outcome::Ran(IndexStats::default()),
             },
