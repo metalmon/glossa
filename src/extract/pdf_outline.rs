@@ -12,12 +12,14 @@ use std::collections::BTreeMap;
 /// Deepest outline level walked. Beyond this a path addresses nothing a reader could use, and the
 /// tree comes from an untrusted file. The deepest outline measured on a real corpus is 6.
 ///
-/// This bounds OUR recursion over a tree that is already in memory. It does NOT make reading an
-/// outline safe: `pdf_oxide` bounds the depth of its destination NAME tree
-/// (`NAME_TREE_MAX_DEPTH`) but nothing in the outline ITEM tree, so inside `get_outline` a cyclic
-/// `/Next` loops for ever and a cyclic `/First` — or a self-referential indirect `/Dest` —
-/// overflows the stack and ABORTS the process, which `catch_unwind` cannot catch. The fix is a
-/// visited set in the fork; until then, a crafted or xref-corrupt outline can stop an index run.
+/// This bounds OUR recursion over a tree that is already in memory, and that is now ALL it does.
+/// It used to be the only thing standing between a crafted outline and an aborted index run: a
+/// cyclic `/First` overflowed the stack inside `get_outline`, and a stack overflow aborts rather
+/// than unwinding, so no `catch_unwind` could hold it. That hazard is closed on both sides — the
+/// patched `pdf_oxide` this crate pins carries a visited set and its own `OUTLINE_MAX_DEPTH`, and
+/// upstream 0.3.81 carries both as well (verified in the published source, not in the tracker).
+/// So this constant is a second belt over an already-safe reader; keep it, but do not read it as
+/// the guard.
 const MAX_DEPTH: usize = 32;
 
 /// Longest title segment kept, in characters. Same reasoning: a title is file-controlled and

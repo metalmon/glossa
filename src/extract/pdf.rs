@@ -53,10 +53,10 @@ impl Extractor for PdfExtractor {
     fn extract(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<Vec<Chunk>> {
         use pdf_oxide::PdfDocument;
 
-        // Any PDF parser can panic on a malformed file; catch it so indexing survives. One class
-        // escapes this: the outline reader walks `/First` and `/Next` chains with no
-        // visited set, so a cyclic `/Next` loops for ever and a cyclic `/First` overflows the stack —
-        // and a stack overflow aborts rather than unwinding. See `MAX_DEPTH` in `pdf_outline.rs`.
+        // Any PDF parser can panic on a malformed file; catch it so indexing survives. A cyclic
+        // `/First` in the outline used to escape this — it overflowed the stack inside the outline
+        // reader, and a stack overflow aborts rather than unwinding — but the pinned `pdf_oxide`
+        // carries a visited set now, so the catch below covers what reaches it.
         let owned = bytes.to_vec();
         let path_buf = path.to_path_buf();
         let caught =
