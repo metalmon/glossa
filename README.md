@@ -32,7 +32,7 @@ glossa indexes documents on disk, serves ranked search and ripgrep-style tools, 
 | Feature | What it does |
 |---------|----------------|
 | **Native document ingest** | Drop PDF/Office files into the corpus folder — glossa extracts text and chunks them (one chunk per page for PDF — with the heading path where the document has an outline — sections for Office). Text-only by default; embedded images in `read` for vision-capable agents are opt-in via `--vision` (served as JPEG). No LibreOffice, pandoc, or separate ETL. |
-| **Auto-indexing** | `ensure_fresh` before MCP/CLI reads — new or changed files are indexed automatically. Cheap stat-scan when nothing changed; safe across concurrent reader/editor instances. |
+| **Auto-indexing** | New or changed files are indexed without being asked. A CLI read runs a cheap `stat` pre-scan first; the MCP server runs a background pass on a bounded share of wall time and refreshes a stale hit before serving it. Safe across concurrent reader/editor instances. |
 | **Auto-generalize** | Editor MCP runs a debounced `graph_generalize` after index changes — SIMILAR links, communities, centrality without agent action. Cross-process lock on `.glossa/generalize.lock`. |
 | **Graph without embeddings** | Reasoning types and relations from `ontology.toml`; derived layer (closure, SIMILAR, communities) is deterministic — no vector DB, no model calls. |
 | **Gitignore-aware indexing** | Skips paths matched by `.gitignore` / `.ignore` (ripgrep-style). Use `-u` / `--no-ignore` when you need everything. |

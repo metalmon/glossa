@@ -11,8 +11,8 @@ re-indexing. See [architecture.md](architecture.md).
 
 ## The `.glossa/` state directory
 
-The first `kb index` (or MCP `ensure_fresh`) creates a `.glossa/` directory holding all derived
-state:
+The first `kb index` (or the first freshness pass that finds something) creates a `.glossa/`
+directory holding all derived state:
 
 | Path | Contents |
 |------|----------|
@@ -24,7 +24,7 @@ state:
 | `traces/` | Per-call MCP trace logs, when the server is started with `--trace` |
 | `nodes/`, `nodes.sig` | Search index over graph node labels, plus its staleness signature |
 | `ppr_transition.*` | Memory-mapped CSR transition cache for PPR (`.csr`/`.fst`/`.idtab`, a `.json` descriptor and a build lock), rebuilt when the graph changes |
-| `dirsig` | Per-directory signatures, so a freshen scan can skip subtrees that have not changed |
+| `dirsig` | Per-directory signatures — directory mtime plus a fold over the directory's files — so a freshen pass can skip subtrees that have not changed, and still see an edit made in place |
 | lock files | Cooperative cross-process locks (`index.lock`, `generalize.lock`, `notebook.lock`, …) |
 
 `.glossa/` is **rebuildable**: deleting it loses only derived state, never source documents;

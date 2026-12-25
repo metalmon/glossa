@@ -28,13 +28,14 @@ processes for one base, each with its own port:
 :: indexer/editor — the ONLY writer; runs the generalize loop; exposes write + admin tools
 kb.exe mcp C:\kb\base1 --profile editor --transport streamable-http --bind 127.0.0.1:8801 --allowed-host gw.internal
 
-:: reader pool — read tools only; stays fresh via ensure_fresh; no generalize loop
+:: reader pool — read tools only; keeps itself fresh on its own pass; no generalize loop
 kb.exe mcp C:\kb\base1 --profile reader --transport streamable-http --bind 127.0.0.1:8802 --allowed-host gw.internal
 kb.exe mcp C:\kb\base1 --profile reader --transport streamable-http --bind 127.0.0.1:8803 --allowed-host gw.internal
 ```
 
-- **Freshness is on every instance** — readers serve up-to-date results (the cooperative tantivy
-  writer lock makes concurrent `ensure_fresh` safe). The profile gates **tools**, not freshness.
+- **Freshness is on every instance** — every reader runs its own background freshness pass, and the
+  cooperative tantivy writer lock makes those concurrent passes safe: whichever process wins the
+  lock leaves the index correct and the others no-op. The profile gates **tools**, not freshness.
 - **Constraint:** instances sharing one `.glossa` must be on the **same host** (the writer lock is a
   local file lock; unreliable over SMB/NFS). For another host, give it its own index copy.
 - **Multiple editors** are fine — the heavy generalize pass is serialized across them by
@@ -353,18 +354,21 @@ re-attempted on the next freshen/`kb index` run.
 
 ### Freshness limitation and `kb index --force`
 
-Change detection has two tiers, and both have a blind spot worth knowing about:
+Change detection has two tiers, and one blind spot worth knowing about:
 
 - **Per-file signature** (`kb index`, and any directory a freshen pass actually re-walks) compares
   whole-second mtime + size. An in-place file replacement that lands the **same size** at the
   **same whole-second mtime** as the previous version is indistinguishable from "unchanged" and
-  will not be picked up.
-- **Directory-mtime gate** (used by every read tool's `ensure_fresh`/freshen — `search`,
-  `glossary`, `resolve`, `graph_query`, etc.) only re-walks a directory when its own mtime changes,
-  which happens on add/remove/rename of an entry, **not** on an in-place content edit. So a pure
-  in-place edit is invisible to those tools until *something else* (an add/remove/rename) touches
-  the same directory and triggers a rescan. The `read` tool is the exception — it reads the file's
-  current content straight off disk, not from the index, so it always sees the latest bytes.
+  will not be picked up. This is the blind spot, and the tier below inherits it, because it
+  compares the same two fields.
+- **Per-directory signature** (what a freshen pass compares to decide whether to re-walk a
+  directory) is the directory's own mtime plus a commutative fold over its immediate files,
+  carrying exactly the fields above. The mtime alone moves on add, remove and rename of an entry
+  but **not** on an in-place content edit — which it therefore used to answer "fresh" to, forever,
+  until something else touched the same directory. The fold is what makes a rewritten file move
+  the signature, so a pass now sees that edit without opening a single file. The `read` tool never
+  needed either tier: it reads the file's current content straight off disk, not from the index,
+  so it always sees the latest bytes.
 
 Both cases are rare in practice (most editors and sync tools bump mtime and/or size on save), but
 when the served result looks stale and neither has caught up, two escape hatches exist:
@@ -410,11 +414,10 @@ error text go to the log, where the operator is.
 
 ### Scoped rescan
 
-A freshen pass only re-walks the directories whose own mtime changed since the last pass (per the
-directory-mtime gate above), not the whole corpus — this keeps a live MCP query's `ensure_fresh`
-call sublinear on a large network corpus (10k+ files) instead of re-stating everything on every
-tool call. `kb index` (no `--force`) is the CLI-equivalent incremental pass; `kb index --force`
-is the only unscoped full walk.
+A freshen pass only re-walks the directories whose signature changed since the last pass (per the
+tiers above), not the whole corpus — this is what keeps a pass sublinear on a large network corpus
+(10k+ files) instead of re-stating everything every time. `kb index` (no `--force`) is the
+CLI-equivalent incremental pass; `kb index --force` is the only unscoped full walk.
 
 ### Env knobs
 

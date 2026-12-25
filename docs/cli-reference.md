@@ -14,9 +14,13 @@ documented here. See [eval-and-training.md](eval-and-training.md).
 release artifacts and is user-facing; it has its own CLI (`kbi <serve flags>` / `kbi service …`).
 See [deploy/service.md](deploy/service.md).
 
-`kb` auto-indexes on demand: every read path (`search`, `read`, `grep`, `glob`, and every MCP tool)
-calls `ensure_fresh` first, so an explicit `kb index` is optional. Running it once up front is
-still recommended before heavy agent use, so the first query isn't the one paying for indexing.
+`kb` auto-indexes on demand, so an explicit `kb index` is optional. Every CLI read path (`search`,
+`read`, `grep`, `glob`) calls `ensure_fresh` first — a `stat` pre-scan that costs nothing when
+nothing changed. The MCP server does it differently: a background pass on a bounded share of wall
+time, plus a per-document refresh for a hit whose source moved (see
+[configuration.md](configuration.md#freshness-latency-and-the-inotify-watch-limit)). Either way,
+running `kb index` once up front is still recommended before heavy agent use, so the first query
+isn't the one paying for indexing.
 
 ## Global flags
 

@@ -142,9 +142,14 @@ a filesystem watcher cannot serve one, so the scan period is the only lever ther
 a watcher gives seconds instead, which is the better trade.
 
 **A watcher**, in a build with the `watch` feature, makes an edit under a LOCAL root pull the next
-pass in rather than waiting out the interval. Network roots are never watched — notifications are
-not delivered reliably over SMB or NFS, and partial delivery is worse than none because it looks
-like it works. The startup log says which roots are watched and which are not.
+pass in rather than waiting out the interval. The feature is off by default and **no release
+artifact carries it yet** — today it is a `cargo build --features watch` away, or a crate feature
+for a host that embeds the library (see [embedding.md](embedding.md)). A build without it says so
+on startup — "filesystem watching is not compiled into this build" — rather than staying silent,
+which would be ambiguous with a build that has it and found no watchable root. Network roots are
+never watched — notifications are not delivered reliably over SMB or NFS, and partial delivery is
+worse than none because it looks like it works. The startup log says which roots are watched and
+which are not.
 
 ### The watch limit is a Linux concern, and only Linux
 
