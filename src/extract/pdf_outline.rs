@@ -12,14 +12,22 @@ use std::collections::BTreeMap;
 /// Deepest outline level walked. Beyond this a path addresses nothing a reader could use, and the
 /// tree comes from an untrusted file. The deepest outline measured on a real corpus is 6.
 ///
-/// This bounds OUR recursion over a tree that is already in memory, and that is now ALL it does.
-/// It used to be the only thing standing between a crafted outline and an aborted index run: a
-/// cyclic `/First` overflowed the stack inside `get_outline`, and a stack overflow aborts rather
-/// than unwinding, so no `catch_unwind` could hold it. That hazard is closed on both sides — the
-/// patched `pdf_oxide` this crate pins carries a visited set and its own `OUTLINE_MAX_DEPTH`, and
-/// upstream 0.3.81 carries both as well (verified in the published source, not in the tracker).
-/// So this constant is a second belt over an already-safe reader; keep it, but do not read it as
-/// the guard.
+/// This bounds OUR recursion over a tree that is already in memory. It does NOT make reading an
+/// outline safe, and the remaining hole is narrower than it used to be rather than gone.
+///
+/// The ITEM tree is now guarded: the patched `pdf_oxide` this crate pins carries a visited set and
+/// its own `OUTLINE_MAX_DEPTH`, so a cyclic `/First` no longer overflows the stack. What is still
+/// unguarded there is a cyclic NAMED DESTINATION. `normalize_dest_value` returns a `/D` value
+/// without requiring it to be an array, and `resolve_named_destination` restarts the indirection
+/// budget at 0 while `DEST_MAX_INDIRECTION` is only checked in the `Reference` arm — so
+/// `/Dests << /a << /D (a) >> >>` against an item whose `/Dest` is `(a)` recurses until the stack
+/// dies, and a stack overflow ABORTS the process, which `catch_unwind` cannot catch. This constant
+/// does not help: the overflow happens inside `get_outline`, before we are handed a tree to walk.
+///
+/// Upstream **0.3.81 closes it** — `resolve_destination_at` checks its budget at the top for every
+/// variant and the name arms carry `steps + 1` through `resolve_named_destination_at` — which is
+/// one more reason to re-cut the fork on 0.3.81 (see the ledger). Until that lands, a crafted or
+/// xref-corrupt outline can still stop an index run.
 const MAX_DEPTH: usize = 32;
 
 /// Longest title segment kept, in characters. Same reasoning: a title is file-controlled and
