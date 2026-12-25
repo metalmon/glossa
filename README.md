@@ -12,6 +12,7 @@
   <a href="docs/connect-to-agents.md">Connect to agents</a> ·
   <a href="docs/cli-for-agents.md">CLI for agents</a> ·
   <a href="docs/mcp.md">MCP tools</a> ·
+  <a href="docs/embedding.md">Embedding</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="LICENSE">MIT</a>
 </p>

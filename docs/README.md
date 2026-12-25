@@ -27,6 +27,7 @@ The [project README](../README.md) has the fastest quickstart (three commands, n
 | [connect-to-agents.md](connect-to-agents.md) | Operators | Attach your documents to Claude, Cursor, MCP |
 | [cli-for-agents.md](cli-for-agents.md) | Agent integrators | Use `kb` as a CLI tool — `cat`/`grep`/`read` for Office & PDF |
 | [mcp.md](mcp.md) | Agent integrators | MCP tools, profiles, local IDE config |
+| [embedding.md](embedding.md) | Rust hosts | Depend on the crate instead of the server: index, retrieve, read, stay fresh |
 | [graph-and-ontology.md](graph-and-ontology.md) | Domain operators | Ontology overlay, grounding, retrieval tuning, graph doctor |
 | [graph-lifecycle.md](graph-lifecycle.md) | Operators / agent authors | Build & maintain the graph: create, health, add/edit/delete-a-document workflows |
 | [ontology-presets.md](ontology-presets.md) | Domain operators | Baked task ontologies, `--ontology` flag, `kb ontology` commands, catalog |

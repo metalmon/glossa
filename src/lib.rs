@@ -1,3 +1,23 @@
+//! glossa — a document search engine: index a corpus, retrieve from it, read what a hit points at,
+//! and keep the index current without writing that loop yourself.
+//!
+//! This crate is both the library behind the `kb` binary and a library a host can embed. The
+//! difference is one cargo feature: `server` carries the MCP/HTTP surface and its async runtime, and
+//! a host that has its own runtime takes `default-features = false` instead.
+//!
+//! **Start at `docs/embedding.md`** — what a host gets, what it has to do itself, and the two
+//! arguments that are easy to pass wrong.
+//!
+//! The four things a host does:
+//!
+//! - **Index**: [`index::store::index_dir`], or [`index::store::index_dir_at`] for several roots or
+//!   a state directory off the corpus.
+//! - **Retrieve**: [`retrieve::rerank::retrieve`] — the entry `kb search`, the MCP `search` tool and
+//!   the eval harness all share, so all three agree on order.
+//! - **Read**: [`read::read_doc_text`], [`read::nth_chunk`], [`read::extract_images`].
+//! - **Stay fresh**: [`index::freshness::Freshness`], and with the `watch` feature
+//!   [`index::watch::start`] so an edit reaches the index in seconds rather than at the interval.
+
 pub mod audit;
 pub mod cli_fmt;
 pub mod config;

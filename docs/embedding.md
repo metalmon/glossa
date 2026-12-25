@@ -1,0 +1,171 @@
+# Embedding glossa in another application
+
+glossa is a binary (`kb`) and a Rust library. This page is about the library: what a host gets when
+it depends on the crate instead of launching the server, and what it has to do itself.
+
+Everything here is from the crate as it ships. Where a name is given, it is the real one.
+
+## What you depend on
+
+```toml
+[dependencies]
+glossa = { version = "0.5", default-features = false }
+```
+
+**`default-features = false` is the point.** The default set is `notebook`, `server`, `graph`, and
+`server` alone pulls in tokio, axum, tower, rmcp and their trees — a whole async runtime that a host
+with its own runtime does not want imposed on it. Without `server` there is no `mcp` module and no
+`kb` binary target; cargo skips the binary rather than failing, which is what makes a library-only
+build usable.
+
+| feature | what it adds | take it when |
+|---|---|---|
+| *(none)* | indexing, retrieval, extraction, reading, the freshness service | always |
+| `graph` | the reasoning graph's STORE, backed by bundled SQLite | you query the graph; costs a C toolchain at build time |
+| `notebook` | `.glossa/notes` annotations | you write notes beside documents |
+| `watch` | a filesystem watcher per local root | an edit should reach the index in seconds, not at the interval |
+| `server` | the MCP/HTTP server | you want glossa's own server inside your process |
+
+With `graph` off, `graph::store` is replaced by a stub carrying the same types and methods, each
+answering the emptiest value its return type allows. Nothing stops compiling; queries come back
+empty.
+
+## The four things a host does
+
+### 1. Index a corpus
+
+```rust
+use glossa::index::store;
+
+let stats = store::index_dir(corpus_dir, /* force */ false)?;
+println!("{} added, {} unchanged", stats.added, stats.unchanged);
+```
+
+State — the tantivy index, the manifest, the directory signature, the lock — goes under
+`<corpus>/.glossa`. For several roots, or to keep state off the corpus, use `index_dir_at(roots,
+state_base, force)` with `glossa::root::Root { label, path }`.
+
+**Put `state_base` on local disk.** Its SQLite, its lock file and its mmap'd segments need semantics
+that SMB and NFS do not give. A network corpus with no explicit state directory puts all of that on
+the share, silently — pass one.
+
+### 2. Search
+
+```rust
+use glossa::index::{store::DocIndex, worker::{Worker, search_refresh_budget}};
+use glossa::retrieve::rerank::{self, Refresher};
+
+let idx = DocIndex::open_or_create(corpus_dir)?;
+
+// A hit whose source changed since it was indexed is refreshed before it is served. The worker is
+// what does that; `inline` runs the job on the calling thread and starts no thread of its own,
+// which is what a host that does not outlive one query wants. A long-lived host uses
+// `Worker::spawn` and keeps it.
+let worker = Worker::inline(roots.clone(), state_base.clone());
+let refresher = Refresher { worker: &worker, budget: search_refresh_budget() };
+
+let (hits, info) = rerank::retrieve(
+    &idx,
+    &corpus_dir.join(".glossa"),   // NOT the corpus root — see below
+    "query text",
+    10,
+    None, None, None,              // glob, file type, scope
+    &refresher,
+)?;
+```
+
+`rerank::retrieve` is the entry `kb search`, the MCP `search` tool and the eval harness all share,
+so all three agree on order. It resolves `[rerank]` from the corpus's config and either reranks the
+BM25 pool or returns plain BM25, which is the default.
+
+**The second argument is the `.glossa` DIRECTORY, not the corpus root.** The config resolver takes
+its `.parent()` to find the ontology, so passing the corpus root silently resolves one level too
+high and you get defaults instead of the corpus's settings, with nothing said about it.
+
+`DocIndex::search(query, limit)` underneath all this is raw BM25: no reranking, no stale-hit
+refresh. Reach for it only when you want exactly that.
+
+### 3. Read what a hit points at
+
+```rust
+use glossa::read;
+
+let text  = read::read_doc_text(&path)?;              // whole document as text
+let chunk = read::nth_chunk(&path, ord)?;             // the chunk a hit names
+let imgs  = read::extract_images(&path, page, max)?;  // page images, for a PDF
+```
+
+### 4. Keep the index current
+
+This is the part most hosts get wrong by writing it themselves, and it is why the service exists in
+the library rather than on the server.
+
+```rust
+use glossa::index::freshness::Freshness;
+
+let svc = Freshness::new(roots.clone(), state_base);
+std::thread::spawn(move || svc.run(&stop_flag));
+```
+
+`run` is BLOCKING on purpose: the library half has no async runtime, and imposing one on a host
+would be a worse API than asking for a thread. A host that already owns a loop calls
+`svc.pass()` instead — one pass, returns its outcome — and interleaves its own work.
+
+**The pass costs a busy core for its duration**, so the service spends a bounded share of wall time:
+2 % by default, from which the interval between passes is derived. `with_duty_pct(n)` changes it.
+An embedder that found our pass intrusive moved it to a low-priority process; the duty share is the
+knob that exists so that is not necessary.
+
+#### Waking a pass on an edit
+
+Without a watcher, an in-place edit waits for the next scheduled pass — up to an hour on a large
+corpus, because the interval is derived from what a pass costs. With the `watch` feature:
+
+```rust
+let svc = Freshness::new(roots.clone(), state_base);
+// Hold the watcher as long as the service runs: dropping it unregisters every watch.
+let (_watcher, reports) = glossa::index::watch::start(
+    &roots, state_base, svc.event_flag(), &glossa::fs_detect::SysFsDetector,
+);
+for r in &reports {
+    // `watched`, `kind`, and `reason` when it is not watched — log these once at startup.
+}
+```
+
+An event never runs a pass directly. It pulls the next one earlier, and never earlier than a floor
+that bounds the duty at 25 % however fast the edits come.
+
+**Local roots only.** A network root is never watched: notifications are not delivered reliably over
+SMB or NFS, and partial delivery is worse than none because it looks like it works. Those roots keep
+the scheduled pass, which converges on its own — that is the division the whole design rests on:
+**correctness is the pass's job; the watcher buys latency.**
+
+## What the library does not give you
+
+- **The MCP tool surface.** `search`, `read`, `fd`, `grep`, `glob`, `note` as *tools* — their
+  schemas, dispatch and error contract — live behind `server`. The functions underneath are public;
+  the protocol layer is not yours unless you take `server`.
+- **A ready answer.** glossa retrieves and reads. Composing an answer, citing it, and deciding
+  whether it is grounded is the host's job, or `server`'s.
+- **Any opinion about your runtime.** No tokio unless you ask for `server`, no threads started
+  behind your back, no global state beyond what the OS gives you.
+
+## Things that will bite
+
+**The index is a directory, not a handle.** Two processes can serve the same corpus; `index.lock`
+serialises the writers. A reader that opens `DocIndex` once and holds it does not see another
+process's commit until it reloads — `DocIndex::reload()` does see it, despite two prominent comments
+in this tree claiming otherwise.
+
+**A pass is not free to interrupt.** It holds the index lock, so a search's urgent refresh cancels it
+and the walk is re-paid. That is why the event floor leaves room rather than sitting at the edge.
+
+**`GLOSSA_*` environment variables are process-wide.** `GLOSSA_FRESHEN_DUTY_PCT`,
+`GLOSSA_MIN_RESCAN_MS`, `GLOSSA_FRESHEN_DEADLINE_MS` are read where they are used. A host that
+prefers explicit configuration calls `with_duty_pct` and friends, which win over the ambient value.
+
+## See also
+
+- [`architecture.md`](architecture.md) — what the pieces are and why
+- [`configuration.md`](configuration.md) — every knob, with its config key and environment variable
+- [`concepts.md`](concepts.md) — chunks, ords, doc keys, the corpus contract
