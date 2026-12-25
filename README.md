@@ -119,7 +119,7 @@ Tool reference: [docs/mcp.md](docs/mcp.md). Service install: [docs/deploy/servic
 | [docs/deploy/service.md](docs/deploy/service.md) | System service install |
 | [docs/graph-and-ontology.md](docs/graph-and-ontology.md) | Ontology, enrich, generalize |
 | [docs/eval-and-training.md](docs/eval-and-training.md) | The `kbx` reasoning-layer pipeline (build/reason/train/distil/eval/export) |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Backlog and direction |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | What is not built yet |
 | [docs/benchmarks.md](docs/benchmarks.md) | Eval run history |
 
 Full index: [docs/README.md](docs/README.md).

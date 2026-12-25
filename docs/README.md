@@ -73,7 +73,7 @@ The [project README](../README.md) has the fastest quickstart (three commands, n
 
 | Document | Audience | Summary |
 |----------|----------|---------|
-| [ROADMAP.md](ROADMAP.md) | Contributors | Backlog and product direction |
+| [ROADMAP.md](ROADMAP.md) | Contributors | What is NOT built yet — open direction only |
 | [../CHANGELOG.md](../CHANGELOG.md) | Everyone | Release history |
 | [benchmarks.md](benchmarks.md) | Researchers | Append-only eval run log |
 | [../LICENSE](../LICENSE) | Everyone | MIT license |

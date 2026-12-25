@@ -184,6 +184,9 @@ with an OTel Collector `prometheus` receiver (no native OTLP exporter is built i
 | `glossa_graph_dirty` | gauge | derived layer stale (1) / fresh (0) |
 | `glossa_indexing` | gauge | a freshen is in progress |
 | `glossa_index_warm` | gauge | the initial index freshen has completed (see above) |
+| `glossa_index_transient_failures_last_pass` | gauge | transient corpus-read failures on the LAST pass, not a running total — a network root flapping shows here and clears on its own; a value that stays up means the share is not coming back |
+| `glossa_index_permanent_skips` | counter | files skipped since start as permanently unreadable (unparseable, not transient). Their signature is recorded, so a later release that can read them needs `kb index --force` |
+| `glossa_index_empty_mount_holds` | gauge | corpus roots currently held stale by the empty-mount guard — a root that went empty is assumed unmounted rather than emptied, and nothing is deleted from the index while it reads that way |
 | `glossa_tool_panics_total` | counter | tool-handler panics caught by the panic barrier |
 | `glossa_http_requests_total` | counter | HTTP requests received |
 | `glossa_http_responses_total{class}` | counter | responses by status class (`2xx`…`5xx`) |

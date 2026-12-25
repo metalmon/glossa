@@ -30,12 +30,24 @@ See [security-and-operations.md § Authentication](security-and-operations.md#au
 
 ## Results look stale after files changed
 
-Every read path (`search`/`read`/`grep`/`glob`, every MCP tool) calls `ensure_fresh` first, which
-stat-scans the corpus and incrementally reindexes changed files — but scans are throttled to at
-most once per `GLOSSA_MIN_RESCAN_MS` (default `2000` ms) so a hot query loop doesn't re-walk the
-filesystem on every call. If you edited a file and query again within that window, you may see the
-old text; wait out the window or lower `GLOSSA_MIN_RESCAN_MS`. If a manual `kb index --force` is
-needed for a genuinely stuck state, run it.
+The two faces catch up differently, so the answer depends on which one you are querying.
+
+**The CLI** stat-scans before every read (`search`/`read`/`grep`/`glob`) and reindexes what
+changed, throttled to at most once per `GLOSSA_MIN_RESCAN_MS` (default `2000` ms) so a hot query
+loop doesn't re-walk the filesystem on every call. Edit and query again inside that window and you
+may see the old text: wait it out, or lower the knob.
+
+**The MCP server** does not scan per request. A background pass walks the corpus on a bounded share
+of wall time — `[retrieval].freshen_duty_pct`, 2 % by default — and the interval between passes is
+derived from that share and from what the last pass cost, up to a one-hour ceiling on a large
+corpus. So a quiet corpus can be an hour behind by design, and the fix is one of three things:
+raise `freshen_duty_pct` (it costs that share of a core), build with the `watch` feature so a local
+edit pulls the next pass in within seconds, or run `kb index` yourself. A `read` is never stale
+regardless — it serves the file's current bytes off disk, and a `search` hit whose source moved is
+refreshed before it is served.
+
+If a manual `kb index --force` is needed for a genuinely stuck state, run it: it is the only
+unscoped full walk, and it re-extracts everything rather than consulting a signature.
 
 ## Corpus is on a network mount
 
