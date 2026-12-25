@@ -71,7 +71,19 @@ Full-text search uses [Tantivy](https://github.com/quickwit-oss/tantivy) with BM
 
 **`grep` two-phase search:** each chunk is indexed twice for grep — `body` (stored, BM25/multilang) and `body_trigrams` (indexed-only char 3-grams with lowercase folding). For a pattern, glossa extracts a trigram boolean query from the regex (Cox-style HIR walk via `regex-syntax`), queries Tantivy for candidate chunks, then confirms line-by-line with the real `regex` engine. When no selective trigrams exist, grep scans all chunks (same results, slower). Schema bumps set `index_schema_version` in the manifest and trigger an index-only rebuild.
 
-`ensure_fresh` stat-scans the corpus before MCP reads so agents see up-to-date results without manual re-index.
+## Freshness
+
+The corpus files are authoritative and the index is a cache behind them, so something has to notice when they diverge. Two faces do it differently.
+
+**The CLI** refreshes per command: every read command calls `ensure_fresh`, a lock-free `stat` pre-scan that short-circuits the common "nothing changed" case with zero writes and takes the writer lock only when there is a delta. If another process already holds that lock, the scan returns a no-op rather than an error — freshness is cooperative, coordinated by the writer lock and owned by no one process.
+
+**The MCP server** does not scan per request. A background pass runs on a wall-time budget: `[retrieval].freshen_duty_pct`, 2 % by default, is the share of wall time passes may occupy, and the interval between them is derived from it and from what the last pass actually cost. A corpus whose pass takes a minute is therefore scanned less often than one that takes a second, which is what keeps the cost proportional on a large tree. Alongside it, a retrieval that lands on a hit whose source changed since it was indexed refreshes that one document before serving it.
+
+Both routes go through **one indexing worker** with two priorities — urgent for a read that is waiting, normal for the background pass — so every write to the index is serialized behind the same lock without the pass and a search fighting for it.
+
+What a pass compares is a **per-directory signature**: the directory's own mtime plus a commutative fold over its immediate files, carrying exactly the fields the delta compares (name, mtime, size). The directory mtime alone misses an in-place edit, which rewrites a file's contents without moving any directory entry; the fold is what makes that edit visible to a pass that never opens the file.
+
+With the optional **`watch` feature** (off by default) a filesystem watcher is registered per LOCAL root, and an event pulls the next pass earlier instead of waiting out the interval. Network roots are never watched — notifications are not delivered reliably over SMB or NFS, and partial delivery is worse than none because it looks like it works. An event never runs a pass directly, and never inside a floor that bounds the duty at 25 % however fast the edits arrive. The division the design rests on: correctness is the pass's job, the watcher only buys latency.
 
 ## Graph layer
 

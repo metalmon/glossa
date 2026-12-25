@@ -73,6 +73,14 @@ kbi service start  glossa-scorer
 kbi service status glossa-scorer
 ```
 
+**Where the weights land.** A `--rerank-repo` / `--nli-repo` download is cached per user — under
+`$XDG_CACHE_HOME/glossa`, `%LOCALAPPDATA%\glossa` or `$HOME/.cache/glossa` — and the service account
+is a different user from the one that tried it by hand, so it downloads its own copy on first start.
+Pass **`--cache-dir`** to put the cache somewhere that account owns and that survives a reinstall;
+`kbi` refuses to start rather than fall back to a shared path when it can determine no per-user
+location, which is what a service with no profile directory looks like. A server pointed at an
+already-exported `--rerank-model-dir` / `--nli-model-dir` downloads nothing and needs no cache.
+
 ## Platform scripts (release binary)
 
 All scripts download a pinned version from GitHub Releases — **no `cargo build`**.
@@ -143,6 +151,7 @@ The service account must:
 
 - **Read** all files under the corpus path
 - **Read/write** `{corpus}/.glossa/` (index updates, graph)
+- For `kbi`: **read/write** the model cache — its own per-user directory, or whatever `--cache-dir` names
 
 On Windows, configure the service log-on user in `services.msc` and grant folder ACLs accordingly.
 
