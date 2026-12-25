@@ -1043,14 +1043,29 @@ pub(crate) fn run_serve(
                 } else {
                     &r.label
                 };
+                // A network or unrecognised root is EXPECTED to be unwatched — that is the design,
+                // and info is the right level for it. A root that was supposed to be watched and
+                // could not be registered is a different thing: it is the one failure here with a
+                // remedy, the spec calls it "the warning", and `docs/configuration.md` promises a
+                // warning naming the limit. At info an operator grepping for warnings sees nothing.
+                let registration_failed = !r.watched && matches!(r.kind, glossa::fs_detect::FsKind::Local);
                 match (&r.watched, &r.reason) {
                     (true, _) => tracing::info!(root = label, kind = ?r.kind, "root is watched: an edit pulls the next freshness pass in"),
+                    (false, Some(why)) if registration_failed => tracing::warn!(root = label, kind = ?r.kind, reason = %why, "root is NOT watched; the scheduled pass covers it"),
                     (false, Some(why)) => tracing::info!(root = label, kind = ?r.kind, reason = %why, "root is NOT watched; the scheduled pass covers it"),
                     (false, None) => tracing::info!(root = label, kind = ?r.kind, "root is NOT watched; the scheduled pass covers it"),
                 }
             }
             w
         };
+        // Reporting is unconditional in the spec, so a build without the feature says so rather
+        // than saying nothing — otherwise "no line about watching" is ambiguous between "not
+        // compiled in" and "compiled in and every root was unwatchable".
+        #[cfg(not(feature = "watch"))]
+        tracing::info!(
+            "filesystem watching is not compiled into this build; freshness passes run on their \
+             schedule"
+        );
         tokio::spawn(server.clone().maintenance_loop(cancel.clone()));
         match transport {
             McpTransport::Stdio => {

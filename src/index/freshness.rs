@@ -338,11 +338,23 @@ fn run_loop(
         if matches!(outcome, Outcome::Ran(_)) {
             last_ran_cost = started.elapsed();
             wait = interval(last_ran_cost);
-        } else if had_event {
-            // Skipped, Contended, Failed or Cancelled: the edit is still un-walked, so the wake-up
-            // this attempt consumed is still owed. Without this a `Cancelled` pass — a search's
-            // urgent refresh killing the walk — silently discards a real event.
-            flag.put_back();
+        } else {
+            if had_event {
+                // Skipped, Contended, Failed or Cancelled: the edit is still un-walked, so the
+                // wake-up this attempt consumed is still owed. Without this a `Cancelled` pass — a
+                // search's urgent refresh killing the walk — silently discards a real event.
+                flag.put_back();
+            }
+            if wait.is_zero() {
+                // `wait` starts at zero so the FIRST pass is immediate, and only a pass that `Ran`
+                // ever replaces it. A loop whose passes never run — a peer holding the index lock
+                // returns `Contended` every time — would therefore sleep zero and spin at full
+                // speed, because `sleep` returns on `left.is_zero()` before the floor applies. The
+                // floor is the right value: it is what bounds a pass rate here, and it changes
+                // nothing once any pass has run. (Pre-dates the event path; the event path put
+                // weight on it.)
+                wait = floor;
+            }
         }
         if stop.load(Ordering::Relaxed) {
             return;

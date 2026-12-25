@@ -17,6 +17,8 @@
 //! is dropped from the watch and reported, and the scheduled pass covers it exactly as before.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use notify::{RecursiveMode, Watcher};
 
@@ -85,6 +87,8 @@ pub fn start(
     }
 
     let handler_flag = flag.clone();
+    // Set once the watcher first reports lost events, so the warning does not storm.
+    let lost_reported = Arc::new(AtomicBool::new(false));
     // `Config::default()` subscribes to `CORE | ACCESS_OPEN | ACCESS_CLOSE` and follows symlinks.
     // Both defaults are wrong here, and the first is a self-trigger worse than the `.glossa` one:
     //
@@ -105,7 +109,9 @@ pub fn start(
                 if !event_is_corpus_content(&event) {
                     return;
                 }
-                if event.need_rescan() {
+                // Once, not per event: a watch limit exhausted under load produces a stream of
+                // these, and the spec asks for the line once rather than repeating.
+                if event.need_rescan() && !lost_reported.swap(true, Ordering::Relaxed) {
                     // Events were lost — a queue overflow, or a watch that died. Nothing to do: the
                     // scheduled pass covers this root anyway, which is the whole point of the watcher
                     // being advisory. An operator seeing this repeatedly is looking at an exhausted
@@ -138,11 +144,14 @@ pub fn start(
             // Registration failed partway. Unregister this root rather than keep a partial watch:
             // reporting some directories and not others looks like it works.
             let _ = watcher.unwatch(path);
-            if let Some(rep) = reports.iter_mut().find(|r| {
-                roots
-                    .iter()
-                    .any(|rr| rr.label == r.label && &rr.path == path)
-            }) {
+            // By INDEX: `reports` is pushed one per root in `roots` order, so the position is exact.
+            // Looking it up by (label, path) was only safe because `resolve_roots_from` rejects
+            // duplicate labels — a guarantee this code has no reason to depend on.
+            if let Some(rep) = roots
+                .iter()
+                .position(|rr| &rr.path == path)
+                .and_then(|i| reports.get_mut(i))
+            {
                 rep.watched = false;
                 rep.reason = Some(describe_watch_failure(&e, path));
             }
@@ -204,51 +213,66 @@ fn path_is_corpus_content(p: &Path) -> bool {
 /// platform and by distribution, and a log line that names one distribution's path is wrong
 /// everywhere else. `docs/configuration.md` carries it.
 fn describe_watch_failure(e: &notify::Error, path: &Path) -> String {
-    let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
-        .ok()
-        .map(|s| s.trim().to_string());
-    let is_enospc = matches!(
-        &e.kind,
-        notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28)
-    );
-    if is_enospc {
-        let dirs = count_dirs(path);
-        format!(
+    // ENOSPC is Linux's "watch limit reached" and nothing else. The raw code is NOT portable — 28 is
+    // `ERROR_OUT_OF_PAPER` on Windows — so the arm is gated rather than guarded by the number alone,
+    // and `ReadDirectoryChangesW` has no watch count to exhaust in the first place.
+    #[cfg(target_os = "linux")]
+    if matches!(&e.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28)) {
+        let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        return format!(
             "the inotify watch limit was reached. A recursive watch needs one watch per directory, \
-             about {dirs} for this root (directories the WATCHER needs, which includes any reached \
-             through a symlink and so can exceed the number the pass walks); \
-             fs.inotify.max_user_watches is {}. Index freshness is unaffected — the background pass \
-             still detects changes under this root, including in-place edits; only the delay before \
-             detection is longer. To raise the limit, see docs/configuration.md.",
-            limit.as_deref().unwrap_or("unreadable")
-        )
-    } else {
-        format!("the watch could not be registered: {e}")
+             {} for this root; fs.inotify.max_user_watches is {}. Index freshness is unaffected — \
+             the background pass still detects changes under this root, including in-place edits; \
+             only the delay before detection is longer. To raise the limit, see \
+             docs/configuration.md.",
+            dirs_at_least(path, limit),
+            limit.map(|n| n.to_string()).as_deref().unwrap_or("unreadable"),
+        );
     }
+    let _ = path;
+    format!("the watch could not be registered: {e}")
 }
 
-/// Directories the WATCHER would need, which is not the number the pass walks: notify's inotify
-/// backend registers THROUGH a symlink and the pass does not follow one. Reported as "about",
-/// because it is counted after the failure and the tree may have moved.
-fn count_dirs(path: &Path) -> usize {
-    walkdir_count(path).unwrap_or(0)
-}
-
-fn walkdir_count(path: &Path) -> Option<usize> {
+/// How many directories the watch would need, counted only as far as the operator's arithmetic
+/// requires: **capped at the limit itself**.
+///
+/// Counting the whole tree here was the review's worst finding, and it was mine. This runs on the
+/// STARTUP path, before the maintenance loop is spawned — and the error it explains fires precisely
+/// when the tree is enormous, so an uncapped walk of 62 313 directories (~69 s measured on the E:
+/// corpus) would block the server coming up, to print one approximate number nobody needs exactly.
+/// "More than the limit" is the whole answer: an operator raising a limit needs to know it is
+/// exceeded, not by how much.
+#[cfg(target_os = "linux")]
+fn dirs_at_least(path: &Path, limit: Option<usize>) -> String {
+    let cap = match limit {
+        Some(l) => l.saturating_add(1),
+        // No limit to compare against: count a little anyway, so the message is not empty, but
+        // never walk a large tree on this path.
+        None => 10_000,
+    };
     let mut n = 0usize;
     let mut stack = vec![path.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if n >= cap {
+            return format!("more than {cap}");
+        }
         let Ok(rd) = std::fs::read_dir(&d) else {
+            // Unreadable: it still needs a watch, so count it and do not descend.
+            n += 1;
             continue;
         };
         n += 1;
         for e in rd.flatten() {
+            // `file_type` does not follow symlinks, matching `with_follow_symlinks(false)` above —
+            // so this counts the same set the watcher asked for.
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 stack.push(e.path());
             }
         }
     }
-    Some(n)
+    format!("about {n}")
 }
 
 #[cfg(test)]
