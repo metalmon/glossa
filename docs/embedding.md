@@ -8,8 +8,22 @@ Everything here is from the crate as it ships. Where a name is given, it is the 
 
 ```toml
 [dependencies]
-glossa = { version = "0.5", default-features = false }
+glossa = { git = "https://github.com/metalmon/glossa", tag = "v0.5.14", default-features = false }
+
+# NOT OPTIONAL — see below. Copy this verbatim; the rev must match the tag you took above.
+[patch.crates-io]
+pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "83156619902d559dd6fd7e388176ab214ee3322a" }
 ```
+
+**A git dependency, not a version.** `glossa` is not published to crates.io — the crate holding that name there is somebody else's — so there is no `version = "0.5"` to ask for. Pin a tag rather than a branch: a moving dependency makes `--locked` builds irreproducible, which is the property the offline delivery rests on.
+
+**`[patch.crates-io]` is the part that bites, and it is the one thing this page cannot do for you.** Cargo applies a `[patch]` section **only from the top-level workspace** that declares it — never from a dependency's manifest. glossa's own manifest carries one, and it does nothing for your build. So without the block above you silently get upstream `pdf_oxide 0.3.78` instead of the patched fork, and lose all three patches. What that costs, each measured on real documents rather than imagined:
+
+- **A `/ToUnicode` `beginbfrange` whose destination array wraps** — which is how any producer writes a long one, 16 values per line — drops every continuation line. The lost codes reach a "Direct Unicode" fallback that emits the raw code AS a character, so the text comes out with the right number of characters and the wrong characters. Two real documents read **0 Cyrillic characters** where a reference extractor reads 24 813 and 15 946.
+- **A cyclic `/First` in the outline overflows the stack**, and a stack overflow ABORTS the process rather than unwinding — `catch_unwind` cannot hold it. A crafted or xref-corrupt PDF therefore kills your process, not just the extraction.
+- **A document whose every page is a picture of a document returns confidently wrong text.** Such a layer was added over the pictures afterwards by somebody's software; the library's own quality signals pass it (the substituting converter maps every code, just not to the right letter, so nothing reads as garbled). The patch judges that per DOCUMENT, not per page, so a manual that merely draws one page as an image keeps its text.
+
+**One hazard the patch does NOT cover, in either version.** A cyclic NAMED destination — `/Dests << /a << /D (a) >> >>` against an item whose `/Dest` is `(a)` — recurses until the stack dies, because the indirection budget restarts at zero on a name lookup. Same abort, same uncatchable. Upstream 0.3.81 fixes it and the fork has not been re-cut onto 0.3.81 yet. **If you index PDFs you did not author, run extraction in a process you can afford to lose until that lands.**
 
 **`default-features = false` is the point.** The default set is `notebook`, `server`, `graph`, and `server` alone pulls in tokio, axum, tower, rmcp and their trees — a whole async runtime that a host with its own runtime does not want imposed on it. Without `server` there is no `mcp` module and no `kb` binary target; cargo skips the binary rather than failing, which is what makes a library-only build usable.
 
