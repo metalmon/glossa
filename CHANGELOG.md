@@ -26,6 +26,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   floor that bounds the duty at 25 % however fast the edits come. Measured: 30 edits in 61 seconds
   produced 13 passes, not 30.
 
+- **An indexing pass reports its progress.** `index_dir_with_progress` / `index_dir_at_with_progress`
+  take a sink and report `(done, total, phase)` as they run — the one thing a host embedding the
+  library asked for that it could not get: the plain calls return a single `IndexStats` after the
+  pass is over, so a UI could show a spinner and nothing else. Phases are `Scanning`, `Indexing`,
+  `Links`, `Notes`, `Committing`; `total` is `Option` because the walk is what discovers how many
+  files there are, and a `0`-means-unknown sentinel renders as "0/0". Attaching a sink silences the
+  pass's own per-file stderr, since the caller is now drawing. **`kb index` grew a progress bar** as
+  the first consumer of exactly that stream — no privileged path into the library.
+
 - **An off switch for the watcher: `kb mcp --no-watch`, `GLOSSA_NO_WATCH`,
   `[retrieval].watch = false`.** Shipping the feature in the release artifacts removed the only way
   to turn the watcher off, and a customer running a signed offline binary cannot rebuild. It is not

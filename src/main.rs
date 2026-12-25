@@ -2313,7 +2313,44 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            let stats = glossa::index::store::index_dir_at(&rr.roots, &rr.state_base, force)?;
+            // The pass reports `(done, total, phase)` and this bar is its first consumer; a
+            // host embedding the library gets the same stream through the same sink. Attaching one
+            // also silences the pass's own per-file stderr lines, which is what keeps a live bar
+            // from being written through (see `index_dir_at_locked_with_progress`).
+            //
+            // `len` starts at 0 and every phase re-arms it: the walk cannot know its denominator
+            // (so the bar runs as a spinner with no `[pos/len]`), and the phases after it each
+            // announce their own. Hidden when stderr is not a terminal, so a redirected `kb index`
+            // still prints its summary and nothing else.
+            let pb = std::sync::Arc::new(glossa::cli_fmt::progress_bar(0, false));
+            let bar = pb.clone();
+            let sink: glossa::index::progress::Sink = std::sync::Arc::new(move |p| {
+                use glossa::index::progress::Progress;
+                let Progress { phase, done, total } = p;
+                if done == 0 {
+                    bar.set_prefix(phase.label());
+                    match total {
+                        Some(n) => bar.set_length(n),
+                        // No denominator: indicatif renders `{pos}/{len}` as 0/0 rather than
+                        // omitting it, so say what is happening in the message instead of showing
+                        // a ratio that means nothing.
+                        None => bar.set_length(0),
+                    }
+                    bar.set_position(0);
+                } else {
+                    bar.set_position(done);
+                }
+            });
+            let stats = glossa::index::store::index_dir_at_with_progress(
+                &rr.roots,
+                &rr.state_base,
+                force,
+                &sink,
+            )?;
+            // Cleared BEFORE any other output: the CLI contract is one canonical summary block on
+            // stdout, and a live bar on stderr while that prints is the collision this project has
+            // already paid for once.
+            pb.finish_and_clear();
             if !stats.errors.is_empty() {
                 eprintln!("errors ({}):", stats.errors.len());
                 for (p, e) in &stats.errors {

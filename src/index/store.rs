@@ -3170,6 +3170,24 @@ pub fn index_dir(dir: &Path, force: bool) -> anyhow::Result<IndexStats> {
     )
 }
 
+/// [`index_dir`] reporting `(done, total, phase)` to `progress` as it runs — the single-root
+/// convenience form, for a host that has one corpus and keeps its state beside it.
+pub fn index_dir_with_progress(
+    dir: &Path,
+    force: bool,
+    progress: &crate::index::progress::Sink,
+) -> anyhow::Result<IndexStats> {
+    index_dir_at_with_progress(
+        &[crate::root::Root {
+            label: String::new(),
+            path: dir.to_path_buf(),
+        }],
+        dir,
+        force,
+        progress,
+    )
+}
+
 /// Primitive: walk every root, write index/graph/manifest/dirsig under `state_base/.glossa`.
 /// `force = true` ignores the manifest and rebuilds every file.
 /// Streams each chunk directly into the tantivy writer + graph (constant memory).
@@ -3199,6 +3217,31 @@ pub fn index_dir_at(
         }
     };
     index_dir_at_locked(roots, state_base, force)
+}
+
+/// [`index_dir_at`] reporting `(done, total, phase)` to `progress` as it runs.
+///
+/// Takes `index.lock` the same way and returns the same `contended: true` no-op when a peer process
+/// holds it — a contended pass reports NOTHING, deliberately: a host must be able to tell "another
+/// process is doing this" from "this is taking a while", and a phase tick for work we are not doing
+/// would say the opposite. Check `stats.contended` on the result.
+pub fn index_dir_at_with_progress(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    force: bool,
+    progress: &crate::index::progress::Sink,
+) -> anyhow::Result<IndexStats> {
+    let _lock = match crate::index::lock::try_index_lock(state_base) {
+        Some(guard) => guard,
+        None => {
+            eprintln!("index_dir: another process is indexing, skipping");
+            return Ok(IndexStats {
+                contended: true,
+                ..Default::default()
+            });
+        }
+    };
+    index_dir_at_locked_with_progress(roots, state_base, force, Some(progress))
 }
 
 /// Split a stored doc key into `(label, relpath)` — the inverse of `doc_key`. Mirrors
@@ -3288,6 +3331,19 @@ pub fn index_dir_at_locked(
     state_base: &Path,
     force: bool,
 ) -> anyhow::Result<IndexStats> {
+    index_dir_at_locked_with_progress(roots, state_base, force, None)
+}
+
+/// [`index_dir_at_locked`] reporting `(done, total, phase)` to `progress` as it runs. See
+/// [`crate::index::progress`] for the sink contract — it is called on this thread, with the index
+/// lock held, so it must not block.
+pub fn index_dir_at_locked_with_progress(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    force: bool,
+    progress: Option<&crate::index::progress::Sink>,
+) -> anyhow::Result<IndexStats> {
+    use crate::index::progress::{report, Phase, Progress};
     // force = true rebuilds the DOCUMENT-DERIVED layer from scratch: clear the tantivy index and
     // the auto-* graph (structural + lexical) so stale entries (deleted files, or docs previously
     // indexed under a different path form) cannot linger. The agent/curated reasoning graph in
@@ -3414,6 +3470,10 @@ pub fn index_dir_at_locked(
     // `reindex_dirs_at_locked` takes its caller's pre-pass map for the same reason.
     // The `Result` is carried rather than unwrapped here: a failed map read must leave the dirsig
     // alone at WHICHEVER site runs, and that rule now has to hold in two places instead of one.
+    // The walk is what discovers how many files there are, so this phase reports its start and
+    // nothing else — a denominator would have to be invented, and an invented one is worse than
+    // none for a UI that has to decide between a bar and a spinner.
+    report(progress, Progress::starting(Phase::Scanning, None));
     let pre_pass_map = dir_mtime_map_at(roots, state_base);
     let mut delta = scan_delta_at(roots, state_base, &manifest)?;
     if !force
@@ -3468,7 +3528,21 @@ pub fn index_dir_at_locked(
     // Files we actually (re)indexed this pass — re-stat'd at the end so a file that changed while
     // we were indexing it holds back its dir's dirsig entry (see `unsettled_dirs_at`).
     let mut indexed: Vec<(String, FileSig)> = Vec::new();
-    eprintln!("indexing files under {} root(s)...", idx.roots.len());
+    // Progress printing is OURS only while nobody else is rendering it. A sink means the caller
+    // draws its own — `kb index`'s bar, a host's UI — and a line per file underneath a live bar
+    // corrupts it (the collision we already hit once with the graph progress bar). Error lines are
+    // not progress and are never suppressed.
+    let quiet = progress.is_some();
+    if !quiet {
+        eprintln!("indexing files under {} root(s)...", idx.roots.len());
+    }
+    // Announced BEFORE the loop, with the real denominator: `delta.changed` is already the exact
+    // set to be re-extracted, so unlike the walk this phase knows its total from the first tick.
+    report(
+        progress,
+        Progress::starting(Phase::Indexing, Some(delta.changed.len() as u64)),
+    );
+    let mut indexed_n: u64 = 0;
     // Drive indexing off the delta we already computed — do NOT walk the tree again just to re-stat
     // every file. `delta.next.files` is the full current file set (with signatures) that
     // `scan_delta_at` produced in a single walk, so it becomes `next.files` directly; `delta.changed`
@@ -3495,7 +3569,18 @@ pub fn index_dir_at_locked(
         let Some(abs) = delta.abs_paths.get(doc_key_str) else {
             continue;
         };
-        eprintln!("  + {doc_key_str}");
+        if !quiet {
+            eprintln!("  + {doc_key_str}");
+        }
+        indexed_n += 1;
+        report(
+            progress,
+            Progress {
+                phase: Phase::Indexing,
+                done: indexed_n,
+                total: Some(delta.changed.len() as u64),
+            },
+        );
         // `None`: this is `kb index`'s full pass, which has no cancellation to honour.
         let res = with_read_retry(retries, backoff, None, || {
             index_file_into(&idx, &graph, &writer, doc_key_str, abs, &mut links)
@@ -3574,21 +3659,40 @@ pub fn index_dir_at_locked(
     // after the last per-file progress line, so without these markers a long silent pause at the
     // end of `kb index` is unattributable — to an operator watching it, and to the measurement
     // harness, which could only report the whole tail as one lump.
-    eprintln!(
-        "resolving cross-document references: {} links...",
-        links.len()
+    if !quiet {
+        eprintln!(
+            "resolving cross-document references: {} links...",
+            links.len()
+        );
+    }
+    // Counted in links rather than files, and reported as one step: `resolve_reference_links` is a
+    // single call with no per-link seam to tick from, so a host gets the size of the work and then
+    // its completion. Inventing per-link ticks would mean restructuring a function for a progress
+    // bar's benefit.
+    report(
+        progress,
+        Progress::starting(Phase::Links, Some(links.len() as u64)),
     );
     next.unresolved_links = resolve_reference_links(&idx.roots, &graph, &next.files, &links);
-    eprintln!(
-        "references resolved ({} still unresolved)",
-        next.unresolved_links.len()
-    );
+    if !quiet {
+        eprintln!(
+            "references resolved ({} still unresolved)",
+            next.unresolved_links.len()
+        );
+    }
     // Notebook notes: index every changed note as a single `"note"` chunk (delete-by-path is
     // idempotent, so a note that was also written through in-process re-adds cleanly), and drop
     // removed notes. Notes never create graph nodes (§6 of the spec) — only search chunks.
     #[cfg(feature = "notebook")]
     {
         let notes_root = state_base.join(".glossa").join("notes");
+        // Absent entirely in a build without `notebook`, which is why the phase sequence is
+        // documented as "these in this order, some possibly absent", not as five fixed steps.
+        report(
+            progress,
+            Progress::starting(Phase::Notes, Some(delta.notes_changed.len() as u64)),
+        );
+        let mut notes_n: u64 = 0;
         for rel in &delta.notes_changed {
             let body = match std::fs::read_to_string(notes_root.join(rel)) {
                 Ok(b) => b,
@@ -3612,6 +3716,15 @@ pub fn index_dir_at_locked(
                 idx.fields.gate_terms => body.clone(),
             ));
             stats.added += 1;
+            notes_n += 1;
+            report(
+                progress,
+                Progress {
+                    phase: Phase::Notes,
+                    done: notes_n,
+                    total: Some(delta.notes_changed.len() as u64),
+                },
+            );
         }
         for rel in &delta.notes_removed {
             writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, rel));
@@ -3626,9 +3739,14 @@ pub fn index_dir_at_locked(
     // `prepare_commit` on the SAME writer and its stamper hands out a fresh opstamp every time —
     // there is no same-named `.del` for a retry to collide with (contrast `DocIndex::write_chunks`,
     // which reopens the writer per attempt).
-    eprintln!("committing index...");
+    if !quiet {
+        eprintln!("committing index...");
+    }
+    report(progress, Progress::starting(Phase::Committing, None));
     with_writer_retry(|| writer.commit())?;
-    eprintln!("index committed");
+    if !quiet {
+        eprintln!("index committed");
+    }
     next.index_schema_version = INDEX_SCHEMA_VERSION;
     next.save(state_base)?;
     // Advance dirsig, holding back any dir whose file changed mid-pass so a full index can't poison

@@ -38,6 +38,35 @@ State — the tantivy index, the manifest, the directory signature, the lock —
 
 **Put `state_base` on local disk.** Its SQLite, its lock file and its mmap'd segments need semantics that SMB and NFS do not give. A network corpus with no explicit state directory puts all of that on the share, silently — pass one.
 
+#### Showing progress
+
+Indexing a large corpus takes minutes, and the plain call returns one `IndexStats` when it is over — so a host could show a spinner and nothing more. The `_with_progress` forms report as they go:
+
+```rust
+use glossa::index::progress::{Phase, Progress, Sink};
+use std::sync::Arc;
+
+let sink: Sink = Arc::new(|Progress { phase, done, total }| {
+    match total {
+        Some(n) => ui.set(phase.label(), done, n),   // "indexing", 37, 412
+        None    => ui.spin(phase.label()),           // "scanning" — see below
+    }
+});
+let stats = store::index_dir_at_with_progress(roots, state_base, force, &sink)?;
+```
+
+`Phase` is `Scanning`, `Indexing`, `Links`, `Notes`, `Committing`, in that order, and `done` restarts at 0 for each. Not every phase occurs in every pass — a pass that finds nothing changed does `Scanning` and stops, and `Notes` exists only with the `notebook` feature — so treat it as "these in this order, some possibly absent", never as five fixed steps. Every phase reports a `done == 0` tick before any work, so a UI can name what is happening before the first unit lands.
+
+**`total` is an `Option`, and `Scanning` is where it is `None`.** The walk is what discovers how many files there are; there is nothing to divide by until it ends. `Committing` has no count either. A `0`-means-unknown sentinel would have been the easier API and the one that silently renders "0/0".
+
+Three things to know before you write the sink:
+
+- **It must not block.** It is called on the thread doing the work, with the index lock held, so a slow sink slows the pass and holds the lock longer. Send to a channel, update an atomic, redraw — do not do I/O of your own, and do not call back into glossa.
+- **Attaching a sink silences the pass's own stderr.** Without one, a pass prints a line per file and per phase, which is what `kb index` used to rely on; with one, the library assumes you are rendering and says nothing but errors. That is deliberate — a line per file written underneath a live progress bar corrupts it.
+- **A contended pass reports nothing.** If a peer process holds `index.lock`, the call returns `IndexStats { contended: true, .. }` without a single tick, so that "another process is doing this" is distinguishable from "this is taking a while". Check the flag.
+
+`kb index`'s own bar is written against this same sink and has no privileged path into the library, which is the point: if the stream is good enough for the shipped CLI, it is good enough for a host.
+
 ### 2. Search
 
 ```rust
