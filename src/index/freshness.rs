@@ -20,6 +20,24 @@
 //! by the `server` feature, so the library half has no runtime at all, and a host that embeds glossa
 //! should not have one imposed on it. Put `run` on a thread; a host that already has an async
 //! runtime wraps it the way `kb mcp` does.
+//!
+//! **A watcher is not started for you.** This service reads an [`EventFlag`] in every build, but
+//! nothing raises it unless something is watching — and `kb mcp` wires that up itself, in
+//! `main.rs`, because the watcher needs the resolved roots. An embedding host that wants an edit to
+//! pull the next pass in does the same three lines, with the `watch` feature on:
+//!
+//! ```ignore
+//! let svc = Freshness::new(roots.clone(), state_base);
+//! // Hold the watcher as long as the service runs: dropping it unregisters every watch.
+//! let (_watcher, reports) = glossa::index::watch::start(
+//!     &roots, state_base, svc.event_flag(), &glossa::fs_detect::SysFsDetector,
+//! );
+//! // `reports` says which roots are watched and which are not; log them once at startup.
+//! ```
+//!
+//! Without it the loop behaves exactly as it did before watchers existed: passes on the schedule,
+//! and the pass still converges on its own. That is the point of the flag being unconditional —
+//! wiring a watcher is additive, and not wiring one costs only latency.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
