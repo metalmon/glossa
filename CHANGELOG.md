@@ -87,6 +87,27 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A forced rebuild that dies partway through no longer leaves a corpus that reports itself fresh
+  and answers nothing.** `--force` emptied the manifest in memory and deleted the index directory,
+  recording nothing about having begun — so a pass that failed after the wipe left the OLD full
+  manifest beside an empty index, and the next pass matched every signature against it, found
+  nothing changed and reported `added: 0`, for ever, with no error anywhere. The documents were
+  never deleted; they were unreachable, and nothing said so. The emptied manifest is now persisted
+  BEFORE the wipe, so a failure on either side of it ends somewhere correct. A schema migration
+  never had this hole, which is what made it easy to miss: it leaves its trace in the manifest of a
+  SUCCESSFUL pass and re-migrates after a failure.
+
+- **A log line no longer tears the progress bar.** `tracing` writes to stderr through its own
+  writer, so an `info!` fired during a pass landed on top of a live bar. The subscriber's writer
+  now routes through the bar's `suspend` when one is published. `kb graph doctor` had the same
+  latent defect and is fixed with it.
+
+- **A bare `RUST_LOG` no longer un-quiets the libraries.** The composition that keeps
+  `tantivy=warn,pdf_oxide=error` in place was implemented for `[logging].level` and not for the
+  environment variable, which went through `try_from_default_env` and replaced the whole directive
+  set: `RUST_LOG=info` printed 28 pdf_oxide lines over a single PDF. A value naming targets
+  (containing `=`) is still taken verbatim.
+
 - **`fd` and `glob` no longer decompress every chunk's text to answer about names and counts.** Both
   walked the whole index fetching each chunk's complete stored record, body included, for two
   fields. They now answer from the `path` and `file_type` term dictionaries, counting live postings
