@@ -1412,6 +1412,49 @@ pub(crate) fn strip_section_anchor(input: &str) -> String {
     }
 }
 
+/// Why a full rebuild refused to run: these corpus roots could not be read.
+///
+/// Carried as a typed CAUSE under the same `anyhow::Error` the refusal has always been — not as a
+/// field on [`IndexStats`], and not as a new success variant. A refusal is an `Err`, so there are
+/// no statistics to hang a field on, and turning it into `Ok(IndexStats { .. })` would tell every
+/// caller that does not inspect the field that the pass ran and moved nothing. It did not run. That
+/// is the same lie [`crate::index::freshen::Outcome::Contended`] exists to avoid by not being `Ran`
+/// with zeroes, and it was an embedder who caught the proposal to make it here.
+///
+/// A caller that ignores it sees exactly what it saw before — the signature is unchanged and
+/// [`std::fmt::Display`] reproduces the message verbatim. A caller that wants the roots does
+/// `err.downcast_ref::<RebuildDeclined>()` and gets labels instead of a string to parse. The
+/// message's wording is therefore load-bearing twice over, and
+/// `the_refusal_message_is_reproduced_verbatim_by_the_typed_cause` pins it: a future edit to one
+/// without the other would silently break whichever consumer reads the way the editor did not.
+///
+/// **Labels only, deliberately.** The paths and the OS error text go to the log, never in here: this
+/// error crosses the MCP boundary verbatim, and an absolute root path with an OS reason frequently
+/// names an account or a host. `total` is a count, not an address, and is here because the message
+/// says "N of M".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuildDeclined {
+    /// Labels of the roots that could not be read, with an empty label already rendered as
+    /// `<unlabeled>` — the same spelling the message has always used.
+    pub unreadable: Vec<String>,
+    /// How many roots the corpus has in total: the `M` in "N of M".
+    pub total: usize,
+}
+
+impl std::fmt::Display for RebuildDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing a full rebuild while {} of {} corpus roots cannot be read ({}) — a rebuild starts from an empty manifest, so those roots' documents would be dropped from the index with nothing left to compare against. Restore access, or drop the root from the corpus if it is meant to be gone; the log names each one.",
+            self.unreadable.len(),
+            self.total,
+            self.unreadable.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for RebuildDeclined {}
+
 // `Clone` so an orchestrator can report the same statistics to more than one consumer (a gauge and
 // a caller) without moving them; it is a handful of counters, not a resource.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -3418,26 +3461,21 @@ pub fn index_dir_at_locked_with_progress(
             for (label, path, err) in &unreadable {
                 tracing::warn!(root = %label, path = %path.display(), error = %err, "corpus root unreadable; refusing a full rebuild");
             }
-            let labels = unreadable
-                .iter()
-                .map(|(label, _, _)| {
-                    if label.is_empty() {
-                        "<unlabeled>"
-                    } else {
-                        label.as_str()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            anyhow::bail!(
-                "refusing a full rebuild while {} of {} corpus roots cannot be read ({}) — \
-                 a rebuild starts from an empty manifest, so those roots' documents would be \
-                 dropped from the index with nothing left to compare against. Restore access, or \
-                 drop the root from the corpus if it is meant to be gone; the log names each one.",
-                unreadable.len(),
-                roots.len(),
-                labels
-            );
+            // The message itself now lives on `RebuildDeclined`'s `Display`, so a host reads the
+            // roots by `downcast_ref` instead of parsing text. Same string, same `Err`.
+            return Err(anyhow::Error::new(RebuildDeclined {
+                unreadable: unreadable
+                    .iter()
+                    .map(|(label, _, _)| {
+                        if label.is_empty() {
+                            "<unlabeled>".to_string()
+                        } else {
+                            label.clone()
+                        }
+                    })
+                    .collect(),
+                total: roots.len(),
+            }));
         }
         // A root that is mounted but lists NOTHING is the other half of the same failure: readable,
         // so the check above passes, yet it contributes no files and the reset leaves its documents
@@ -5341,6 +5379,34 @@ beta
             "the manifest on disk must be empty once the wipe is authorised, not still list {}              files — a pass that dies next would otherwise leave a corpus that reports itself              fresh and answers nothing",
             after.files.len()
         );
+    }
+
+    /// The refusal's message crosses the MCP boundary verbatim and sits in operator logs, so the
+    /// typed cause must render it CHARACTER FOR CHARACTER — a host that reads the text and a host
+    /// that reads the type must be told the same thing. Pinned here because the two can drift:
+    /// editing the wording without editing this test breaks whichever consumer the editor was not
+    /// thinking about, silently. (It already drifted once while this type was being written: the
+    /// literal lost its line continuations and rendered runs of fourteen spaces.)
+    #[test]
+    fn the_refusal_message_is_reproduced_verbatim_by_the_typed_cause() {
+        let declined = RebuildDeclined {
+            unreadable: vec!["far".to_string(), "<unlabeled>".to_string()],
+            total: 5,
+        };
+
+        assert_eq!(declined.to_string(), "refusing a full rebuild while 2 of 5 corpus roots cannot be read (far, <unlabeled>) — a rebuild starts from an empty manifest, so those roots' documents would be dropped from the index with nothing left to compare against. Restore access, or drop the root from the corpus if it is meant to be gone; the log names each one.");
+
+        // And the whole point of the type: a host gets the roots without parsing that sentence.
+        let err = anyhow::Error::new(declined);
+        let cause = err
+            .downcast_ref::<RebuildDeclined>()
+            .expect("the refusal must be recoverable as its typed cause");
+        assert_eq!(cause.unreadable, vec!["far", "<unlabeled>"]);
+        assert_eq!(cause.total, 5);
+        // The text still reads the way it always did for anyone who does not downcast.
+        assert!(err
+            .to_string()
+            .starts_with("refusing a full rebuild while 2 of 5"));
     }
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
