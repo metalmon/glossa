@@ -1801,29 +1801,32 @@ fn main() -> anyhow::Result<()> {
     // parsing so parse errors are still logged. [logging] is the one section that MUST resolve
     // before `Cli::parse()`; env still wins over the file (the same precedence as the rest of Plan
     // E), it's just inlined here because `pick`/`pick_opt` aren't reachable yet at this point.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        deploy_cfg
-            .logging
-            .level
-            .as_deref()
-            .and_then(|v| {
-                // A bare level from `[logging].level` must not silently re-enable the library
-                // targets the built-in default quiets: `try_new` REPLACES the whole directive
-                // set, so `level = "info"` turns tantivy's per-segment chatter back on and
-                // buries `kb index`'s own output under it. Compose instead of replace; a value
-                // that already names targets (contains '=') is the operator being explicit and
-                // is taken verbatim.
-                let spec = if v.contains('=') {
-                    v.to_string()
-                } else {
-                    format!("{v},tantivy=warn,pdf_oxide=error")
-                };
-                tracing_subscriber::EnvFilter::try_new(spec).ok()
-            })
-            .unwrap_or_else(|| {
-                tracing_subscriber::EnvFilter::new("info,tantivy=warn,pdf_oxide=error")
-            })
-    });
+    // A bare level must not silently re-enable the library targets the built-in default quiets:
+    // a directive set REPLACES, it does not merge, so `info` alone turns tantivy's per-segment
+    // chatter and pdf_oxide's per-font narration back on and buries `kb index`'s own output under
+    // them. Compose instead of replace; a value that already names targets (contains `=`) is the
+    // operator being explicit and is taken verbatim.
+    //
+    // This applies to BOTH sources, and used to apply only to the config file. `RUST_LOG` went
+    // through `try_from_default_env`, which takes the variable as the whole directive set — so the
+    // reasoning above was implemented for `[logging].level`, which almost nobody sets, and not for
+    // the environment variable, which is how a level is actually set. `RUST_LOG=info` printed 28
+    // pdf_oxide lines over one PDF; `RUST_LOG=info,pdf_oxide=error` and an unset variable printed
+    // none, which is what located it.
+    let compose = |v: &str| -> Option<tracing_subscriber::EnvFilter> {
+        let spec = if v.contains('=') {
+            v.to_string()
+        } else {
+            format!("{v},tantivy=warn,pdf_oxide=error")
+        };
+        tracing_subscriber::EnvFilter::try_new(spec).ok()
+    };
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .as_deref()
+        .and_then(&compose)
+        .or_else(|| deploy_cfg.logging.level.as_deref().and_then(&compose))
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info,tantivy=warn,pdf_oxide=error"));
     let json_logs = std::env::var("GLOSSA_LOG_FORMAT")
         .ok()
         .or_else(|| deploy_cfg.logging.format.clone())

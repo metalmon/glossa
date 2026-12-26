@@ -3322,6 +3322,36 @@ pub fn index_dir_locked(dir: &Path, force: bool) -> anyhow::Result<IndexStats> {
     )
 }
 
+/// Persist the EMPTIED manifest before `--force` deletes the index directory, so that a forced
+/// rebuild which dies partway through is retried instead of settling as a permanently empty corpus.
+///
+/// `--force` resets the manifest in memory and wipes the index. Nothing recorded that it had begun,
+/// so a pass that failed after the wipe left the OLD full manifest on disk beside an empty index:
+/// the next pass matched every file's signature against that manifest, found nothing changed, took
+/// the fast path and reported `added: 0` — a corpus that answers every search with nothing and
+/// calls itself fresh, for ever, with no error anywhere. Content was not deleted from the corpus,
+/// but it was unreachable and nothing said so.
+///
+/// A schema migration never had this hole, which is what made it easy to miss here: it writes
+/// `index_schema_version` only into the manifest a SUCCESSFUL pass saves (see the end of the pass),
+/// so a failed migration leaves the old version on disk and re-migrates next time. `force` is a
+/// flag on one invocation and leaves no such trace — hence this write, which is that trace.
+///
+/// Order is the whole point: save first, wipe second. If the save fails the index is still intact
+/// and the pass errors out having changed nothing; if the wipe fails after it, the manifest is
+/// already empty and the next pass re-extracts everything, which is the correct outcome either way.
+fn reset_manifest_before_wiping_index(
+    state_base: &Path,
+    manifest: &mut Manifest,
+) -> anyhow::Result<()> {
+    manifest.save(state_base).with_context(|| {
+        format!(
+            "recording the start of a forced rebuild under {} — refusing to wipe the index when              the record of having done so cannot be written",
+            state_base.display()
+        )
+    })
+}
+
 /// Body of `index_dir_at` assuming `index.lock` is already held by the caller. Records
 /// `.glossa/dirsig` = the current directory signature on every return, so a reader's
 /// `freshen_blocking` can tell the index reflects the current tree even when the delta was empty
@@ -3437,6 +3467,7 @@ pub fn index_dir_at_locked_with_progress(
     let mut manifest = if force { Manifest::default() } else { stored };
     let schema_migrate = manifest.index_schema_version < INDEX_SCHEMA_VERSION;
     if force {
+        reset_manifest_before_wiping_index(state_base, &mut manifest)?;
         let _ = std::fs::remove_dir_all(state_base.join(".glossa").join("index"));
     } else if schema_migrate {
         let _ = std::fs::remove_dir_all(state_base.join(".glossa").join("index"));
@@ -5251,6 +5282,49 @@ mod incremental_tests {
             !unparsable,
             "an unparsable value leaves the watcher ON — the pass stays correct either way, so \
              that is the safe direction to fail in"
+        );
+    }
+
+    /// A forced rebuild that dies after the index is wiped must be RETRIED, not settle as an empty
+    /// corpus that calls itself fresh. The guard is an ordering — the emptied manifest is persisted
+    /// before the wipe — and this pins it directly: after the reset, the manifest ON DISK lists
+    /// nothing, so the next pass diffs every file as new.
+    ///
+    /// Without the ordering the on-disk manifest still listed every file while the index was gone,
+    /// the next pass took the "nothing changed" fast path, and search answered nothing for ever.
+    #[test]
+    fn a_forced_reset_persists_an_empty_manifest_before_the_index_is_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.md"),
+            "# A
+
+alpha
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.md"),
+            "# B
+
+beta
+",
+        )
+        .unwrap();
+        index_dir(dir.path(), false).unwrap();
+
+        let before = Manifest::load(dir.path());
+        assert_eq!(before.files.len(), 2, "the first pass recorded both files");
+
+        // The reset on its own, without the pass that would normally follow it.
+        let mut m = Manifest::default();
+        reset_manifest_before_wiping_index(dir.path(), &mut m).unwrap();
+
+        let after = Manifest::load(dir.path());
+        assert!(
+            after.files.is_empty(),
+            "the manifest on disk must be empty once the wipe is authorised, not still list {}              files — a pass that dies next would otherwise leave a corpus that reports itself              fresh and answers nothing",
+            after.files.len()
         );
     }
 
