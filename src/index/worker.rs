@@ -384,6 +384,13 @@ pub struct Worker {
     /// `last_change`, and `dirty` — because only `dirty` gates the graph generalize pass. A hook
     /// wired to a reader swap alone would stop generalize forever, with no symptom at the seam.
     on_commit: Arc<Mutex<Option<CommitHook>>>,
+    /// Where a pass reports `(done, total, phase)`, when a host asked for it.
+    ///
+    /// It lives HERE, next to `on_commit` and shared with the thread's own handle, because with a
+    /// worker attached a pass runs on the worker — so a sink given only to the `Freshener` would
+    /// report on the path a server does not take. Same shape as `on_commit` for the same reason:
+    /// set after construction, read by whichever side runs the job.
+    progress: Arc<Mutex<Option<crate::index::progress::Sink>>>,
 }
 
 impl Drop for Worker {
@@ -411,6 +418,7 @@ impl Worker {
             thread: None,
             cache: Arc::new(Mutex::new(ManifestCache::default())),
             on_commit: Arc::new(Mutex::new(None)),
+            progress: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -428,6 +436,7 @@ impl Worker {
         });
         let cache = Arc::new(Mutex::new(ManifestCache::default()));
         let on_commit: Arc<Mutex<Option<CommitHook>>> = Arc::new(Mutex::new(None));
+        let progress: Arc<Mutex<Option<crate::index::progress::Sink>>> = Arc::new(Mutex::new(None));
         let runner = Worker {
             roots: roots.clone(),
             state_base: state_base.clone(),
@@ -435,6 +444,7 @@ impl Worker {
             thread: None,
             cache: cache.clone(),
             on_commit: on_commit.clone(),
+            progress: progress.clone(),
         };
         let s = shared.clone();
         let thread = std::thread::Builder::new()
@@ -448,6 +458,7 @@ impl Worker {
                 thread: Some(t),
                 cache,
                 on_commit,
+                progress,
             },
             // The thread could not start. Keeping `shared` would leave a worker that ACCEPTS work
             // and never drains it, so every indexing call becomes a silent timeout; degrade to the
@@ -463,6 +474,7 @@ impl Worker {
                     thread: None,
                     cache,
                     on_commit,
+                    progress,
                 }
             }
         }
@@ -621,6 +633,15 @@ impl Worker {
     }
 
     /// Run `hook` after every job that committed.
+    /// Report every pass this worker runs to `sink`.
+    ///
+    /// Mirrors [`on_committed`](Self::on_committed): set it once, before the work starts. The sink
+    /// is called on the worker's own thread with `index.lock` held, so it must not block — see
+    /// [`crate::index::progress`].
+    pub fn with_progress(&self, sink: crate::index::progress::Sink) {
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
     pub fn on_committed(&self, hook: CommitHook) {
         *self.on_commit.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
@@ -910,6 +931,10 @@ impl Worker {
             // there means an unbounded walk and belongs to the one-shot CLI face.
             Some(deadline),
             cancel,
+            self.progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref(),
         )
         .map(Done::Passed)
     }

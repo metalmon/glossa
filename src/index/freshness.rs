@@ -229,6 +229,25 @@ impl Freshness {
         self
     }
 
+    /// Report every pass to `sink` — `(done, total, phase)` as it runs.
+    ///
+    /// This is the service a host uses for the FIRST COLLECTION of a newly added folder, which is
+    /// where progress actually matters: somebody added a network share and is watching a label.
+    /// The phases carry different units by design — `Scanning` counts DIRECTORIES, the only measure
+    /// that exists before the walk, and `Indexing` counts DOCUMENTS, known once the scan produced
+    /// the delta. A pass that finds nothing changed reports no phase at all.
+    ///
+    /// Order-independent with [`with_worker`](Self::with_worker).
+    pub fn with_progress(mut self, sink: crate::index::progress::Sink) -> Self {
+        match Arc::get_mut(&mut self.freshener) {
+            Some(f) => f.set_progress(sink),
+            None => tracing::error!(
+                "with_progress was called after the service had already started; no progress will                  be reported. Build the service fully before running it."
+            ),
+        }
+        self
+    }
+
     /// Share an [`EventFlag`] with a filesystem watcher, so an edit pulls the next pass in.
     ///
     /// Without this the service still has a flag; nothing raises it, and the loop behaves exactly as

@@ -180,6 +180,9 @@ pub struct Freshener {
     /// worker then holds the lock for both, and an urgent refresh cancels the pass instead of
     /// spinning against it. `None` for the CLI and the eval harness, where nothing else contends.
     worker: Option<Arc<crate::index::worker::Worker>>,
+    /// Where a pass reports `(done, total, phase)`. Handed to the WORKER when there is one, since
+    /// that is where the pass then runs — see [`Freshener::freshen`].
+    progress: Option<crate::index::progress::Sink>,
 }
 
 impl Freshener {
@@ -193,6 +196,7 @@ impl Freshener {
             last_ms: AtomicU64::new(0),
             last_manifest_nanos: AtomicU64::new(0),
             worker: None,
+            progress: None,
         }
     }
 
@@ -203,6 +207,21 @@ impl Freshener {
     pub fn with_worker(mut self, worker: Arc<crate::index::worker::Worker>) -> Self {
         self.set_worker(worker);
         self
+    }
+
+    /// Report every pass to `sink`.
+    ///
+    /// Order-independent with [`with_worker`](Self::with_worker): the sink is handed to the worker
+    /// at submit time, not here, because WHERE the pass runs is what decides who must report it.
+    pub fn with_progress(mut self, sink: crate::index::progress::Sink) -> Self {
+        self.set_progress(sink);
+        self
+    }
+
+    /// [`with_progress`](Self::with_progress) against a borrow — same reason as
+    /// [`set_worker`](Self::set_worker).
+    pub fn set_progress(&mut self, sink: crate::index::progress::Sink) {
+        self.progress = Some(sink);
     }
 
     /// [`with_worker`](Self::with_worker) against a borrow instead of consuming `self`.
@@ -349,12 +368,20 @@ impl Freshener {
             // every pass reported cancelled while running, the statistics vanished, and
             // `index_warm` never warmed. The deadline bounds the wait for a PEER's lock; it is not
             // a bound on how long the work may take.
-            Some(w) => match w
-                .submit(
-                    crate::index::worker::Job::Pass,
-                    crate::index::worker::Priority::Scheduled,
-                )
-                .wait_for_completion()
+            Some(w) => match {
+                // The pass runs on the worker, so the worker is what must report it. Done here
+                // rather than in a builder so the two can be set in either order; it is a mutex
+                // write per pass, against a pass that walks a corpus.
+                if let Some(sink) = &self.progress {
+                    w.with_progress(sink.clone());
+                }
+                w
+            }
+            .submit(
+                crate::index::worker::Job::Pass,
+                crate::index::worker::Priority::Scheduled,
+            )
+            .wait_for_completion()
             {
                 crate::index::worker::Done::Passed(stats) => Outcome::Ran(stats),
                 crate::index::worker::Done::Contended => Outcome::Contended,
@@ -382,12 +409,13 @@ impl Freshener {
             None => {
                 let flag = self.cancel.clone();
                 let check = flag.map(|f| move || f.load(Ordering::Relaxed));
-                match crate::index::store::freshen_blocking_reporting_at(
+                match crate::index::store::freshen_blocking_reporting_at_with_progress(
                     &self.roots,
                     &self.state_base,
                     self.lock_timeout,
                     self.discovery_budget,
                     check.as_ref().map(|c| c as &(dyn Fn() -> bool + Sync)),
+                    self.progress.as_ref(),
                 ) {
                     Ok(crate::index::store::PassOutcome::Ran(stats)) => Outcome::Ran(stats),
                     // `Fresh` carries no statistics of its own and owes the caller nothing, so it

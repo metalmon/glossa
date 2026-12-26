@@ -4437,6 +4437,10 @@ fn scan_scoped_delta_at(
     removed: &[String],
     deadline: Option<std::time::Instant>,
     cancel: CancelCheck<'_>,
+    // Reported per DIRECTORY from the loop below, which is the unit this function actually walks
+    // and the one a host asked for: a pass over a network share spends its time here, and a tick
+    // per file would be thousands of messages down a request-response pipe for the same picture.
+    progress: Option<&crate::index::progress::Sink>,
 ) -> anyhow::Result<Delta> {
     if changed.is_empty() && added.is_empty() && removed.is_empty() {
         return scan_delta_at(roots, state_base, manifest);
@@ -4455,6 +4459,14 @@ fn scan_scoped_delta_at(
         String,
         Option<ignore::gitignore::Gitignore>,
     > = std::collections::HashMap::new();
+    let dirs_total = (changed.len() + added.len()) as u64;
+    crate::index::progress::report(
+        progress,
+        crate::index::progress::Progress::starting(
+            crate::index::progress::Phase::Scanning,
+            Some(dirs_total),
+        ),
+    );
     for key in changed.iter().chain(added.iter()) {
         // Cancellation UNWINDS; the deadline below BREAKS. The difference is not cosmetic: a break
         // leaves the unscanned dirs in `deadline_held_dirs`, which the pass then holds back and
@@ -4493,6 +4505,18 @@ fn scan_scoped_delta_at(
             &mut d,
         )?;
         scanned_keys.insert(key.as_str());
+        // `scanned_keys.len()` IS the count, and deliberately not a counter of its own: the loop
+        // `continue`s past keys it cannot resolve and `break`s when the deadline expires, so a
+        // counter incremented per iteration would report directories this pass never walked. The
+        // deadline check above already treats this length as the measure of progress.
+        crate::index::progress::report(
+            progress,
+            crate::index::progress::Progress {
+                phase: crate::index::progress::Phase::Scanning,
+                done: scanned_keys.len() as u64,
+                total: Some(dirs_total),
+            },
+        );
     }
     for k in changed.iter().chain(added.iter()) {
         if !scanned_keys.contains(k.as_str()) {
@@ -4764,6 +4788,44 @@ pub fn reindex_dirs_at_locked(
     changed: &[String],
     added: &[String],
     removed: &[String],
+    notes_touched: bool,
+    deadline: Option<std::time::Instant>,
+    max_retries: u32,
+    cancel: CancelCheck<'_>,
+) -> anyhow::Result<IndexStats> {
+    reindex_dirs_at_locked_with_progress(
+        roots,
+        state_base,
+        cur_map,
+        changed,
+        added,
+        removed,
+        notes_touched,
+        deadline,
+        max_retries,
+        cancel,
+        None,
+    )
+}
+
+/// [`reindex_dirs_at_locked`] reporting to `progress` as it runs.
+///
+/// A sibling rather than an eleventh parameter on a function that already has ten, and the one the
+/// freshness path takes. The units differ by phase and that is deliberate: [`Phase::Scanning`]
+/// counts DIRECTORIES, which is what the scoped walk actually iterates and where a pass over a
+/// network share spends its time; [`Phase::Indexing`] counts DOCUMENTS, because that is what the
+/// indexing loop iterates and the count is known once the scan has produced the delta. A host that
+/// finds the document ticks too frequent — one carrying them over a request-response pipe, say —
+/// coalesces them in its own sink, which is a line of arithmetic; reporting less than the pass knows
+/// would be the wrong default.
+#[allow(clippy::too_many_arguments)]
+pub fn reindex_dirs_at_locked_with_progress(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    cur_map: &BTreeMap<String, DirSig>,
+    changed: &[String],
+    added: &[String],
+    removed: &[String],
     _notes_touched: bool,
     // Task 10 (D1): `None` = kb index-equivalent, unbounded walk (no caller currently passes
     // `None` except the back-compat `reindex_dirs_locked` delegate and direct tests); `Some(_)` =
@@ -4775,6 +4837,7 @@ pub fn reindex_dirs_at_locked(
     // cost a slow network read already threatens the deadline with.
     max_retries: u32,
     cancel: CancelCheck<'_>,
+    progress: Option<&crate::index::progress::Sink>,
 ) -> anyhow::Result<IndexStats> {
     let idx = DocIndex::open_or_create_at(roots, state_base)?;
     let graph = crate::graph::store::GraphStore::open(state_base)?;
@@ -4793,7 +4856,7 @@ pub fn reindex_dirs_at_locked(
     // see `scan_scoped_delta_at`); the rest of this function mirrors `index_dir_at_locked`'s indexing
     // loop exactly regardless of which walk produced `delta`.
     let mut delta = scan_scoped_delta_at(
-        roots, state_base, &manifest, changed, added, removed, deadline, cancel,
+        roots, state_base, &manifest, changed, added, removed, deadline, cancel, progress,
     )?;
     let mut next = Manifest::default();
     next.files = std::mem::take(&mut delta.next.files);
@@ -4813,6 +4876,18 @@ pub fn reindex_dirs_at_locked(
         unsettled_extra.insert(key.clone());
     }
     let backoff = read_retry_backoff_ms();
+    // Documents, not directories: this loop is what iterates them, and the count exists only now,
+    // after the scan produced the delta. The scan phase counted DIRECTORIES, the only measure that
+    // exists before the walk — a file count would require entering every directory, which is the
+    // work the number was meant to describe.
+    crate::index::progress::report(
+        progress,
+        crate::index::progress::Progress::starting(
+            crate::index::progress::Phase::Indexing,
+            Some(delta.changed.len() as u64),
+        ),
+    );
+    let mut docs_done: u64 = 0;
     for doc_key_str in &delta.changed {
         // Per document, and strictly BEFORE `writer.commit()` below. After the commit the pass has
         // begun its write sequence (commit, manifest, dirsig) and must finish it: abandoning
@@ -4838,6 +4913,15 @@ pub fn reindex_dirs_at_locked(
         let Some(abs) = delta.abs_paths.get(doc_key_str) else {
             continue;
         };
+        docs_done += 1;
+        crate::index::progress::report(
+            progress,
+            crate::index::progress::Progress {
+                phase: crate::index::progress::Phase::Indexing,
+                done: docs_done,
+                total: Some(delta.changed.len() as u64),
+            },
+        );
         // Skip (don't abort the freshen on) a single corrupt/unreadable file — mirrors the
         // resilience of the `kb index` walk.
         let res = with_read_retry(max_retries, backoff, cancel, || {
@@ -5137,6 +5221,9 @@ pub(crate) fn freshen_pass_locked_at(
     cur: &BTreeMap<String, DirSig>,
     discovery_deadline: Option<std::time::Instant>,
     cancel: CancelCheck<'_>,
+    // A parameter rather than a sibling: `pub(crate)` with two call sites, so an extra argument is
+    // cheaper here than another function to keep in step.
+    progress: Option<&crate::index::progress::Sink>,
 ) -> anyhow::Result<IndexStats> {
     // Compute the dir-map diff against the last-indexed state and reindex only the changed/added/
     // removed corpus dirs (scoped, sublinear pass). On first run / migration `stored` is empty, so
@@ -5145,7 +5232,7 @@ pub(crate) fn freshen_pass_locked_at(
     let stored = read_dirsig(state_base).unwrap_or_default();
     let (changed, added, removed) = diff_corpus_dirs(&stored, cur);
     let notes_touched = notes_submap_changed(&stored, cur);
-    reindex_dirs_at_locked(
+    reindex_dirs_at_locked_with_progress(
         roots,
         state_base,
         cur,
@@ -5160,6 +5247,7 @@ pub(crate) fn freshen_pass_locked_at(
             Some(_) => read_retries().min(1),
         },
         cancel,
+        progress,
     )
 }
 
@@ -5190,6 +5278,25 @@ pub fn freshen_blocking_reporting_at(
     budget: DiscoveryBudget,
     cancel: CancelCheck<'_>,
 ) -> anyhow::Result<PassOutcome> {
+    freshen_blocking_reporting_at_with_progress(roots, state_base, timeout, budget, cancel, None)
+}
+
+/// [`freshen_blocking_reporting_at`] reporting to `progress` as it runs — the freshness path's
+/// entry point for a host that draws its own.
+///
+/// A sibling because the plain form has a dozen callers, almost all of them tests. Note what is NOT
+/// reported: a pass that finds the directory signature unchanged returns `Fresh` before any phase
+/// begins, and a pass that loses `index.lock` to a peer returns `Contended` the same way. Neither
+/// emits a tick, deliberately — the alternative is a UI that shows work starting every time nothing
+/// was owed.
+pub fn freshen_blocking_reporting_at_with_progress(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    timeout: std::time::Duration,
+    budget: DiscoveryBudget,
+    cancel: CancelCheck<'_>,
+    progress: Option<&crate::index::progress::Sink>,
+) -> anyhow::Result<PassOutcome> {
     // The FIRST map, and the only one inside a freshen pass. It runs before the lock is taken, so
     // a cancellation here costs nothing but the walk itself.
     let cur = dir_mtime_map_at_cancellable(roots, state_base, cancel)?;
@@ -5211,7 +5318,7 @@ pub fn freshen_blocking_reporting_at(
     let lock_deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(_guard) = crate::index::lock::try_index_lock(state_base) {
-            return freshen_pass_locked_at(roots, state_base, &cur, deadline, cancel)
+            return freshen_pass_locked_at(roots, state_base, &cur, deadline, cancel, progress)
                 .map(PassOutcome::Ran);
         }
         // Another process is indexing. If it already reached our observed state, we are fresh.
@@ -10574,6 +10681,7 @@ mod tests {
             &["c:".to_string()],
             &[],
             &[],
+            None,
             None,
             None,
         )

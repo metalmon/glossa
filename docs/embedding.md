@@ -142,6 +142,18 @@ let svc = Freshness::new(roots.clone(), state_base).with_worker(worker.clone());
 
 Without it the loop takes `index.lock` directly, and a read waiting on a stale document becomes a second contender for that lock in the same process — the loop and the reader fighting each other rather than cooperating. With it, both go through one worker, which holds the lock for both and lets an urgent read cancel a background pass instead of spinning against it. Omit it only where nothing else touches the index.
 
+**The service reports its progress too, and that is where progress actually matters** — the first collection of a newly added folder, where somebody added a network share and is watching a label:
+
+```rust
+let svc = Freshness::new(roots.clone(), state_base)
+    .with_worker(worker.clone())
+    .with_progress(sink.clone());
+```
+
+The phases carry different units here, deliberately. `Scanning` counts **directories**: that is what the differential walk iterates, and it is the only denominator that exists before the walk — a file count would require entering every directory, which is the work the number was meant to describe. `Indexing` then counts **documents**, known once the scan has produced the delta. A pass that finds the directory signature unchanged reports no phase at all, and neither does one that loses the index lock to a peer: a UI that showed work starting every time nothing was owed would be worse than one that showed nothing.
+
+One consequence worth planning for: a single directory holding five thousand files is one scan tick, so the scan phase can jump and then sit still. The indexing phase that follows is per document and smooth. If per-document ticks are more than your sink wants, coalesce in the sink — it is a line of arithmetic, and reporting less than the pass knows would be the wrong default here.
+
 `run` is BLOCKING on purpose: the library half has no async runtime, and imposing one on a host would be a worse API than asking for a thread. A host that already owns a loop calls `svc.pass()` instead — one pass, returns its outcome — and interleaves its own work.
 
 **The pass costs a busy core for its duration**, so the service spends a bounded share of wall time: 2 % by default, from which the interval between passes is derived. `with_duty_pct(n)` changes it. An embedder who found our pass intrusive moved it to a low-priority process; the duty share is the knob that exists so that is not necessary.
