@@ -19,15 +19,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the next freshness pass in instead of waiting out the interval — measured at 1.3 s against roughly
   50 s on a small corpus. The feature is off by default for a host that builds glossa itself, and
   **on in every Linux and Windows release artifact**; the macOS rows are built without it, because
-  the filesystem classifier has no macOS arm and would report a plainly local disk as unrecognised. Network roots are never watched: notifications are not
-  delivered reliably over SMB or NFS, and partial delivery is worse than none because it looks like
-  it works. The startup log names every root, its filesystem kind, and why it is not watched when it
+  the filesystem classifier has no macOS arm and would report a plainly local disk as
+  unrecognised. Network roots are never watched: notifications are not delivered reliably over SMB
+  or NFS, and partial delivery is worse than none because it looks like it works. The startup log names every root, its filesystem kind, and why it is not watched when it
   is not. An event never runs a pass directly; it moves the next one earlier and never inside a
   floor that bounds the duty at 25 % however fast the edits come. Measured: 30 edits in 61 seconds
   produced 13 passes, not 30.
 
-- **An indexing pass reports its progress.** `index_dir_with_progress` / `index_dir_at_with_progress`
-  take a sink and report `(done, total, phase)` as they run — the one thing a host embedding the
+- **An indexing pass reports its progress.** `index_dir_with_progress` and
+  `index_dir_at_with_progress` take a sink and report `(done, total, phase)` as they run — the one thing a host embedding the
   library asked for that it could not get: the plain calls return a single `IndexStats` after the
   pass is over, so a UI could show a spinner and nothing else. Phases are `Scanning`, `Indexing`,
   `Links`, `Notes`, `Committing`; `total` is `Option` because the walk is what discovers how many
