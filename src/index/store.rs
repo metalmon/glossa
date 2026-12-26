@@ -3095,9 +3095,24 @@ pub fn index_file_into(
     //    replayed over `chunks` instead of running inside the extract callback.
     writer.delete_term(tantivy::Term::from_field_text(idx.fields.path, doc_key));
     let mut file_links: Vec<String> = Vec::new();
-    // Index/graph write errors are intentionally not propagated here: one bad chunk must not
-    // abort the whole run (matches the prior per-file behavior). The file is still recorded
-    // in the manifest; a failed write is corrected on the next `reindex`.
+    // Index/graph write errors are intentionally not propagated here: one bad chunk must not abort
+    // the whole run (matches the prior per-file behavior). The file is still recorded in the
+    // manifest.
+    //
+    // That last part used to be followed by "a failed write is corrected on the next `reindex`",
+    // which is FALSE for an incremental pass and was the whole comfort of this decision. The file
+    // goes into the manifest with its current signature, so the next pass compares signatures,
+    // finds it unchanged, and never re-extracts it. Only `--force` or an edit to the file itself
+    // corrects it — meaning a dropped write leaves the manifest claiming content the index does not
+    // have, exactly the mismatch the forced-rebuild ordering above exists to prevent.
+    //
+    // It also mis-sizes the failure it tolerates. `add_document` returns `Err` when the writer's
+    // thread is GONE, not when one document is unpalatable — so on a full disk this is not "one bad
+    // chunk" but every remaining chunk of every remaining file, each extracted over the network
+    // first and discarded after, with the error surfacing only at commit. Distinguishing a dead
+    // writer from a rejected document, and stopping the pass in the first case without recording
+    // those files, is an open decision rather than something to change in passing: it alters what a
+    // partially-failed pass records, which is the contract the transient-failure branch below owns.
     for (i, c) in chunks.iter().enumerate() {
         let ord = (i + 1) as u64;
         let _ = writer.add_document(doc!(
