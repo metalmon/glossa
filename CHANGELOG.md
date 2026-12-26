@@ -8,94 +8,98 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **The background freshness pass now sees an in-place edit.** A directory's stored signature used
-  to be its own mtime, and rewriting a file's contents moves no directory entry — so the pass
-  answered "fresh" to such an edit forever, and only reading that document or `kb index --force`
-  closed the gap. The signature now also folds the directory's files, carrying exactly the fields
-  the delta compares, so a pass alone makes the new text searchable. Measured on a Linux tree of
-  76,743 entries: 215 ms against 70 ms for the directory-only walk, which is the cost of the change.
+- **The background freshness pass now sees an in-place edit.** A directory's stored signature
+  used to be its own mtime, and rewriting a file's contents moves no directory entry — so the
+  pass answered "fresh" to such an edit forever, and only reading that document or `kb index
+  --force` closed the gap. The signature now also folds the directory's files, carrying exactly
+  the fields the delta compares, so a pass alone makes the new text searchable. Measured on a
+  Linux tree of 76,743 entries: 215 ms against 70 ms for the directory-only walk, which is the
+  cost of the change.
 
-- **A filesystem watcher, behind the new `watch` cargo feature.** An edit under a LOCAL root pulls
-  the next freshness pass in instead of waiting out the interval — measured at 1.3 s against roughly
-  50 s on a small corpus. The feature is off by default for a host that builds glossa itself, and
-  **on in every Linux and Windows release artifact**; the macOS rows are built without it, because
-  the filesystem classifier has no macOS arm and would report a plainly local disk as
-  unrecognised. Network roots are never watched: notifications are not delivered reliably over SMB
-  or NFS, and partial delivery is worse than none because it looks like it works. The startup log names every root, its filesystem kind, and why it is not watched when it
-  is not. An event never runs a pass directly; it moves the next one earlier and never inside a
-  floor that bounds the duty at 25 % however fast the edits come. Measured: 30 edits in 61 seconds
-  produced 13 passes, not 30.
+- **A filesystem watcher, behind the new `watch` cargo feature.** An edit under a LOCAL root
+  pulls the next freshness pass in instead of waiting out the interval — measured at 1.3 s
+  against roughly 50 s on a small corpus. The feature is off by default for a host that builds
+  glossa itself, and **on in every Linux and Windows release artifact**; the macOS rows are
+  built without it, because the filesystem classifier has no macOS arm and would report a
+  plainly local disk as unrecognised. Network roots are never watched: notifications are not
+  delivered reliably over SMB or NFS, and partial delivery is worse than none because it looks
+  like it works. The startup log names every root, its filesystem kind, and why it is not
+  watched when it is not. An event never runs a pass directly; it moves the next one earlier and
+  never inside a floor that bounds the duty at 25 % however fast the edits come. Measured: 30
+  edits in 61 seconds produced 13 passes, not 30.
 
 - **An indexing pass reports its progress.** `index_dir_with_progress` and
-  `index_dir_at_with_progress` take a sink and report `(done, total, phase)` as they run — the one thing a host embedding the
-  library asked for that it could not get: the plain calls return a single `IndexStats` after the
-  pass is over, so a UI could show a spinner and nothing else. Phases are `Scanning`, `Indexing`,
-  `Links`, `Notes`, `Committing`; `total` is `Option` because the walk is what discovers how many
-  files there are, and a `0`-means-unknown sentinel renders as "0/0". Attaching a sink silences the
-  pass's own per-file stderr, since the caller is now drawing. **`kb index` grew a progress bar** as
-  the first consumer of exactly that stream — no privileged path into the library.
+  `index_dir_at_with_progress` take a sink and report `(done, total, phase)` as they run — the
+  one thing a host embedding the library asked for that it could not get: the plain calls return
+  a single `IndexStats` after the pass is over, so a UI could show a spinner and nothing else.
+  Phases are `Scanning`, `Indexing`, `Links`, `Notes`, `Committing`; `total` is `Option` because
+  the walk is what discovers how many files there are, and a `0`-means-unknown sentinel renders
+  as "0/0". Attaching a sink silences the pass's own per-file stderr, since the caller is now
+  drawing. **`kb index` grew a progress bar** as the first consumer of exactly that stream — no
+  privileged path into the library.
 
-- **An off switch for the watcher: `kb mcp --no-watch`, `GLOSSA_NO_WATCH`,
-  `[retrieval].watch = false`.** Shipping the feature in the release artifacts removed the only way
-  to turn the watcher off, and a customer running a signed offline binary cannot rebuild. It is not
-  a performance knob — idle, the watcher costs nothing per second, and on Windows it is one handle
-  per root at any corpus size. It is for Linux, where inotify takes one watch per directory out of a
-  budget the whole user shares. A suppressed watcher says so on startup rather than going quiet.
+- **An off switch for the watcher: `kb mcp --no-watch`, `GLOSSA_NO_WATCH`, `[retrieval].watch =
+  false`.** Shipping the feature in the release artifacts removed the only way to turn the
+  watcher off, and a customer running a signed offline binary cannot rebuild. It is not a
+  performance knob — idle, the watcher costs nothing per second, and on Windows it is one handle
+  per root at any corpus size. It is for Linux, where inotify takes one watch per directory out
+  of a budget the whole user shares. A suppressed watcher says so on startup rather than going
+  quiet.
 
-- **`[retrieval].freshen_duty_pct` / `GLOSSA_FRESHEN_DUTY_PCT`** — the share of wall time freshness
-  passes may occupy, from which the interval between them is derived. **The default is unchanged at
-  2 %.** The knob exists for the one deployment a watcher can never serve: a corpus whose roots are
-  all network shares, where the scan period is the only lever.
+- **`[retrieval].freshen_duty_pct` / `GLOSSA_FRESHEN_DUTY_PCT`** — the share of wall time
+  freshness passes may occupy, from which the interval between them is derived. **The default is
+  unchanged at 2 %.** The knob exists for the one deployment a watcher can never serve: a corpus
+  whose roots are all network shares, where the scan period is the only lever.
 
 - **One indexing worker with two priorities.** A read that needs a document refreshed submits an
-  urgent job; the background pass submits a normal one. Both go through the same worker and the same
-  index lock.
+  urgent job; the background pass submits a normal one. Both go through the same worker and the
+  same index lock.
 
-- **`docs/embedding.md`** — how to depend on the crate instead of launching the server: what a host
-  gets, what it must do itself, and the arguments that are easy to pass wrong. `lib.rs` gained a
-  crate-level doc, which it had never had.
+- **`docs/embedding.md`** — how to depend on the crate instead of launching the server: what a
+  host gets, what it must do itself, and the arguments that are easy to pass wrong. `lib.rs`
+  gained a crate-level doc, which it had never had.
 
 ### Changed
 
 - **An unrecognised filesystem is now `Unknown`, not `Local`.** `kind_from_magic`'s fallthrough
-  answered "local disk" for everything absent from its table — 9p, GlusterFS, Lustre, AFS, BeeGFS
-  among them. That was harmless for the state-directory warning, which treats both alike, and unsafe
-  for the per-root watchability decision built on top of it. Both arms are whitelists now; 9p moved
-  to the network side, which also means a state directory on 9p finally draws the warning it always
-  should have.
+  answered "local disk" for everything absent from its table — 9p, GlusterFS, Lustre, AFS,
+  BeeGFS among them. That was harmless for the state-directory warning, which treats both alike,
+  and unsafe for the per-root watchability decision built on top of it. Both arms are whitelists
+  now; 9p moved to the network side, which also means a state directory on 9p finally draws the
+  warning it always should have.
 
-- **The corpus walk states that it does not follow symlinks.** The behaviour is unchanged — it was
-  `ignore`'s default — but three things now depend on it, including a watcher that must watch
-  exactly what the walk visits, and matching one unwritten default against another is matching
-  against nothing.
+- **The corpus walk states that it does not follow symlinks.** The behaviour is unchanged — it
+  was `ignore`'s default — but three things now depend on it, including a watcher that must
+  watch exactly what the walk visits, and matching one unwritten default against another is
+  matching against nothing.
 
 - **`kbi --cache-dir` no longer defaults into the shared temp directory.** It was
   `<temp>/glossa-inference-cache`, a predictable path under a world-writable directory that any
   other user on the host can pre-create as a symlink or pre-seed — and what lands there is model
   weights, which this process loads and executes. The default is now a per-user location
-  (`$XDG_CACHE_HOME/glossa`, `%LOCALAPPDATA%\glossa`, or `$HOME/.cache/glossa`), and when none of
-  those can be determined `kbi` refuses to start rather than pick a shared path. Deployments that
-  relied on the old default will download once into the new one; pass `--cache-dir` to put the
-  models where they belong on that machine. A server pointed at explicit `--nli-model-dir` /
+  (`$XDG_CACHE_HOME/glossa`, `%LOCALAPPDATA%\glossa`, or `$HOME/.cache/glossa`), and when none
+  of those can be determined `kbi` refuses to start rather than pick a shared path. Deployments
+  that relied on the old default will download once into the new one; pass `--cache-dir` to put
+  the models where they belong on that machine. A server pointed at explicit `--nli-model-dir` /
   `--rerank-model-dir` resolves no cache dir at all and is unaffected.
 
 - **The interval between passes is derived in one place.** The server's loop and the library's
-  freshness service each carried their own copy of the arithmetic, each with its own duty constant
-  and its own tests. The loops stay two by design — the server sequences `generalize` after each
-  pass on a faster clock of its own — but two copies of arithmetic that must agree will drift, and
-  nothing would notice.
+  freshness service each carried their own copy of the arithmetic, each with its own duty
+  constant and its own tests. The loops stay two by design — the server sequences `generalize`
+  after each pass on a faster clock of its own — but two copies of arithmetic that must agree
+  will drift, and nothing would notice.
 
 ### Fixed
 
-- **A forced rebuild that dies partway through no longer leaves a corpus that reports itself fresh
-  and answers nothing.** `--force` emptied the manifest in memory and deleted the index directory,
-  recording nothing about having begun — so a pass that failed after the wipe left the OLD full
-  manifest beside an empty index, and the next pass matched every signature against it, found
-  nothing changed and reported `added: 0`, for ever, with no error anywhere. The documents were
-  never deleted; they were unreachable, and nothing said so. The emptied manifest is now persisted
-  BEFORE the wipe, so a failure on either side of it ends somewhere correct. A schema migration
-  never had this hole, which is what made it easy to miss: it leaves its trace in the manifest of a
-  SUCCESSFUL pass and re-migrates after a failure.
+- **A forced rebuild that dies partway through no longer leaves a corpus that reports itself
+  fresh and answers nothing.** `--force` emptied the manifest in memory and deleted the index
+  directory, recording nothing about having begun — so a pass that failed after the wipe left
+  the OLD full manifest beside an empty index, and the next pass matched every signature against
+  it, found nothing changed and reported `added: 0`, for ever, with no error anywhere. The
+  documents were never deleted; they were unreachable, and nothing said so. The emptied manifest
+  is now persisted BEFORE the wipe, so a failure on either side of it ends somewhere correct. A
+  schema migration never had this hole, which is what made it easy to miss: it leaves its trace
+  in the manifest of a SUCCESSFUL pass and re-migrates after a failure.
 
 - **A log line no longer tears the progress bar.** `tracing` writes to stderr through its own
   writer, so an `info!` fired during a pass landed on top of a live bar. The subscriber's writer
@@ -104,35 +108,35 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A bare `RUST_LOG` no longer un-quiets the libraries.** The composition that keeps
   `tantivy=warn,pdf_oxide=error` in place was implemented for `[logging].level` and not for the
-  environment variable, which went through `try_from_default_env` and replaced the whole directive
-  set: `RUST_LOG=info` printed 28 pdf_oxide lines over a single PDF. A value naming targets
-  (containing `=`) is still taken verbatim.
+  environment variable, which went through `try_from_default_env` and replaced the whole
+  directive set: `RUST_LOG=info` printed 28 pdf_oxide lines over a single PDF. A value naming
+  targets (containing `=`) is still taken verbatim.
 
-- **`fd` and `glob` no longer decompress every chunk's text to answer about names and counts.** Both
-  walked the whole index fetching each chunk's complete stored record, body included, for two
-  fields. They now answer from the `path` and `file_type` term dictionaries, counting live postings
-  per segment rather than `doc_freq`, which still includes what a reindex deleted until the segments
-  merge.
+- **`fd` and `glob` no longer decompress every chunk's text to answer about names and counts.**
+  Both walked the whole index fetching each chunk's complete stored record, body included, for
+  two fields. They now answer from the `path` and `file_type` term dictionaries, counting live
+  postings per segment rather than `doc_freq`, which still includes what a reindex deleted until
+  the segments merge.
 
-- **A peer process's commit now reaches our served reader.** A long-lived reader did not see another
-  process's indexing until it reloaded.
+- **A peer process's commit now reaches our served reader.** A long-lived reader did not see
+  another process's indexing until it reloaded.
 
-- **A corpus first indexed by a freshen pass is no longer recorded at a schema version it was never
-  written at**, which left it stale forever.
+- **A corpus first indexed by a freshen pass is no longer recorded at a schema version it was
+  never written at**, which left it stale forever.
 
-- **A failed directory-map read no longer wipes the directory signature.** One transient I/O error
-  used to settle as "no directories exist", costing a full re-walk and re-extraction of the whole
-  corpus on the next pass — on the measured 62,313-directory tree, everything, from nothing anyone
-  could see.
+- **A failed directory-map read no longer wipes the directory signature.** One transient I/O
+  error used to settle as "no directories exist", costing a full re-walk and re-extraction of
+  the whole corpus on the next pass — on the measured 62,313-directory tree, everything, from
+  nothing anyone could see.
 
-- **A transient `stat` failure no longer settles the directory it failed in**, which made the file
-  invisible to search until something else in that directory changed.
+- **A transient `stat` failure no longer settles the directory it failed in**, which made the
+  file invisible to search until something else in that directory changed.
 
-- **A cancellation cuts the read-retry backoff** instead of being waited out, so shutdown does not
-  hold for the retry schedule.
+- **A cancellation cuts the read-retry backoff** instead of being waited out, so shutdown does
+  not hold for the retry schedule.
 
-- **The docx content-control warning is retired**, false since rdocx 0.18 and measured before and
-  after.
+- **The docx content-control warning is retired**, false since rdocx 0.18 and measured before
+  and after.
 
 - **An empty vocabulary says so** instead of reporting every term as unknown.
 
