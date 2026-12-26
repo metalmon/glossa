@@ -160,6 +160,44 @@ A host decides for itself whether to call `start` at all, so it needs no switch 
 
 **On Windows that covers both spellings of a share, including the one that does not look like one.** A UNC path (`\server\share\corpus`, verbatim or not) is a share by inspection, no syscall. A drive letter goes to `GetDriveTypeW`: a **mapped network drive** (`Z:` pointing at that same share) answers `DRIVE_REMOTE` and is classified `Network` exactly like the UNC form — which is the case worth knowing, because it is the one a host would otherwise assume is local. `DRIVE_FIXED` and `DRIVE_RAMDISK` are local; removable, CD-ROM and unknown drive types come back `Unknown`, which is also not watched. On Linux the same decision comes from the `statfs` magic. Every root's verdict, and the reason when it is not watched, is in the per-root report `start` returns — log it once at startup rather than deriving it yourself. Those roots keep the scheduled pass, which converges on its own — that is the division the whole design rests on: **correctness is the pass's job; the watcher buys latency.**
 
+### Noticing that the index must be rebuilt
+
+A release that changes EXTRACTION — how a PDF's headings are read, how a docx is walked — bumps
+`INDEX_SCHEMA_VERSION`, and the stored text of every already-indexed document is then written by an
+older extractor than the one you are running. The migration lives in `index_dir_at*` only. The
+freshness pass deliberately refuses to migrate, so a host that keeps a corpus current through
+`Freshness` alone upgrades the library and **keeps serving the old bodies, indefinitely, with no
+error anywhere**.
+
+Ask before you serve:
+
+```rust
+use glossa::index::{manifest::Manifest, store::index_is_stale};
+
+if index_is_stale(&Manifest::load(state_base)) {
+    // One full pass, on a thread of your own: this re-extracts the whole corpus.
+    store::index_dir_at_with_progress(roots, state_base, /* force */ false, &sink)?;
+}
+```
+
+**Key it on the manifest, not on your own version string.** `index_is_stale` compares the corpus's
+recorded schema against the one this build carries, so it is right whichever way the new library
+arrived — your installer, a package manager, somebody replacing a binary by hand. A host doing this
+at startup is the "administrator runs `kb index`" step that the server deployment leaves to a person.
+
+`!files.is_empty()` is part of the answer, not an oversight: a corpus nobody has indexed yet reports
+a default manifest whose version is below the current one, and without that clause every new corpus
+would claim to need a rebuild.
+
+**One failure mode to render rather than log.** The rebuild REFUSES while any corpus root is
+unreachable — a rebuild starts from an empty manifest, so a root that cannot be read right now would
+have its documents dropped with nothing left to compare against. On a corpus of network shares with
+one share down, that means: schema behind, rebuild attempted, rebuild refused, old bodies still
+served. The refusal is an `Err` whose message names the roots; `glossa::root::unreadable_roots` is
+what it is built from and you can call it yourself to say which folder, to a person, before you
+start. Nobody connects "that folder is offline" to "the whole corpus will not be re-extracted" on
+their own.
+
 ## What the library does not give you
 
 - **The MCP tool surface.** `search`, `read`, `fd`, `grep`, `glob`, `note` as *tools* — their schemas, dispatch and error contract — live behind `server`. The functions underneath are public; the protocol layer is not yours unless you take `server`.
