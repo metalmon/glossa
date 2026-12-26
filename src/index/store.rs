@@ -1412,6 +1412,37 @@ pub(crate) fn strip_section_anchor(input: &str) -> String {
     }
 }
 
+/// Make sure a type whitelist governs this pass, writing the default one if nothing does yet.
+///
+/// The walk has always honoured `.ignore`; nothing created it except `kb index`. So a host that
+/// embeds the library and never runs the CLI indexed **every file type as text** — an installer, a
+/// disk image, a database file, read as a document — with no error and no way to notice but the
+/// results. One embedder carried this invariant in two places of their own code, because there was
+/// no other home for it; that is the report this fixes, not a convenience they asked for.
+///
+/// Called from both locked passes rather than from `DocIndex::open_or_create_at`, which would be
+/// the single chokepoint but is also what a READER opens: seeding writes a file into the state
+/// directory, and a reader process must not write there. Both passes already hold `index.lock`,
+/// which is where a write belongs.
+///
+/// Costs two `exists()` per root, paid only by a pass that is already going to walk and extract —
+/// the "nothing changed" path returns before either pass is entered.
+fn ensure_type_whitelist(roots: &[crate::root::Root], state_base: &Path) {
+    for r in roots {
+        if let Some(p) = crate::default_ignore::seed_if_absent(&r.path, state_base) {
+            // Said once, at the level a host's log keeps: it changes which files the corpus
+            // contains, and an operator who never asked for a whitelist should learn it exists.
+            tracing::info!(
+                path = %p.display(),
+                "wrote the default type whitelist beside the index; edit it to tune what is indexed"
+            );
+            // `.glossa/` is per state base, so one file governs every root — the first write is
+            // the only one, and the rest of the loop would no-op anyway.
+            return;
+        }
+    }
+}
+
 /// Why a full rebuild refused to run: these corpus roots could not be read.
 ///
 /// Carried as a typed CAUSE under the same `anyhow::Error` the refusal has always been — not as a
@@ -3432,6 +3463,8 @@ pub fn index_dir_at_locked_with_progress(
     progress: Option<&crate::index::progress::Sink>,
 ) -> anyhow::Result<IndexStats> {
     use crate::index::progress::{report, Phase, Progress};
+    // Before anything walks: the walk honours a whitelist it does not create.
+    ensure_type_whitelist(roots, state_base);
     // force = true rebuilds the DOCUMENT-DERIVED layer from scratch: clear the tantivy index and
     // the auto-* graph (structural + lexical) so stale entries (deleted files, or docs previously
     // indexed under a different path form) cannot linger. The agent/curated reasoning graph in
@@ -4839,6 +4872,9 @@ pub fn reindex_dirs_at_locked_with_progress(
     cancel: CancelCheck<'_>,
     progress: Option<&crate::index::progress::Sink>,
 ) -> anyhow::Result<IndexStats> {
+    // Same invariant as the full pass: the walk honours a whitelist it does not create, and a
+    // host that never runs `kb index` would otherwise have none at all.
+    ensure_type_whitelist(roots, state_base);
     let idx = DocIndex::open_or_create_at(roots, state_base)?;
     let graph = crate::graph::store::GraphStore::open(state_base)?;
     let mut writer = with_writer_retry(|| idx.index.writer(50_000_000))?;
@@ -5514,6 +5550,35 @@ beta
         assert!(err
             .to_string()
             .starts_with("refusing a full rebuild while 2 of 5"));
+    }
+
+    /// The walk honours a type whitelist it does not create, and until now only `kb index` created
+    /// one — so a host embedding the library and never running the CLI indexed every file type as
+    /// text. This pins that a LIBRARY pass seeds it, since that host has no other way in.
+    #[test]
+    fn a_library_pass_seeds_the_type_whitelist_the_walk_depends_on() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.md"),
+            "# A
+
+alpha
+",
+        )
+        .unwrap();
+        let whitelist = dir
+            .path()
+            .join(".glossa")
+            .join(crate::walk::STATE_IGNORE_NAME);
+        assert!(!whitelist.exists(), "nothing has seeded it yet");
+
+        // `index_dir` is the library entry point; no CLI anywhere in this call.
+        index_dir(dir.path(), false).unwrap();
+
+        assert!(
+            whitelist.exists(),
+            "a pass through the library left the corpus with no whitelist, so every file type              reads as text — the defect an embedder reported after their installer was indexed              as a document"
+        );
     }
 
     /// One root over `dir`, the shape `index_one_file_locked` builds inline (`store.rs:3073`).
