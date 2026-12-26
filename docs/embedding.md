@@ -133,6 +133,15 @@ let svc = Freshness::new(roots.clone(), state_base);
 std::thread::spawn(move || svc.run(&stop_flag));
 ```
 
+**If this process also SERVES reads, hand the service your worker:**
+
+```rust
+let worker = Arc::new(Worker::spawn(roots.clone(), state_base.clone()));
+let svc = Freshness::new(roots.clone(), state_base).with_worker(worker.clone());
+```
+
+Without it the loop takes `index.lock` directly, and a read waiting on a stale document becomes a second contender for that lock in the same process — the loop and the reader fighting each other rather than cooperating. With it, both go through one worker, which holds the lock for both and lets an urgent read cancel a background pass instead of spinning against it. Omit it only where nothing else touches the index.
+
 `run` is BLOCKING on purpose: the library half has no async runtime, and imposing one on a host would be a worse API than asking for a thread. A host that already owns a loop calls `svc.pass()` instead — one pass, returns its outcome — and interleaves its own work.
 
 **The pass costs a busy core for its duration**, so the service spends a bounded share of wall time: 2 % by default, from which the interval between passes is derived. `with_duty_pct(n)` changes it. An embedder who found our pass intrusive moved it to a low-priority process; the duty share is the knob that exists so that is not necessary.

@@ -201,8 +201,19 @@ impl Freshener {
     /// The server sets this. Without it a background pass and a waiting search are two lock-takers
     /// in one process, and the search loses — the failure the worker exists to remove.
     pub fn with_worker(mut self, worker: Arc<crate::index::worker::Worker>) -> Self {
-        self.worker = Some(worker);
+        self.set_worker(worker);
         self
+    }
+
+    /// [`with_worker`](Self::with_worker) against a borrow instead of consuming `self`.
+    ///
+    /// It exists because [`crate::index::freshness::Freshness`] holds its `Freshener` behind an
+    /// `Arc` and so cannot call a consuming builder on it. Without this, the one thing a host
+    /// needed in order to use that service — handing it the worker, so the service's loop and a
+    /// waiting read are not two contenders for one lock in one process — was unreachable, and an
+    /// embedder reimplemented the service rather than accept the contention.
+    pub fn set_worker(&mut self, worker: Arc<crate::index::worker::Worker>) {
+        self.worker = Some(worker);
     }
 
     /// Did the committed state advance since this instance last looked? Records the new value

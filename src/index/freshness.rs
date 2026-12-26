@@ -201,6 +201,34 @@ impl Freshness {
         self
     }
 
+    /// Run every pass through `worker` instead of taking `index.lock` here.
+    ///
+    /// **Supply it whenever this process also SERVES reads.** Without it the loop takes the lock
+    /// directly, so the loop and a read waiting on a document become two contenders for one lock
+    /// inside one process — the case `Freshener`'s own documentation warns about, and the only
+    /// reason this service was unusable to a host that serves and refreshes in the same process.
+    /// An embedder hit exactly that, found no way to pass a worker in, and reimplemented the loop
+    /// around `interval_for` rather than accept the contention; this method is the hole they fell
+    /// into.
+    ///
+    /// Omit it for a process that only refreshes — a worker buys nothing where nothing competes.
+    ///
+    /// Call it before [`with_reader`](Self::with_reader), which consumes `self`.
+    pub fn with_worker(mut self, worker: Arc<crate::index::worker::Worker>) -> Self {
+        match Arc::get_mut(&mut self.freshener) {
+            Some(f) => f.set_worker(worker),
+            // Unreachable from a builder chain: `new` makes the only `Arc`, and nothing clones it
+            // before `run`/`pass`. Reachable only by calling this AFTER the service started, where
+            // it cannot take effect — the loop already holds its own clone. Say so loudly rather
+            // than drop the worker and leave the caller believing the contention is gone, which is
+            // precisely the belief this method exists to make true.
+            None => tracing::error!(
+                "with_worker was called after the service had already started; the worker was NOT                  applied and the loop will keep taking `index.lock` directly. Build the service                  fully before running it."
+            ),
+        }
+        self
+    }
+
     /// Share an [`EventFlag`] with a filesystem watcher, so an edit pulls the next pass in.
     ///
     /// Without this the service still has a flag; nothing raises it, and the loop behaves exactly as
