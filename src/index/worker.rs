@@ -537,15 +537,33 @@ impl Worker {
 
     /// Stop the worker: pending waiters are failed with `Cancelled` rather than hung.
     ///
-    /// A RUNNING job is left to finish. Aborting it mid-way would need a cancel checkpoint the batch
-    /// primitives do not have, and abandoning a batch between its commit and its manifest save would
-    /// record documents as indexed that are not.
+    /// A running PASS is cancelled; a running BATCH is left to finish. The difference is the one
+    /// this comment used to give as the reason for cancelling nothing: aborting a batch mid-way
+    /// would need a cancel checkpoint the batch primitives do not have, and abandoning one between
+    /// its commit and its manifest save would record documents as indexed that are not. A pass has
+    /// those checkpoints — `cancelled(cancel)` in the map walk, the scoped scan and the indexing
+    /// loop — and unwinds having written nothing, which is why urgent preemption already cancels it.
+    ///
+    /// So the flag is simply raised here, and the split falls out of who reads it: the pass's
+    /// checkpoints do, and `Rebuild`/`Documents`/`Notes` do not (`index_dir_at_locked` takes no
+    /// cancel at all). Nothing needed to distinguish them by label. Raising it after a pass has
+    /// committed is harmless by the same "point of no return" rule preemption relies on — every
+    /// checkpoint precedes the commit, so a late flag is ignored and the write sequence finishes.
+    ///
+    /// Asked for by a host that rebuilds the service when its set of folders changes: that means
+    /// stop-and-join, and waiting out a pass it is about to discard anyway froze the settings it
+    /// was in the middle of applying.
     pub fn stop(&self) {
         let Some(shared) = self.shared.as_ref() else {
             return;
         };
         let mut q = shared.q.lock().unwrap_or_else(|e| e.into_inner());
         q.stopping = true;
+        // Before the queue is drained and before `notify_all`: a pass checking its next checkpoint
+        // must see this, and nothing here can make it miss the flag once it is set.
+        shared
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let pending: Vec<Pending> = q.urgent.drain(..).collect();
         let pending: Vec<Pending> = pending.into_iter().chain(q.scheduled.drain(..)).collect();
         for p in pending {
@@ -1162,6 +1180,34 @@ mod tests {
             "the thread survived and ran the next job"
         );
         assert!(searchable(dir.path(), "delta", "a.md"));
+    }
+
+    /// `stop` raises the cancel flag, which is what makes a RUNNING pass unwind instead of being
+    /// waited out. A host rebuilds the service when its folder set changes, so stop-and-join sat
+    /// through a pass it was about to discard.
+    ///
+    /// What is pinned is the flag, not a timing: the split between "pass cancels" and "batch
+    /// finishes" falls out of who READS it — the pass's checkpoints do, and `index_dir_at_locked`
+    /// takes no cancel at all — so a test that asserted the flag's effect on a batch would be
+    /// asserting the absence of a parameter.
+    #[test]
+    fn stop_raises_the_cancel_flag_a_running_pass_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+        let shared = w.shared.as_ref().expect("spawned worker").clone();
+
+        assert!(
+            !shared.cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "a fresh worker is not cancelling"
+        );
+
+        w.stop();
+
+        assert!(
+            shared.cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "stop must raise the flag the pass's `cancelled(cancel)` checkpoints read, or a              shutdown waits out a pass whose work is about to be thrown away"
+        );
     }
 
     #[test]
