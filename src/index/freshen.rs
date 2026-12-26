@@ -378,7 +378,11 @@ impl Freshener {
                 w
             }
             .submit(
-                crate::index::worker::Job::Pass,
+                crate::index::worker::Job::Pass {
+                    // THE fix: the budget this `Freshener` was built with, carried to the
+                    // worker. `until_converged()` set it and the worker ignored it.
+                    budget: self.discovery_budget,
+                },
                 crate::index::worker::Priority::Scheduled,
             )
             .wait_for_completion()

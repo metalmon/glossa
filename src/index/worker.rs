@@ -74,8 +74,16 @@ pub enum Job {
     Documents(Vec<String>),
     /// Reindex these notebook notes and record their manifest signatures.
     Notes(Vec<String>),
-    /// A freshness pass over the corpus.
-    Pass,
+    /// A freshness pass over the corpus, with the discovery budget its submitter asked for.
+    ///
+    /// The budget travels ON THE JOB because the job is what crosses the queue. It used to be
+    /// hard-coded in `run_pass`, so `Freshener::until_converged()` was honoured on the no-worker
+    /// branch and silently discarded on the worker one — and the server builds exactly
+    /// `until_converged().with_worker(..)`, which made the only production caller of `Unbounded`
+    /// the one caller that never got it.
+    Pass {
+        budget: crate::index::store::DiscoveryBudget,
+    },
     /// A full rebuild.
     Rebuild { force: bool },
     /// Hold the worker until released, so an ordering assertion is deterministic.
@@ -97,7 +105,7 @@ impl Job {
         match self {
             Job::Documents(r) => format!("Documents[{}]", r.join(",")),
             Job::Notes(r) => format!("Notes[{}]", r.join(",")),
-            Job::Pass => "Pass".into(),
+            Job::Pass { .. } => "Pass".into(),
             Job::Rebuild { force } => format!("Rebuild[force={force}]"),
             #[cfg(test)]
             Job::Block(_) => "Block".into(),
@@ -124,7 +132,11 @@ impl Job {
                 a.sort();
                 true
             }
-            (Job::Pass, Job::Pass) => true,
+            (Job::Pass { budget: a }, Job::Pass { budget: b }) => {
+                // Widen, never narrow — the same rule as `Rebuild`'s `force` below.
+                *a = a.widen(*b);
+                true
+            }
             (Job::Rebuild { force: a }, Job::Rebuild { force: b }) => {
                 // A forced rebuild subsumes an unforced one; never the other way round.
                 *a = *a || *b;
@@ -763,6 +775,12 @@ impl Worker {
             let Some(p) = next else { return };
             let label = p.job.label();
             let is_pass = label == "Pass" || label.starts_with("Rebuild");
+            // Captured before `p.job` moves: a cancelled pass is re-queued below and must keep the
+            // budget it was asked for, or an unbounded first collection comes back as a 3 s one.
+            let pass_budget = match &p.job {
+                Job::Pass { budget } => Some(*budget),
+                _ => None,
+            };
             if is_pass {
                 shared
                     .pass_running
@@ -797,7 +815,10 @@ impl Worker {
                 let mut q = shared.q.lock().unwrap_or_else(|e| e.into_inner());
                 if !q.stopping && !q.scheduled.iter().any(|p| p.job.label() == "Pass") {
                     q.scheduled.push_back(Pending {
-                        job: Job::Pass,
+                        job: Job::Pass {
+                            budget: pass_budget
+                                .unwrap_or(crate::index::store::DiscoveryBudget::EnvDefault),
+                        },
                         priority: Priority::Scheduled,
                         slot: Arc::new(Slot::default()),
                     });
@@ -876,10 +897,10 @@ impl Worker {
             Job::Notes(rels) => {
                 crate::index::store::reindex_notes_locked_at(&self.state_base, &rels).map(Done::Ran)
             }
-            Job::Pass => {
+            Job::Pass { budget } => {
                 let flag = self.shared.as_ref().map(|s| &s.cancel);
                 let f = move || flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-                self.run_pass(Some(&f))
+                self.run_pass(budget, Some(&f))
             }
             Job::Rebuild { force } => {
                 crate::index::store::index_dir_at_locked(&self.roots, &self.state_base, force)
@@ -926,7 +947,11 @@ impl Worker {
     /// there costs only the walk; here the lock is already held for the whole job, so the walk runs
     /// inside it. The early return on an unchanged map is kept — it is what makes a pass over a
     /// fresh corpus cost one walk instead of a diff.
-    fn run_pass(&self, cancel: crate::index::store::CancelCheck<'_>) -> anyhow::Result<Done> {
+    fn run_pass(
+        &self,
+        budget: crate::index::store::DiscoveryBudget,
+        cancel: crate::index::store::CancelCheck<'_>,
+    ) -> anyhow::Result<Done> {
         let cur = crate::index::store::dir_mtime_map_at_cancellable(
             &self.roots,
             &self.state_base,
@@ -939,15 +964,15 @@ impl Worker {
             // Already at the state we observed: nothing moved, and that is a pass that ran.
             return Ok(Done::Passed(crate::index::store::IndexStats::default()));
         }
-        let deadline = std::time::Instant::now()
-            + Duration::from_millis(crate::index::store::freshen_deadline_ms());
+        // The SUBMITTER's budget, resolved here against the clock. `None` is an unbounded walk and
+        // is now reachable through the worker — it is what `Freshener::until_converged()` asks for,
+        // and hard-coding `Some(..)` here is what threw that answer away.
+        let deadline = budget.deadline_from(std::time::Instant::now());
         crate::index::store::freshen_pass_locked_at(
             &self.roots,
             &self.state_base,
             &cur,
-            // `Some`: the worker's pass is the serve-stale one, budgeted as it always was. `None`
-            // there means an unbounded walk and belongs to the one-shot CLI face.
-            Some(deadline),
+            deadline,
             cancel,
             self.progress
                 .lock()
@@ -1040,7 +1065,13 @@ mod tests {
         fs::write(dir.path().join("b.md"), "# B\n\nzeta eta\n").unwrap();
 
         let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
-        let done = w.submit_and_wait(Job::Pass, Priority::Urgent, Duration::from_secs(10));
+        let done = w.submit_and_wait(
+            Job::Pass {
+                budget: crate::index::store::DiscoveryBudget::EnvDefault,
+            },
+            Priority::Urgent,
+            Duration::from_secs(10),
+        );
 
         assert!(
             matches!(done, Done::Passed(_)),
@@ -1085,7 +1116,13 @@ mod tests {
 
         let w = Worker::inline(single_root(dir.path()), dir.path().to_path_buf());
         let t0 = std::time::Instant::now();
-        let done = w.submit_and_wait(Job::Pass, Priority::Scheduled, Duration::from_secs(5));
+        let done = w.submit_and_wait(
+            Job::Pass {
+                budget: crate::index::store::DiscoveryBudget::EnvDefault,
+            },
+            Priority::Scheduled,
+            Duration::from_secs(5),
+        );
         assert_eq!(done, Done::Contended);
         assert!(
             t0.elapsed() < Duration::from_millis(500),
@@ -1143,8 +1180,18 @@ mod tests {
         let g = gate();
         let held = w.submit(Job::Block(g.clone()), Priority::Urgent);
         g.wait_until_entered();
-        w.submit(Job::Pass, Priority::Scheduled);
-        w.submit(Job::Pass, Priority::Scheduled);
+        w.submit(
+            Job::Pass {
+                budget: crate::index::store::DiscoveryBudget::EnvDefault,
+            },
+            Priority::Scheduled,
+        );
+        w.submit(
+            Job::Pass {
+                budget: crate::index::store::DiscoveryBudget::EnvDefault,
+            },
+            Priority::Scheduled,
+        );
         w.submit(Job::Documents(vec!["a.md".into()]), Priority::Scheduled);
         w.submit(Job::Documents(vec!["b.md".into()]), Priority::Scheduled);
 
@@ -1342,7 +1389,12 @@ delta
         let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
         w.cancel_for_test();
         let done = w
-            .submit(Job::Pass, Priority::Scheduled)
+            .submit(
+                Job::Pass {
+                    budget: crate::index::store::DiscoveryBudget::EnvDefault,
+                },
+                Priority::Scheduled,
+            )
             .wait(Duration::from_secs(10));
 
         assert_eq!(

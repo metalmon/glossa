@@ -5307,6 +5307,46 @@ pub enum DiscoveryBudget {
     Unbounded,
 }
 
+impl DiscoveryBudget {
+    /// This budget resolved against the clock: `None` means an unbounded walk.
+    ///
+    /// `EnvDefault` is read HERE rather than at construction, which is the whole reason it is a
+    /// variant and not a `Fixed` filled in by the builder — a process-wide variable changed after
+    /// the service was built still applies.
+    pub fn deadline_from(self, now: std::time::Instant) -> Option<std::time::Instant> {
+        match self {
+            DiscoveryBudget::Unbounded => None,
+            DiscoveryBudget::EnvDefault => {
+                Some(now + std::time::Duration::from_millis(freshen_deadline_ms()))
+            }
+            DiscoveryBudget::Fixed(d) => Some(now + d),
+        }
+    }
+
+    /// The more generous of two budgets, for folding two queued passes into one.
+    ///
+    /// Same rule as `Rebuild`'s `force: a || b` and for the same reason: a job already asked to do
+    /// the larger work must never be downgraded by a later request for the smaller. A pass asked to
+    /// run to convergence — the first collection of a newly added folder — that got folded into a
+    /// three-second serve-stale pass would hand most of the folder back and look like "indexing
+    /// forever", which is the exact failure `Unbounded` exists to prevent.
+    pub fn widen(self, other: Self) -> Self {
+        match (self, other) {
+            (DiscoveryBudget::Unbounded, _) | (_, DiscoveryBudget::Unbounded) => {
+                DiscoveryBudget::Unbounded
+            }
+            (a, b) => {
+                // Resolved against one instant so `EnvDefault` and `Fixed` are comparable at all.
+                let now = std::time::Instant::now();
+                match (a.deadline_from(now), b.deadline_from(now)) {
+                    (Some(x), Some(y)) if y > x => b,
+                    _ => a,
+                }
+            }
+        }
+    }
+}
+
 pub fn freshen_blocking_reporting_at(
     roots: &[crate::root::Root],
     state_base: &Path,
@@ -5578,6 +5618,53 @@ alpha
         assert!(
             whitelist.exists(),
             "a pass through the library left the corpus with no whitelist, so every file type              reads as text — the defect an embedder reported after their installer was indexed              as a document"
+        );
+    }
+
+    /// Two queued passes fold into one, and the fold must WIDEN. A first collection asked to run
+    /// to convergence, folded into a three-second serve-stale pass, hands most of a large folder
+    /// back and looks like "indexing forever" — the exact failure `Unbounded` exists to prevent.
+    /// Same rule as `Rebuild`'s `force: a || b`, and for the same reason.
+    #[test]
+    fn folding_two_passes_takes_the_more_generous_budget() {
+        use DiscoveryBudget::*;
+        let long = Fixed(std::time::Duration::from_secs(600));
+        let short = Fixed(std::time::Duration::from_millis(10));
+
+        assert_eq!(
+            Unbounded.widen(short),
+            Unbounded,
+            "unbounded is never narrowed"
+        );
+        assert_eq!(short.widen(Unbounded), Unbounded, "and not in either order");
+        assert_eq!(short.widen(long), long, "the longer budget wins");
+        assert_eq!(long.widen(short), long, "whichever side it arrives on");
+        assert_eq!(
+            short.widen(EnvDefault),
+            EnvDefault,
+            "the env default (3 s) is more generous than 10 ms, and stays the ENV default rather              than being frozen into a Fixed — a variable changed later still applies"
+        );
+    }
+
+    /// `Unbounded` must resolve to NO deadline. This is the half the worker threw away: it
+    /// hard-coded `Some(freshen_deadline_ms())`, so `until_converged()` was honoured only on the
+    /// branch without a worker — and the server builds `until_converged().with_worker(..)`.
+    #[test]
+    fn an_unbounded_budget_resolves_to_no_deadline() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            DiscoveryBudget::Unbounded.deadline_from(now),
+            None,
+            "an unbounded walk has no deadline to stop between directories at"
+        );
+        assert!(
+            DiscoveryBudget::Fixed(std::time::Duration::from_secs(5)).deadline_from(now)
+                > Some(now),
+            "a fixed budget is a deadline in the future"
+        );
+        assert!(
+            DiscoveryBudget::EnvDefault.deadline_from(now).is_some(),
+            "the env default is a deadline, whatever the variable says"
         );
     }
 
