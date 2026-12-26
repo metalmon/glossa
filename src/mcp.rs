@@ -3394,10 +3394,17 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // The FIRST call does real (cold) work — open_or_create the index/graph store, walk the
-        // (empty) corpus — which alone can take a couple hundred ms on a loaded CI box. The window
-        // must comfortably exceed that cold-start cost or the "within the window" call below would
-        // spuriously see itself as already past it.
-        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "3000");
+        // (empty) corpus. On a loaded CI box that cold start has exceeded THREE SECONDS, which is
+        // what made this test flaky twice: the window had to outlast the cold call, and a window
+        // chosen by guess outlasts it until the day it does not.
+        //
+        // So the window is no longer waited out. Ten minutes is past any plausible cold start, and
+        // the second half of the test — that the gate OPENS once the window has elapsed — is now
+        // expressed by SHRINKING the window to zero rather than by sleeping until a 3 s one
+        // expires. The two assertions are the same two as before ("inside ⇒ gated", "outside ⇒
+        // not gated"), with the second no longer conflating "time passed" with "window elapsed",
+        // and the test no longer spends 3.3 s of every CI run asleep.
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "600000");
         let dir = tempfile::tempdir().unwrap();
         let srv = GlossaServer::new_for_test(
             dir.path().to_path_buf(),
@@ -3413,15 +3420,16 @@ mod tests {
             "the first (ungated) call stamps the freshener clock"
         );
 
-        srv.freshen_now().await; // immediately again — well inside the 3s window
+        srv.freshen_now().await; // immediately again — well inside the ten-minute window
         assert_eq!(
             srv.freshener.last_ms(),
             after_first,
             "a call within the min-rescan window is gated — the stat-walk clock is untouched"
         );
 
-        std::thread::sleep(std::time::Duration::from_millis(3300));
-        srv.freshen_now().await; // now past the window
+        // Past the window, reached by moving the window rather than the clock.
+        std::env::set_var("GLOSSA_MIN_RESCAN_MS", "0");
+        srv.freshen_now().await;
         assert_ne!(
             srv.freshener.last_ms(),
             after_first,
