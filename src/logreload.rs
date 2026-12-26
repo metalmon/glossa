@@ -21,7 +21,9 @@ pub static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLo
 pub fn install(json: bool, default_filter: EnvFilter) {
     let (filter_layer, handle) = reload::Layer::new(default_filter);
     let _ = RELOAD_HANDLE.set(handle);
-    let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    // NOT `std::io::stderr`: a log line written while a progress bar is live tears it. This writer
+    // routes through the bar's `suspend` when one is published — see `cli_fmt::BarAwareStderr`.
+    let fmt = tracing_subscriber::fmt::layer().with_writer(crate::cli_fmt::BarAwareStderr);
     let subscriber = Registry::default().with(filter_layer);
     // json vs human: both wrap the SAME reload filter layer over Registry, so RELOAD_HANDLE's type
     // (`Handle<EnvFilter, Registry>`) is identical in both arms.

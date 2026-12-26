@@ -3,6 +3,55 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::io::IsTerminal;
 use std::path::Path;
 
+/// The bar a log line must step around, if there is one.
+///
+/// A `tracing` subscriber writes to stderr and knows nothing about indicatif, so an `info!` fired
+/// during a pass lands ON TOP of a live bar and tears it — observed as
+/// `⠙ scanning 00:00:00    INFO glossa::index::store: scanning directories for changes roots=1`.
+/// Suppressing the library's own `eprintln!` progress (which the indexing pass does when a progress
+/// sink is attached) does nothing about this: the log is a different writer with a different
+/// consumer, and the line in question exists BECAUSE an embedded host could not tell a long healthy
+/// pass from a stuck one. So the log keeps its line and the bar steps aside for it.
+static ACTIVE_BAR: std::sync::RwLock<Option<ProgressBar>> = std::sync::RwLock::new(None);
+
+/// Publish (or clear) the bar that [`BarAwareStderr`] steps around. Call it with the bar before the
+/// work starts and with `None` after `finish_and_clear`; leaving a finished bar published is not
+/// unsafe, only pointless — `suspend` on a finished bar is a plain write.
+pub fn set_active_bar(pb: Option<ProgressBar>) {
+    if let Ok(mut g) = ACTIVE_BAR.write() {
+        *g = pb;
+    }
+}
+
+/// The subscriber's writer: stderr, but through the active bar's `suspend` when one is published.
+///
+/// `suspend` clears the bar, runs the write, and redraws — which is indicatif's own answer to this
+/// and the only one that keeps both outputs intact. With no bar published, or a hidden one (not a
+/// TTY), it is an ordinary stderr write.
+#[derive(Clone, Copy)]
+pub struct BarAwareStderr;
+
+impl std::io::Write for BarAwareStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let bar = ACTIVE_BAR.read().ok().and_then(|g| g.clone());
+        match bar {
+            // `suspend` takes the bar's own lock; the closure only writes, so it cannot re-enter.
+            Some(pb) => pb.suspend(|| std::io::stderr().write(buf)),
+            None => std::io::stderr().write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BarAwareStderr {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        *self
+    }
+}
+
 /// The braille spinner frames every bar in this module uses. One const because there are three
 /// styles now and a fourth would otherwise be a fourth copy of the same ten strings.
 const TICKS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -480,6 +529,59 @@ pub fn render_node(n: &Node, edges: &[Edge]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The bar-aware writer is the one thing in this module whose failure mode is a HANG, not a
+    /// wrong pixel: it takes our `ACTIVE_BAR` lock and then the bar's own lock inside `suspend`.
+    /// Rendering can only be judged by eye on a real terminal, so what is pinned here is the part
+    /// that can be pinned — a write succeeds, reports the whole buffer, and does not deadlock, both
+    /// with a bar published and without one.
+    #[test]
+    fn the_bar_aware_writer_does_not_deadlock_with_a_bar_published() {
+        use std::io::Write;
+
+        // No bar: the ordinary path every non-interactive run takes.
+        set_active_bar(None);
+        let mut w = BarAwareStderr;
+        assert_eq!(w.write(b"").unwrap(), 0, "an empty write is still a write");
+
+        // A bar published. `progress_bar` hands back a HIDDEN bar here (the test harness is not a
+        // TTY), which is exactly the state a redirected run is in — and the one where a mistake in
+        // the lock order would still hang.
+        let pb = progress_bar(10, false);
+        set_active_bar(Some(pb.clone()));
+        let n = w
+            .write(
+                b"line
+",
+            )
+            .unwrap();
+        assert_eq!(
+            n, 5,
+            "the writer must report the bytes it took, not the bar's opinion"
+        );
+        // A second write while the bar is also being driven: `suspend` and `inc` contend for the
+        // bar's internal lock, and taking them in the wrong order is the hang this test exists for.
+        pb.inc(1);
+        assert_eq!(
+            w.write(
+                b"again
+"
+            )
+            .unwrap(),
+            6
+        );
+
+        set_active_bar(None);
+        assert_eq!(
+            w.write(
+                b"after
+"
+            )
+            .unwrap(),
+            6,
+            "clearing the bar restores the plain path"
+        );
+    }
+
     use super::*;
     use crate::graph::store::{Edge, Node, Provenance};
 

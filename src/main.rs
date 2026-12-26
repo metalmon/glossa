@@ -2329,6 +2329,10 @@ fn main() -> anyhow::Result<()> {
             // per-file lines it has always written. No tty ⇒ no sink ⇒ byte-identical old output.
             let interactive = std::io::IsTerminal::is_terminal(&std::io::stderr());
             let pb = std::sync::Arc::new(glossa::cli_fmt::progress_bar(0, false));
+            // Published so a `tracing` line fired during the pass steps AROUND the bar instead
+            // of being written through it. The pass's own `eprintln!` progress is silenced by
+            // the sink; the log is a different writer and keeps its lines.
+            glossa::cli_fmt::set_active_bar(Some((*pb).clone()));
             let bar = pb.clone();
             let sink: glossa::index::progress::Sink = std::sync::Arc::new(move |p| {
                 use glossa::index::progress::Progress;
@@ -2356,6 +2360,7 @@ fn main() -> anyhow::Result<()> {
             // stdout, and a live bar on stderr while that prints is the collision this project has
             // already paid for once.
             pb.finish_and_clear();
+            glossa::cli_fmt::set_active_bar(None);
             if !stats.errors.is_empty() {
                 eprintln!("errors ({}):", stats.errors.len());
                 for (p, e) in &stats.errors {
@@ -3033,10 +3038,14 @@ fn main() -> anyhow::Result<()> {
                 // `println!`s below -- no live bar is ever on screen while other output prints.
                 let phases: u64 = if relink { 2 } else { 1 };
                 let pb = glossa::cli_fmt::progress_bar(phases, false);
+                // Same reason as `kb index`: `doctor()` logs, and a log line through a live bar
+                // tears it.
+                glossa::cli_fmt::set_active_bar(Some(pb.clone()));
                 pb.set_prefix("diagnosing");
                 let report = glossa::graph::doctor::doctor(&g, &ont, &rr.roots)?;
                 pb.inc(1);
                 pb.finish_and_clear();
+                glossa::cli_fmt::set_active_bar(None);
                 print!("{}", glossa::graph::ops::fmt_doctor_report(&report));
                 if relink && !report.relink.relinkable.is_empty() {
                     // Non-destructive, but back up the DB first anyway — this rewrites edges/nodes
