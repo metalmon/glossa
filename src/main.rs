@@ -1824,8 +1824,8 @@ fn main() -> anyhow::Result<()> {
     let filter = std::env::var("RUST_LOG")
         .ok()
         .as_deref()
-        .and_then(&compose)
-        .or_else(|| deploy_cfg.logging.level.as_deref().and_then(&compose))
+        .and_then(compose)
+        .or_else(|| deploy_cfg.logging.level.as_deref().and_then(compose))
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info,tantivy=warn,pdf_oxide=error"));
     let json_logs = std::env::var("GLOSSA_LOG_FORMAT")
         .ok()
