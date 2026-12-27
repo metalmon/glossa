@@ -147,7 +147,10 @@ pub fn due(now_ms: u64, last_ms: u64, window_ms: u64) -> bool {
 /// Freshness for one corpus: owns the window, runs the pass, and swaps the served reader when the
 /// corpus changed.
 pub struct Freshener {
-    roots: Vec<Root>,
+    /// The corpus roots, replaceable while the service runs — behind an `ArcSwap` for the same
+    /// reason as [`crate::index::worker::Worker`]'s: a pass must read one SNAPSHOT, and a set that
+    /// changed under a running pass would walk one and settle the dirsig of another.
+    roots: Arc<arc_swap::ArcSwap<Vec<Root>>>,
     state_base: PathBuf,
     /// How long to wait for a PEER's index lock before giving up — not the discovery budget below.
     lock_timeout: Duration,
@@ -188,7 +191,7 @@ pub struct Freshener {
 impl Freshener {
     pub fn new(roots: Vec<Root>, state_base: &Path) -> Self {
         Self {
-            roots,
+            roots: Arc::new(arc_swap::ArcSwap::from_pointee(roots)),
             state_base: state_base.to_path_buf(),
             lock_timeout: Duration::from_secs(3),
             discovery_budget: crate::index::store::DiscoveryBudget::EnvDefault,
@@ -216,6 +219,23 @@ impl Freshener {
     pub fn with_progress(mut self, sink: crate::index::progress::Sink) -> Self {
         self.set_progress(sink);
         self
+    }
+
+    /// Replace the corpus roots while the service runs.
+    ///
+    /// Forwards to the worker when one is attached, because that is where the pass then runs — a
+    /// set changed only here would be ignored by exactly the configuration a serving host uses.
+    /// That asymmetry is the same one `with_progress` has to handle, and it is why both live on the
+    /// `Freshener` rather than being set by the caller on each piece.
+    ///
+    /// A pass already in flight keeps the set it started with. Removing a root removes its
+    /// documents on the next pass — see the worker's field documentation for why that is right for
+    /// a folder taken out of a settings screen and wrong for "stop watching but keep them".
+    pub fn set_roots(&self, roots: Vec<Root>) {
+        if let Some(w) = &self.worker {
+            w.set_roots(roots.clone());
+        }
+        self.roots.store(Arc::new(roots));
     }
 
     /// [`with_progress`](Self::with_progress) against a borrow — same reason as
@@ -414,7 +434,7 @@ impl Freshener {
                 let flag = self.cancel.clone();
                 let check = flag.map(|f| move || f.load(Ordering::Relaxed));
                 match crate::index::store::freshen_blocking_reporting_at_with_progress(
-                    &self.roots,
+                    &self.roots.load(),
                     &self.state_base,
                     self.lock_timeout,
                     self.discovery_budget,

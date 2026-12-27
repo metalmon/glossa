@@ -386,7 +386,20 @@ type CommitHook = Arc<dyn Fn() + Send + Sync>;
 
 /// One indexing worker.
 pub struct Worker {
-    roots: Vec<Root>,
+    /// The corpus roots, replaceable while the worker runs.
+    ///
+    /// Behind an `ArcSwap` and shared with the thread's own handle, for the same two reasons as
+    /// `on_commit` below: the spawned thread holds a `Worker` of its own, so a setter on the outer
+    /// handle would otherwise never reach the half that does the work; and a pass must read a
+    /// SNAPSHOT — one that changes under a running pass would walk one set and settle the dirsig of
+    /// another.
+    ///
+    /// **Removing a root removes its documents.** The next pass walks the new set, so the old
+    /// root's manifest entries match nothing and arrive as `delta.removed` — which is correct for a
+    /// folder a person took out of the settings, and is NOT what the empty-mount guard protects
+    /// against (that one holds a root still in the set but listing nothing). A caller that means
+    /// "stop watching but keep the documents" wants something this does not offer.
+    roots: Arc<arc_swap::ArcSwap<Vec<Root>>>,
     state_base: PathBuf,
     /// `None` for [`Worker::inline`], which has no thread and no queue.
     shared: Option<Arc<Shared>>,
@@ -423,6 +436,7 @@ impl Worker {
     /// `eval/src/fcr.rs` states its own contract as measuring "the same path `tools::search` and
     /// `kb search` take".
     pub fn inline(roots: Vec<Root>, state_base: PathBuf) -> Worker {
+        let roots = Arc::new(arc_swap::ArcSwap::from_pointee(roots));
         Worker {
             roots,
             state_base,
@@ -436,6 +450,7 @@ impl Worker {
 
     /// A real worker thread, for a host that outlives one command.
     pub fn spawn(roots: Vec<Root>, state_base: PathBuf) -> Worker {
+        let roots = Arc::new(arc_swap::ArcSwap::from_pointee(roots));
         let shared = Arc::new(Shared {
             q: Mutex::new(Queue::default()),
             cv: Condvar::new(),
@@ -464,7 +479,7 @@ impl Worker {
             .spawn(move || runner.drain(&s));
         match thread {
             Ok(t) => Worker {
-                roots,
+                roots: roots.clone(),
                 state_base,
                 shared: Some(shared),
                 thread: Some(t),
@@ -480,7 +495,7 @@ impl Worker {
                     "indexing worker thread could not start ({e}); running jobs inline instead"
                 );
                 Worker {
-                    roots,
+                    roots: roots.clone(),
                     state_base,
                     shared: None,
                     thread: None,
@@ -625,7 +640,7 @@ impl Worker {
         }
         let mut out = Vec::new();
         for (d, sig) in recorded {
-            let abs = crate::index::store::doc_file_in(&self.roots, &d);
+            let abs = crate::index::store::doc_file_in(&self.roots.load(), &d);
             match crate::index::store::file_sig(&abs) {
                 Ok(cur) if cur == sig => {}
                 // A stat failure is a rename or a delete — the commonest stale hit of all. It may
@@ -670,6 +685,15 @@ impl Worker {
     /// [`crate::index::progress`].
     pub fn with_progress(&self, sink: crate::index::progress::Sink) {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    /// Replace the corpus roots while the worker runs.
+    ///
+    /// A pass already in flight keeps the set it started with — it loaded a snapshot — and the next
+    /// one uses the new set. See the field's documentation for what removing a root means: its
+    /// documents leave the index on the next pass.
+    pub fn set_roots(&self, roots: Vec<Root>) {
+        self.roots.store(Arc::new(roots));
     }
 
     pub fn on_committed(&self, hook: CommitHook) {
@@ -890,10 +914,12 @@ impl Worker {
     /// Run one job with the lock already held. Shared by the inline form and the worker thread.
     fn run_job(&self, job: Job) -> Done {
         let r = match job {
-            Job::Documents(rels) => {
-                crate::index::store::index_documents_locked_at(&self.roots, &self.state_base, &rels)
-                    .map(Done::Ran)
-            }
+            Job::Documents(rels) => crate::index::store::index_documents_locked_at(
+                &self.roots.load(),
+                &self.state_base,
+                &rels,
+            )
+            .map(Done::Ran),
             Job::Notes(rels) => {
                 crate::index::store::reindex_notes_locked_at(&self.state_base, &rels).map(Done::Ran)
             }
@@ -902,10 +928,12 @@ impl Worker {
                 let f = move || flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
                 self.run_pass(budget, Some(&f))
             }
-            Job::Rebuild { force } => {
-                crate::index::store::index_dir_at_locked(&self.roots, &self.state_base, force)
-                    .map(Done::Passed)
-            }
+            Job::Rebuild { force } => crate::index::store::index_dir_at_locked(
+                &self.roots.load(),
+                &self.state_base,
+                force,
+            )
+            .map(Done::Passed),
             #[cfg(test)]
             Job::Block(g) => {
                 g.enter_and_wait();
@@ -952,11 +980,12 @@ impl Worker {
         budget: crate::index::store::DiscoveryBudget,
         cancel: crate::index::store::CancelCheck<'_>,
     ) -> anyhow::Result<Done> {
-        let cur = crate::index::store::dir_mtime_map_at_cancellable(
-            &self.roots,
-            &self.state_base,
-            cancel,
-        )?;
+        // ONE snapshot for the whole pass. Loading twice would let a `set_roots` between the map
+        // walk and the reindex settle a dirsig computed over one set against documents walked from
+        // another — the dirsig would then claim directories nobody looked at were current.
+        let roots = self.roots.load_full();
+        let cur =
+            crate::index::store::dir_mtime_map_at_cancellable(&roots, &self.state_base, cancel)?;
         // `read_dirsig_announcing`, not `read_dirsig`: this gate bypasses
         // `freshen_blocking_reporting_at` entirely, so an upgrade met by a server with a worker
         // would otherwise be announced nowhere at all.
@@ -969,7 +998,7 @@ impl Worker {
         // and hard-coding `Some(..)` here is what threw that answer away.
         let deadline = budget.deadline_from(std::time::Instant::now());
         crate::index::store::freshen_pass_locked_at(
-            &self.roots,
+            &roots,
             &self.state_base,
             &cur,
             deadline,
@@ -1237,6 +1266,32 @@ mod tests {
     /// finishes" falls out of who READS it — the pass's checkpoints do, and `index_dir_at_locked`
     /// takes no cancel at all — so a test that asserted the flag's effect on a batch would be
     /// asserting the absence of a parameter.
+    /// The set is replaceable while the worker runs, and the setter must reach the THREAD's own
+    /// handle — the half that does the work — not only the one the caller holds. They share one
+    /// `ArcSwap`; a plain field would have left the thread on the old set with nothing to show for
+    /// it, which is the shape of defect this is here to prevent.
+    #[test]
+    fn set_roots_is_seen_through_the_handle_the_thread_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        corpus(dir.path());
+        let other = tempfile::tempdir().unwrap();
+        corpus(other.path());
+
+        let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
+        assert_eq!(w.roots.load().len(), 1, "built with one root");
+
+        let mut both = single_root(dir.path());
+        both.extend(single_root(other.path()));
+        w.set_roots(both);
+
+        let seen = w.roots.load();
+        assert_eq!(
+            seen.len(),
+            2,
+            "the swap a pass loads must carry the new set; the thread reads this same `ArcSwap`"
+        );
+    }
+
     #[test]
     fn stop_raises_the_cancel_flag_a_running_pass_reads() {
         let dir = tempfile::tempdir().unwrap();

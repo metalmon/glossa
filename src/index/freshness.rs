@@ -248,6 +248,21 @@ impl Freshness {
         self
     }
 
+    /// Replace the corpus roots while the service is RUNNING.
+    ///
+    /// Unlike [`with_worker`](Self::with_worker) and [`with_progress`](Self::with_progress), this
+    /// takes `&self` and works after `run` has started — which is the whole point. Those two are
+    /// build-time and reach through `Arc::get_mut`; roots change when a person adds or removes a
+    /// folder, so they go through the `Freshener`'s own interior mutability instead.
+    ///
+    /// The pass in flight keeps the set it started with, and the next one uses the new set.
+    /// **Removing a root removes its documents from the index on that next pass** — correct for a
+    /// folder taken out of a settings screen, and not what a caller who means "stop watching but
+    /// keep the documents" wants.
+    pub fn set_roots(&self, roots: Vec<Root>) {
+        self.freshener.set_roots(roots);
+    }
+
     /// Share an [`EventFlag`] with a filesystem watcher, so an edit pulls the next pass in.
     ///
     /// Without this the service still has a flag; nothing raises it, and the loop behaves exactly as
