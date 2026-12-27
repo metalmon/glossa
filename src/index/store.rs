@@ -1412,13 +1412,43 @@ pub(crate) fn strip_section_anchor(input: &str) -> String {
     }
 }
 
-/// The configured root labels, sorted — what a manifest records so a later pass can tell the set
-/// CHANGED. Sorted because the caller's order is not meaningful and an unsorted comparison would
-/// force a full walk on a re-ordering that changed nothing.
-fn sorted_root_labels(roots: &[crate::root::Root]) -> Vec<String> {
-    let mut v: Vec<String> = roots.iter().map(|r| r.label.clone()).collect();
+/// The configured roots' IDENTITY, sorted: `(label, absolute path)` pairs. What a manifest records
+/// so a later pass can tell the set changed, and what the dirsig carries so the freshness gate
+/// cannot be passed by a changed set.
+///
+/// The path is half of it. A label-only comparison misses a root that keeps its label and changes
+/// its path — the set reads as unchanged while the old path's documents sit under the keys the new
+/// path now writes. Sorted because the caller's order is not meaningful, and an unsorted comparison
+/// would re-walk a corpus over a re-ordering that changed nothing.
+fn root_identity(roots: &[crate::root::Root]) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = roots
+        .iter()
+        .map(|r| {
+            (
+                r.label.clone(),
+                abs_root(&r.path).to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
     v.sort();
     v
+}
+
+/// The dirsig entry that carries [`root_identity`], so the "has anything changed" gate covers the
+/// ROOT SET as well as the directories.
+///
+/// Both freshness faces return early when the stored dirsig equals the current map, before any scan
+/// — so without this, a root set change had to be noticed by the scan that the gate can skip.
+/// Keyed `r:`, which [`diff_corpus_dirs`] filters out (it takes `c:` only), so the entry changes the
+/// equality test and nothing else: it never appears as a changed, added or removed directory.
+fn root_identity_sig(roots: &[crate::root::Root]) -> DirSig {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root_identity(roots).hash(&mut h);
+    DirSig {
+        mtime_nanos: h.finish() as u128,
+        files: roots.len() as u64,
+    }
 }
 
 /// Make sure a type whitelist governs this pass, writing the default one if nothing does yet.
@@ -2294,6 +2324,11 @@ pub fn dir_mtime_map_at_cancellable(
         elapsed_ms = t0.elapsed().as_millis() as u64,
         "directory scan done"
     );
+    // The root set itself, as one synthetic entry, so the freshness gate — which compares this
+    // whole map against the stored dirsig and returns early when they are equal — covers a
+    // changed set of roots and not only changed directories. `diff_corpus_dirs` takes `c:` keys
+    // only, so this one never surfaces as a changed, added or removed directory.
+    map.insert("r:".to_string(), root_identity_sig(roots));
     Ok(map)
 }
 
@@ -3874,7 +3909,7 @@ pub fn index_dir_at_locked_with_progress(
         eprintln!("index committed");
     }
     next.index_schema_version = INDEX_SCHEMA_VERSION;
-    next.root_labels = sorted_root_labels(roots);
+    next.root_identity = root_identity(roots);
     next.save(state_base)?;
     // Advance dirsig, holding back any dir whose file changed mid-pass so a full index can't poison
     // the dir-mtime gate either (mirrors reindex_dirs_locked).
@@ -4516,7 +4551,11 @@ fn scan_scoped_delta_at(
     // An EMPTY record means "unknown" (a manifest written before the field existed) and must not
     // force a walk, or every deployment reindexes itself once on upgrade for nothing. The first
     // pass after the upgrade writes the real set.
-    if !manifest.root_labels.is_empty() && manifest.root_labels != sorted_root_labels(roots) {
+    // Unknown counts as changed. A scoped pass cannot verify a set it never looked at, and
+    // recording the current one afterwards would turn "we do not know" into "we checked" without
+    // checking — which is how the previous round of this fix failed. The cost is one WALK, not a
+    // re-extraction, once per deployment.
+    if manifest.root_identity != root_identity(roots) {
         return scan_delta_at(roots, state_base, manifest);
     }
     let mut d = Delta::default();
@@ -5139,7 +5178,7 @@ pub fn reindex_dirs_at_locked_with_progress(
         };
     // Recorded on BOTH passes, or the differential one would keep resetting a field the full one
     // had just set correctly.
-    next.root_labels = sorted_root_labels(roots);
+    next.root_identity = root_identity(roots);
     next.save(state_base)?;
     // Advance dirsig, but hold back any dir whose file changed under us (still being written): the
     // lock is held, so the on-disk dirsig is still the value we diffed against (`stored`).
@@ -5750,9 +5789,13 @@ dropterm
         ];
         index_dir_at(&both, state.path(), false).unwrap();
         assert_eq!(
-            Manifest::load(state.path()).root_labels,
+            Manifest::load(state.path())
+                .root_identity
+                .iter()
+                .map(|(l, _)| l.clone())
+                .collect::<Vec<_>>(),
             vec!["drop".to_string(), "keep".to_string()],
-            "the pass records the set it was built from, sorted"
+            "the pass records the set it was built from, sorted — paths included, labels asserted"
         );
 
         // The witness the first guard relies on, removed.
@@ -5774,16 +5817,26 @@ dropterm
             "with no dirsig to diff, the manifest's label set must still force the full walk that              drops the departed root"
         );
         assert_eq!(
-            Manifest::load(state.path()).root_labels,
+            Manifest::load(state.path())
+                .root_identity
+                .iter()
+                .map(|(l, _)| l.clone())
+                .collect::<Vec<_>>(),
             vec!["keep".to_string()],
             "and the new set is recorded for the next pass"
         );
     }
 
-    /// An old manifest records no labels, and "unknown" must not be read as "changed" — otherwise
-    /// every deployment pays one full reindex on upgrade for nothing.
+    /// Where the "unknown forces a walk" rule is NOT reached, and why that is safe.
+    ///
+    /// The freshness gate compares the whole dirsig against the current map and returns `Fresh`
+    /// before any scan — so on an upgrade, where the manifest records no identity but nothing on
+    /// disk moved, the guard inside the scoped scan is never consulted. That is not a hole: a
+    /// dropped or re-pathed root changes the `r:` entry, so the gate cannot short-circuit over one.
+    /// The unknown record survives only in a corpus where nothing changed, which is a corpus where
+    /// nothing was dropped either.
     #[test]
-    fn an_unknown_label_set_does_not_force_a_walk() {
+    fn the_gate_short_circuits_before_the_unknown_record_is_consulted() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("a.md"),
@@ -5797,8 +5850,8 @@ alpha
 
         // Simulate a manifest written before the field existed.
         let mut m = Manifest::load(dir.path());
-        assert!(!m.root_labels.is_empty(), "the pass recorded something");
-        m.root_labels.clear();
+        assert!(!m.root_identity.is_empty(), "the pass recorded something");
+        m.root_identity.clear();
         m.save(dir.path()).unwrap();
 
         // A pass over the SAME single root must not be turned into a full walk by the empty record.
@@ -5816,7 +5869,70 @@ alpha
         assert_eq!(
             out,
             PassOutcome::Fresh,
-            "nothing changed, so the pass must still short-circuit rather than re-walk"
+            "nothing on disk moved, so the gate answers before the scan — the unknown record is              not what decides here"
+        );
+    }
+
+    /// A root that keeps its LABEL and changes its PATH. The label set reads as unchanged, so a
+    /// label-only comparison saw nothing — while the old path's documents sit under exactly the
+    /// keys the new path now writes. The identity records the path too, and the dirsig's `r:` entry
+    /// carries it, so the gate cannot short-circuit over it either.
+    #[test]
+    fn repointing_a_root_at_another_path_is_not_mistaken_for_no_change() {
+        use crate::root::Root;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            first.path().join("x.md"),
+            "# X
+
+firstterm
+",
+        )
+        .unwrap();
+        std::fs::write(
+            second.path().join("y.md"),
+            "# Y
+
+secondterm
+",
+        )
+        .unwrap();
+
+        let as_first = vec![Root {
+            label: "docs".into(),
+            path: first.path().into(),
+        }];
+        index_dir_at(&as_first, state.path(), false).unwrap();
+
+        let as_second = vec![Root {
+            label: "docs".into(),
+            path: second.path().into(),
+        }];
+        assert_ne!(
+            root_identity(&as_first),
+            root_identity(&as_second),
+            "the identity must distinguish two paths under one label — this is what a label-only              comparison missed"
+        );
+
+        freshen_blocking_reporting_at(
+            &as_second,
+            state.path(),
+            std::time::Duration::from_secs(10),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+
+        let after = DocIndex::open_or_create_at(&as_second, state.path()).unwrap();
+        assert!(
+            after.search("firstterm", 10).unwrap().is_empty(),
+            "the old path's document is still served under a label now pointing elsewhere"
+        );
+        assert!(
+            !after.search("secondterm", 10).unwrap().is_empty(),
+            "and the new path's document is indexed"
         );
     }
 

@@ -37,7 +37,8 @@ pub struct Manifest {
     /// written before this field existed still load, with 0 meaning "unknown".
     #[serde(default)]
     pub written_at: u64,
-    /// The corpus root LABELS this manifest was built from, sorted.
+    /// The corpus root IDENTITY this manifest was built from: sorted `(label, absolute path)`
+    /// pairs.
     ///
     /// Exists so a pass can tell that the root set CHANGED, which the dirsig diff cannot be relied
     /// on to show: the dirsig may be missing or stale, and then a departed root produces no
@@ -45,12 +46,19 @@ pub struct Manifest {
     /// manifest key alone cannot answer it either, because `split_doc_key` returns an empty label
     /// both for a genuine bare-root key and for one whose label no longer resolves.
     ///
-    /// `#[serde(default)]` so manifests written before this field existed still load, and an EMPTY
-    /// vector means "unknown", not "no roots" — it must not force a full walk, or every deployment
-    /// would reindex itself once on upgrade for nothing. The first pass after the upgrade records
-    /// the real set and the comparison is exact from then on.
+    /// The PATH is half the identity, and leaving it out was a hole: a root that keeps its label
+    /// and changes its path produces an unchanged label set, so no full walk — while the old path's
+    /// documents sit under the very keys the new path now writes. Labels collide; paths are what
+    /// distinguish them.
+    ///
+    /// `#[serde(default)]` so manifests written before this field existed still load. An EMPTY
+    /// vector means **unknown**, and unknown forces the full walk: a scoped pass cannot verify what
+    /// it never looked at, and recording the current set after one would convert "we do not know"
+    /// into "we checked" without checking. The cost is one WALK — a stat of the tree, not a
+    /// re-extraction — once per deployment on upgrade; measured at ~69 s on the largest corpus here
+    /// and 41 s of REINDEX on a 503-document one, so the walk alone is the cheaper half.
     #[serde(default)]
-    pub root_labels: Vec<String>,
+    pub root_identity: Vec<(String, String)>,
 }
 
 impl Default for Manifest {
@@ -61,7 +69,7 @@ impl Default for Manifest {
             unresolved_links: Vec::new(),
             index_schema_version: default_index_schema_version(),
             written_at: 0,
-            root_labels: Vec::new(),
+            root_identity: Vec::new(),
         }
     }
 }
