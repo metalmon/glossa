@@ -5490,6 +5490,18 @@ fn plan_orphan_sweep(
         roots.iter().map(|r| r.label.as_str()).collect();
     let blipped: std::collections::HashSet<&str> =
         delta.stat_failed.iter().map(|k| k.as_str()).collect();
+    // Documents THIS pass is already removing. The sweep's input is `doc_chunks()`, a snapshot of
+    // the index as it stood BEFORE the pass's writer commits, while every other mechanism here works
+    // off the delta — so a document the pass is dropping through `delta.removed` still appears in the
+    // snapshot and, absent from `next.files`, reads to the sweep as an untracked orphan.
+    //
+    // That is not a cosmetic overlap. It is what made a deliberately RE-POINTED label look like a
+    // share that went away: the empty-mount hold is bypassed for a re-point (by design — the label
+    // now names another directory on purpose), so its old documents reach `delta.removed` instead of
+    // being carried forward, and the sweep then tried to HOLD the root the pass was correctly
+    // emptying. Skipping what the pass already owns is the whole fix.
+    let being_removed: std::collections::HashSet<&str> =
+        delta.removed.iter().map(|k| k.as_str()).collect();
     // Only the notes rule reads it, and that rule compiles only with the feature.
     #[cfg(feature = "notebook")]
     let notes_root = state_base.join(".glossa").join("notes");
@@ -5501,12 +5513,16 @@ fn plan_orphan_sweep(
             if !delta.next.notes.contains_key(&dc.key)
                 && !notes_root.join(&dc.key).exists()
                 && !blipped.contains(dc.key.as_str())
+                // The pass's own notes block already deletes these. Deleting the term twice is a
+                // no-op, but counting it twice makes `stats.removed` lie.
+                && !delta.notes_removed.iter().any(|k| k == &dc.key)
             {
                 drop_keys.push(dc.key);
             }
             continue;
         }
         if blipped.contains(dc.key.as_str())
+            || being_removed.contains(dc.key.as_str())
             || delta.abs_paths.contains_key(&dc.key)
             || walked_files.contains_key(&dc.key)
         {
