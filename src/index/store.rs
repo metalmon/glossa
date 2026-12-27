@@ -5025,14 +5025,23 @@ fn scan_scoped_delta_at(
     // is how the previous round of this fix failed. The cost is one WALK, not a re-extraction, once
     // per deployment.
     //
-    // Unless the manifest has no files either, which is not an unknown set but an EMPTY one: a
-    // first pass, carrying nothing forward that a wrong answer here could strand. Excluding it is
-    // not a cost saving — the full walk honours no discovery deadline (only the scoped walk stops
-    // between directories), so sending a first pass down it hands an added folder an unbounded walk
-    // whatever budget the caller set, which is the opposite of what a bounded first pass is for.
-    if !(manifest.root_identity.is_empty() && manifest.files.is_empty())
-        && manifest.root_identity != root_identity(roots)
-    {
+    // Unless this is a verified FIRST pass, which is not an unknown set but an empty one: nothing
+    // carried forward that a wrong answer here could strand. Excluding it is not a cost saving —
+    // the full walk honours no discovery deadline (only the scoped walk stops between directories),
+    // so sending a first pass down it hands an added folder an unbounded walk whatever budget the
+    // caller set, which is the opposite of what a bounded first pass is for.
+    //
+    // "Verified" means the DIRSIG is empty too, and that word is load-bearing. An empty manifest
+    // beside a populated dirsig is not a first pass, it is a LOST manifest — deleted, or unparsable,
+    // since `Manifest::load` answers both with the default — and taking the exemption there would
+    // hand the scoped pass a dirsig that diffs clean, so a departed root's documents would stay in
+    // the index with nothing left to notice them. The one state that must force the walk is exactly
+    // the state that looks most like having nothing to do.
+    let first_pass = manifest.root_identity.is_empty()
+        && manifest.files.is_empty()
+        && manifest.notes.is_empty()
+        && read_dirsig(state_base).unwrap_or_default().is_empty();
+    if !first_pass && manifest.root_identity != root_identity(roots) {
         return scan_delta_at(roots, state_base, manifest);
     }
     let mut d = Delta::default();
@@ -7141,6 +7150,42 @@ dropterm beta
             Manifest::load(state.path()).index_schema_version,
             INDEX_SCHEMA_VERSION - 1,
             "nothing changed on disk, so nothing is rebuilt"
+        );
+    }
+
+    /// A LOST manifest beside a live dirsig is not a first pass, and the difference decides whether
+    /// the corpus heals. `Manifest::load` answers a deleted or unparsable file with the default, so
+    /// such a state has an empty file list and an empty recorded identity — which is exactly what a
+    /// genuine first pass looks like. Take the first-pass exemption there and the scoped pass diffs
+    /// a dirsig that says every directory is unchanged, indexes nothing, and records the current
+    /// root set as verified: the documents stay in the index with nothing tracking them, until some
+    /// directory's mtime happens to move. The dirsig is what tells the two apart.
+    #[test]
+    fn a_lost_manifest_beside_a_live_dirsig_is_rebuilt_not_mistaken_for_a_first_pass() {
+        use crate::root::Root;
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("one.md"), "alpha").unwrap();
+        fs::write(c.path().join("two.md"), "bravo").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let roots = [Root {
+            label: "docs".into(),
+            path: c.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), false).unwrap();
+        assert_eq!(Manifest::load(state.path()).files.len(), 2);
+        assert!(
+            read_dirsig(state.path()).is_some_and(|m| !m.is_empty()),
+            "the test needs a populated dirsig to sit beside the lost manifest"
+        );
+
+        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
+        assert!(Manifest::load(state.path()).files.is_empty());
+
+        let stats = ensure_fresh_at(&roots, state.path()).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).files.len(),
+            2,
+            "the pass must walk and rebuild what the manifest lost: {stats:?}"
         );
     }
 

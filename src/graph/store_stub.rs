@@ -274,6 +274,12 @@ impl GraphStore {
         Ok(0)
     }
 
+    /// No rows to repoint: a build without the graph feature stores none. The indexing pass calls
+    /// this on every label rename regardless, so the stub answers rather than the caller branching.
+    pub fn rename_key_prefix(&self, _from: &str, _to: &str) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
     pub fn replace_node_meta(&self, _rows: &[(String, NodeMeta)]) -> anyhow::Result<()> {
         Ok(())
     }
