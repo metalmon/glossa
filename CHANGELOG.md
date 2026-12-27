@@ -24,9 +24,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   re-addressing between discovery / a positional `PATH` and `--root` — a bare key has no prefix
   at all, so an interrupted migration could not tell a key it had already moved from one it had
   not, while every other rename is restartable exactly because its old prefix stops matching. A
-  label with a `..` component, a leading separator or a backslash is now rejected where labels
-  are born: a label is joined onto real directories, and the rename moves the notes mirror named
-  after it.
+  label must now be a single path segment — no `/`, `\`, `..` or leading separator — rejected
+  where labels are born. Two reasons: a label is joined onto real directories, and the rename
+  moves the notes mirror named after it; and nothing could ever read a NESTED label back,
+  because every consumer splits a key at the first separator and compares one segment against
+  the configured labels. Such a label was not supported, only unrefused.
 
 - **The corpus root set can be replaced while the service runs.** `Freshness::set_roots` swaps
   the set an embedded host serves without restarting it; the next pass reconciles the change.

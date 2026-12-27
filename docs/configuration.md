@@ -134,7 +134,7 @@ These changes are **not** renames, and each is reconciled as what it is:
 - **Adding a second label to a path that keeps its first** — that is a new root.
 - **Swapping two labels, or splitting one path across two labels** — ambiguous by construction, so
   neither is read as a rename.
-- **A label with a `..` component, a leading separator, or a backslash** — rejected outright where
+- **A label that is not a single path segment** (`/`, `\`, `..`, a leading separator) — rejected where
   a label is born, because a label is joined onto real directories.
 
 Only the label moves. **Renaming the DIRECTORY a label points at is a different change** — the
