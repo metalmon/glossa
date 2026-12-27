@@ -39,6 +39,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A lost manifest no longer lets a rebuild destroy an unreachable root's documents.** A
+  deleted or unparsable `manifest.json` reads as a SCHEMA MIGRATION — `Manifest::load` answers
+  both with a default whose version is 1 against a current 9 — and a migration removes the index
+  directory and re-extracts whatever is mounted at that moment. The two guards that exist to
+  refuse exactly that, one for a root that cannot be read and one for a root that lists nothing,
+  both asked the MANIFEST whether the root used to hold documents. That answer is empty
+  precisely because the manifest was lost, so the single state where a rebuild is least intended
+  and most destructive was the one that reached both guards switched off. They now read prior
+  population from the index itself when the manifest cannot say it, and such a pass is refused
+  with the root named. A genuine first pass opens an empty index, answers "nothing", and keeps
+  the useful partial first pass it always had.
+
 - **A lost manifest no longer leaves documents in the index with nothing tracking them.**
   `Manifest::load` answers a deleted or unparsable `manifest.json` with an empty default, and
   removal on every scan path is `manifest.files - next.files` — so an empty manifest produced an

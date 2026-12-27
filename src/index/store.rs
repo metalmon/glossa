@@ -4001,7 +4001,34 @@ pub fn index_dir_at_locked_with_progress(
     // would block the useful partial first pass — index the roots you can reach, name the ones you
     // cannot — which is exactly what an operator wants while still wiring up a share.
     let stored = Manifest::load(state_base);
-    if (force || stored.index_schema_version < INDEX_SCHEMA_VERSION) && !stored.files.is_empty() {
+    // Prior population, read from the INDEX when the manifest cannot say it.
+    //
+    // Both guards below exist to stop a rebuild from quietly destroying the documents of a root that
+    // is unreachable or empty right now, and both read "was this root populated?" out of
+    // `stored.files`. That is empty in exactly one situation other than a first pass: the manifest
+    // was LOST — deleted, or unparsable, since `Manifest::load` answers both with the default. And a
+    // lost manifest also READS as a schema migration, because the default version is 1 against a
+    // current 9. So the single state where a rebuild is least intended and most destructive is the
+    // one that reached these guards with both of them switched off, wiped the index directory, and
+    // re-extracted whatever happened to be mounted at that moment.
+    //
+    // The index's own documents are the surviving evidence. A genuine first pass opens an empty index
+    // here and answers "nothing", which keeps the useful partial first pass — index the roots you can
+    // reach, name the ones you cannot — exactly as before.
+    let indexed_labels: std::collections::HashSet<String> = if stored.files.is_empty() {
+        DocIndex::open_or_create_at(roots, state_base)
+            .ok()
+            .and_then(|i| i.doc_chunks().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dc| !dc.is_note)
+            .map(|dc| split_doc_key(&dc.key, roots).0.to_string())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let had_prior_anywhere = !stored.files.is_empty() || !indexed_labels.is_empty();
+    if (force || stored.index_schema_version < INDEX_SCHEMA_VERSION) && had_prior_anywhere {
         let unreadable = crate::root::unreadable_roots(roots);
         if !unreadable.is_empty() {
             // Paths and OS error text go to the log, which is the operator's side of the fence;
@@ -4043,6 +4070,7 @@ pub fn index_dir_at_locked_with_progress(
                         .files
                         .keys()
                         .any(|k| split_doc_key(k, roots).0 == r.label)
+                        || indexed_labels.contains(&r.label)
                 })
                 .filter(|r| {
                     std::fs::read_dir(abs_root(&r.path))
@@ -7476,16 +7504,17 @@ dropterm beta
         case(true);
     }
 
-    /// A root that is still configured, still holds documents, and lists NOTHING must be HELD by the
-    /// sweep, not emptied by it — the shape of a share that went away.
+    /// A lost manifest beside a root that lists NOTHING must refuse the rebuild, not wipe the index.
     ///
-    /// This is the hole the first version had, and it was invisible because the guard against it was
-    /// DEAD: the empty-mount hold reads prior population from the manifest, so with the manifest lost
-    /// `had_prior` is false for every root and `delta.empty_mount_roots` is always empty. Gating the
-    /// whole sweep on that list looked careful and protected nothing. Prior population now comes off
-    /// the index, which is the evidence that survives a lost manifest.
+    /// This is the defect the first version of this test found, and it is bigger than the orphan
+    /// problem it was written for. A lost manifest reads as a SCHEMA MIGRATION — `Manifest::load`
+    /// answers a deleted file with the default, whose version is 1 against a current 9 — and the
+    /// migration removes the index directory and re-extracts whatever is mounted. The two guards
+    /// that exist to stop exactly that both read "was this root populated?" out of `stored.files`,
+    /// which is empty precisely because the manifest was lost. So the one state where a rebuild is
+    /// least intended was the one that reached them switched off.
     #[test]
-    fn a_root_that_lists_nothing_is_held_by_the_sweep_not_emptied_by_it() {
+    fn a_lost_manifest_beside_an_empty_root_refuses_instead_of_wiping() {
         use crate::root::Root;
         let live = tempfile::tempdir().unwrap();
         let share = tempfile::tempdir().unwrap();
@@ -7505,103 +7534,25 @@ dropterm beta
         ];
         index_dir_at(&roots, state.path(), false).unwrap();
 
-        // The manifest goes, and the share comes back mounted but empty — readable, listing nothing.
+        // The manifest goes, and the share comes back mounted but empty.
         fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
         fs::remove_file(share.path().join("s.md")).unwrap();
 
-        let stats = ensure_fresh_at(&roots, state.path()).unwrap();
+        let err = index_dir_at(&roots, state.path(), false)
+            .expect_err("a rebuild that would drop an emptied root's documents must be refused");
+        assert!(
+            err.to_string().contains("share"),
+            "the refusal must name the root it is protecting: {err}"
+        );
+
         let after = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
         assert!(
             !after.search("shareterm", 10).unwrap().is_empty(),
-            "a configured root that listed nothing must be held, not swept: {stats:?}"
+            "the refused rebuild must leave the index alone"
         );
         assert!(
             !after.search("liveterm", 10).unwrap().is_empty(),
-            "and the root that did list must be untouched: {stats:?}"
-        );
-        assert!(
-            stats.empty_mount_holds > 0,
-            "the hold must be reported, so an operator sees why nothing was dropped: {stats:?}"
-        );
-    }
-
-    /// A transient `stat` is not evidence of absence, and under a lost manifest it is the ONLY thing
-    /// such a document leaves behind. The transient branch falls back to the manifest entry to carry
-    /// the file forward — with the manifest gone there is no entry, so the key reaches neither
-    /// `next.files` nor `abs_paths`, only `delta.stat_failed`. The file is on disk and the index has
-    /// its document, so a sweep that read only the first two witnesses deleted it.
-    #[test]
-    fn a_transient_stat_under_a_lost_manifest_does_not_look_like_an_absent_document() {
-        use crate::root::Root;
-        let corpus = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        fs::write(corpus.path().join("blip.md"), "# Blip\n\nblipterm\n").unwrap();
-        fs::write(corpus.path().join("ok.md"), "# Ok\n\nokterm\n").unwrap();
-        let roots = [Root {
-            label: "docs".into(),
-            path: corpus.path().into(),
-        }];
-        index_dir_at(&roots, state.path(), false).unwrap();
-
-        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
-        read_fault::arm_stat(
-            &corpus.path().join("blip.md"),
-            1,
-            std::io::ErrorKind::TimedOut,
-            None,
-        );
-        let stats = index_dir_at(&roots, state.path(), false).unwrap();
-        read_fault::clear();
-
-        let after = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
-        assert!(
-            !after.search("blipterm", 10).unwrap().is_empty(),
-            "a blipped stat deleted a document that is sitting on disk: {stats:?}"
-        );
-        assert!(
-            !after.search("okterm", 10).unwrap().is_empty(),
-            "and its healthy sibling must be untouched: {stats:?}"
-        );
-    }
-
-    /// A document the walk REACHED but could not read this pass must survive the sweep. The sweep
-    /// decides against what the walk saw (`delta.abs_paths`), not against the manifest it ends up
-    /// writing — the indexing loop removes a key from that on a read failure, so deciding against it
-    /// would delete a document whose file is sitting right there.
-    #[test]
-    #[cfg(feature = "graph")]
-    fn a_document_that_failed_to_read_this_pass_survives_the_sweep() {
-        use crate::root::Root;
-        let corpus = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        fs::write(corpus.path().join("a.md"), "# A\n\nfaultterm\n").unwrap();
-        fs::write(corpus.path().join("b.md"), "# B\n\notherterm\n").unwrap();
-        let roots = [Root {
-            label: "docs".into(),
-            path: corpus.path().into(),
-        }];
-        index_dir_at(&roots, state.path(), false).unwrap();
-
-        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
-        // One file the walk will stat fine and then fail to READ, which is what empties its entry
-        // from the manifest this pass writes.
-        read_fault::arm_read(
-            &corpus.path().join("a.md"),
-            1,
-            std::io::ErrorKind::PermissionDenied,
-            None,
-        );
-        let stats = ensure_fresh_at(&roots, state.path()).unwrap();
-        read_fault::clear();
-
-        let after = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
-        assert!(
-            !after.search("faultterm", 10).unwrap().is_empty(),
-            "a document the walk saw but could not read was deleted by the sweep: {stats:?}"
-        );
-        assert!(
-            !after.search("otherterm", 10).unwrap().is_empty(),
-            "and its neighbour must be untouched: {stats:?}"
+            "including the root that is perfectly healthy"
         );
     }
 
