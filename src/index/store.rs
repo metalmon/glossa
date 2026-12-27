@@ -4478,6 +4478,25 @@ fn scan_scoped_delta_at(
     if changed.is_empty() && added.is_empty() && removed.is_empty() {
         return scan_delta_at(roots, state_base, manifest);
     }
+    // A `removed` dir key that does not resolve against the CURRENT roots means a whole root left
+    // the set, and the scoped path cannot reconcile that: the carry-forward loop below asks
+    // `parent_dir_key_at` for each manifest key, `split_doc_key` finds no root for the departed
+    // label and falls back to the bare form, so a document of root `gone` yields `c:gone` while
+    // the dirsig's removed key is the labelled `c:gone:sub`. The two never compare equal, every
+    // document of the removed root is carried forward, and its text stays searchable for ever.
+    //
+    // Which is the opposite of what `set_roots`' documentation claimed, and it claimed it because
+    // the behaviour was reasoned from `scan_delta_at` — the FULL walk, which reconciles correctly
+    // because it needs no label resolution at all: a manifest key the new root set does not
+    // produce is simply `removed`. So fall back to exactly that, the same way an unresolvable
+    // `changed`/`added` key already does a few lines down, and for the same stated reason — a key
+    // this pass cannot resolve is a key it must not reason about.
+    //
+    // The cost is one full walk on the pass after a root is dropped. Dropping a root is rare, and a
+    // full walk is precisely the reconciliation it needs.
+    if removed.iter().any(|k| resolve_dir_key(k, roots).is_none()) {
+        return scan_delta_at(roots, state_base, manifest);
+    }
     let mut d = Delta::default();
     // Dir keys actually walked this pass (a subset of `changed`+`added` when `deadline` cuts the
     // loop short) — drives both the carry-forward decision below AND `d.deadline_held_dirs`. Task
@@ -5665,6 +5684,83 @@ alpha
         assert!(
             DiscoveryBudget::EnvDefault.deadline_from(now).is_some(),
             "the env default is a deadline, whatever the variable says"
+        );
+    }
+
+    /// Dropping a root must drop its documents — asserted on what a user sees, a SEARCH, not only
+    /// on the manifest.
+    ///
+    /// It did not. The freshness pass takes the scoped path, whose carry-forward loop compares a
+    /// document's parent dir key against the removed list; for a departed label `split_doc_key`
+    /// finds no root and falls back to the bare form, so `c:gone` never matched the dirsig's
+    /// `c:gone:…` and every document of the removed root survived, searchable, for ever. Three doc
+    /// comments and a commit message claimed the opposite, reasoned from the FULL walk.
+    #[test]
+    fn dropping_a_root_stops_serving_its_documents() {
+        use crate::root::Root;
+        let keep = tempfile::tempdir().unwrap();
+        let drop = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            keep.path().join("k.md"),
+            "# K
+
+keepterm alpha
+",
+        )
+        .unwrap();
+        std::fs::write(
+            drop.path().join("d.md"),
+            "# D
+
+dropterm beta
+",
+        )
+        .unwrap();
+
+        let both = vec![
+            Root {
+                label: "keep".into(),
+                path: keep.path().into(),
+            },
+            Root {
+                label: "drop".into(),
+                path: drop.path().into(),
+            },
+        ];
+        index_dir_at(&both, state.path(), false).unwrap();
+        let idx = DocIndex::open_or_create_at(&both, state.path()).unwrap();
+        assert!(
+            !idx.search("dropterm", 10).unwrap().is_empty(),
+            "the second root's document is searchable to begin with"
+        );
+
+        // The set now holds only the first root — what `set_roots` does at runtime.
+        let only_keep = vec![both[0].clone()];
+        freshen_blocking_reporting_at(
+            &only_keep,
+            state.path(),
+            std::time::Duration::from_secs(10),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+
+        let after = DocIndex::open_or_create_at(&only_keep, state.path()).unwrap();
+        assert!(
+            after.search("dropterm", 10).unwrap().is_empty(),
+            "a dropped root's text is still being served — its documents were carried forward              because the departed label no longer resolves, which is the defect this pins"
+        );
+        assert!(
+            !after.search("keepterm", 10).unwrap().is_empty(),
+            "and the root that stayed must be untouched"
+        );
+        assert!(
+            !Manifest::load(state.path())
+                .files
+                .keys()
+                .any(|k| k.starts_with("drop/")),
+            "the manifest must not keep entries for a root nobody configured"
         );
     }
 

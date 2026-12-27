@@ -256,9 +256,10 @@ impl Freshness {
     /// folder, so they go through the `Freshener`'s own interior mutability instead.
     ///
     /// The pass in flight keeps the set it started with, and the next one uses the new set.
-    /// **Removing a root removes its documents from the index on that next pass** — correct for a
-    /// folder taken out of a settings screen, and not what a caller who means "stop watching but
-    /// keep the documents" wants.
+    /// **Removing a root removes its documents from the index on that next pass**, which takes a
+    /// full walk to do it — correct for a folder taken out of a settings screen, and not what a
+    /// caller who means "stop watching but keep the documents" wants. Until that pass, a served
+    /// reader still answers from the old set.
     pub fn set_roots(&self, roots: Vec<Root>) {
         self.freshener.set_roots(roots);
     }

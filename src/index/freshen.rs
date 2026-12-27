@@ -229,8 +229,8 @@ impl Freshener {
     /// `Freshener` rather than being set by the caller on each piece.
     ///
     /// A pass already in flight keeps the set it started with. Removing a root removes its
-    /// documents on the next pass — see the worker's field documentation for why that is right for
-    /// a folder taken out of a settings screen and wrong for "stop watching but keep them".
+    /// documents on the NEXT pass, which takes a full walk to do it — see the worker's `roots`
+    /// field for the mechanism and for what a served reader answers in the meantime.
     pub fn set_roots(&self, roots: Vec<Root>) {
         if let Some(w) = &self.worker {
             w.set_roots(roots.clone());

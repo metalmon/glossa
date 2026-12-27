@@ -394,11 +394,18 @@ pub struct Worker {
     /// SNAPSHOT — one that changes under a running pass would walk one set and settle the dirsig of
     /// another.
     ///
-    /// **Removing a root removes its documents.** The next pass walks the new set, so the old
-    /// root's manifest entries match nothing and arrive as `delta.removed` — which is correct for a
-    /// folder a person took out of the settings, and is NOT what the empty-mount guard protects
-    /// against (that one holds a root still in the set but listing nothing). A caller that means
-    /// "stop watching but keep the documents" wants something this does not offer.
+    /// **Removing a root removes its documents — on the NEXT PASS, not on the call.** That pass
+    /// detects a departed label as an unresolvable `removed` dir key and falls back to a full walk,
+    /// which is the only path that reconciles it (`scan_scoped_delta_at` explains why the scoped
+    /// one cannot). Correct for a folder a person took out of the settings; NOT what the
+    /// empty-mount guard protects against, which is a root still in the set but listing nothing.
+    /// A caller who means "stop watching but keep the documents" wants something this does not
+    /// offer.
+    ///
+    /// Until that pass runs, a served reader answers from the set it was opened with — the reader
+    /// swaps when a pass moves documents, and this pass does move them, so the swap follows it.
+    /// There is no way to make the removal instant short of serving from a reader that is rebuilt
+    /// on the call, which no face does.
     roots: Arc<arc_swap::ArcSwap<Vec<Root>>>,
     state_base: PathBuf,
     /// `None` for [`Worker::inline`], which has no thread and no queue.
