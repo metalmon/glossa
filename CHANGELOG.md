@@ -39,6 +39,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A lost manifest no longer leaves documents in the index with nothing tracking them.**
+  `Manifest::load` answers a deleted or unparsable `manifest.json` with an empty default, and
+  removal on every scan path is `manifest.files - next.files` — so an empty manifest produced an
+  empty removal set, every document already indexed stayed searchable referenced by nothing, and
+  a root dropped in the same window kept serving its documents for ever. A pass that meets an
+  empty manifest while the index holds documents now walks every root, rebuilds the manifest
+  from disk, and drops the documents the walk did not find. It is told apart from a genuine
+  first pass by the index's own document count, not by the other sidecar: the dirsig is a decent
+  proxy until both go together. Notes are never swept — their manifest half is behind the
+  `notebook` feature, so a build without it would otherwise delete every note the moment it
+  served the state dir — and nothing is swept while the pass held a root back or hit a transient
+  stat, since a held root's documents reach the new manifest but a transiently unreadable new
+  file does not.
+
 - **A changed root set is part of the freshness gate.** The manifest now records the identity it
   was built from — `(label, absolute path)` per root — and the directory signature carries a
   hash of it. Before this, the dirsig diff was the only witness that the set had changed, and it

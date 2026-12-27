@@ -2192,6 +2192,17 @@ pub(crate) mod stored_fetch_probe {
 }
 
 impl DocIndex {
+    /// Whether the index holds any live document at all. O(1) — `num_docs` is a counter the
+    /// searcher already carries, not a scan.
+    ///
+    /// The exact evidence that separates a FIRST pass from a LOST manifest, which otherwise look
+    /// identical: `Manifest::load` answers a deleted or unparsable file with the default, so both
+    /// arrive with no files and no recorded identity. The dirsig is a decent proxy and fails when
+    /// both JSON sidecars go together; the index itself cannot be wrong about its own documents.
+    pub(crate) fn has_documents(&self) -> bool {
+        self.reader.searcher().num_docs() > 0
+    }
+
     /// Every live document key that carries `key_prefix`, read from the term dictionary.
     ///
     /// Cheap on purpose: `path` is a `STRING` field, so one key is one term, and this answers from
@@ -2559,6 +2570,16 @@ pub struct Delta {
     /// dirsig advance, so the NEXT freshen re-diffs and finishes exactly these dirs. Serve-stale:
     /// never partially settles a dir it didn't actually get to.
     pub deadline_held_dirs: Vec<String>,
+    /// This delta came from a walk of EVERY root with no discovery deadline, so `next.files` is the
+    /// complete corpus rather than a partial view. Only `scan_delta_at` sets it; a scoped rescan
+    /// leaves it false, and so does a scoped walk that stopped on a deadline.
+    ///
+    /// Exists for the one caller that needs to reason about what is ABSENT from `next.files` — the
+    /// orphan sweep, which deletes index documents the manifest never knew about. Against a partial
+    /// view every untouched document looks absent, so the sweep must be able to tell the difference
+    /// and a boolean is the only honest witness: the scoped path reaches `scan_delta_at` by falling
+    /// back to it, and nothing downstream can see which road it took.
+    pub complete_walk: bool,
 }
 
 /// Per-directory mtime map: `c:{rel}` for corpus dirs (gitignore-aware, skips `.glossa`), `n:{rel}`
@@ -3070,6 +3091,9 @@ pub fn scan_delta_at(
         .cloned()
         .collect();
     d.stat_failed = stat_failed;
+    // Every root walked, no deadline — see `Delta::complete_walk`. Set HERE rather than at the call
+    // sites, so the scoped path's fallback (`return scan_delta_at(..)`) carries it automatically.
+    d.complete_walk = true;
     #[cfg(feature = "notebook")]
     scan_notes_delta(state_base, manifest, &mut d)?;
     Ok(d)
@@ -4045,6 +4069,10 @@ pub fn index_dir_at_locked_with_progress(
             }
         }
     }
+    // Captured before the reset below throws it away: a manifest that arrived with nothing in it
+    // while the index holds documents is a LOST manifest, not a first pass. See the orphan sweep
+    // after this pass's removal loop, which is the only thing that can see those documents.
+    let manifest_arrived_empty = stored.files.is_empty() && stored.notes.is_empty();
     let mut manifest = if force { Manifest::default() } else { stored };
     let schema_migrate = manifest.index_schema_version < INDEX_SCHEMA_VERSION;
     if force {
@@ -4262,6 +4290,51 @@ pub fn index_dir_at_locked_with_progress(
             // deleted document doesn't leave a dangling edge behind (mirrors reindex_dirs_locked).
             graph.delete_auto_by_target(old_path)?;
             stats.removed += 1;
+        }
+    }
+    // The loop above diffs the MANIFEST's keys, so it is blind to documents the manifest never knew
+    // about — and after a lost manifest (`Manifest::load` answers a deleted or unparsable file with
+    // the default) that is every document in the index. They stay searchable, referenced by nothing,
+    // for ever; a root dropped in the same window keeps serving its documents with nothing left to
+    // notice them. This pass walked every root under no discovery deadline, so `next.files` IS the
+    // complete corpus and anything outside it is an orphan.
+    //
+    // Gated hard, because the remedy is deletion:
+    // - only when the manifest arrived empty. A normal pass has keys and the loop above suffices; a
+    //   genuine first pass, and `--force`/migration, meet an index dir that was just removed, so the
+    //   sweep finds nothing and costs one term-dictionary scan.
+    // - never while this pass HELD something back. A held root's documents do reach `next.files`,
+    //   but a file whose stat failed transiently does NOT (see `scan_dir_delta_into`), and pruning
+    //   that would delete a document sitting right there on disk.
+    // - notes are skipped outright. They are the agent's own writes, their manifest half is behind
+    //   the `notebook` feature, and a build without it has an empty `next.notes` — so a sweep that
+    //   trusted it would delete every note document the moment such a build served the state dir.
+    //   `is_note` comes from the index's own `file_type` postings, not from the manifest.
+    if manifest_arrived_empty
+        && delta.complete_walk
+        && delta.empty_mount_roots.is_empty()
+        && delta.stat_failed.is_empty()
+    {
+        let mut orphans = 0usize;
+        for dc in idx.doc_chunks()? {
+            if dc.is_note || next.files.contains_key(&dc.key) {
+                continue;
+            }
+            writer.delete_term(tantivy::Term::from_field_text(
+                idx.fields.path,
+                dc.key.as_str(),
+            ));
+            graph.delete_auto_by_source(&dc.key)?;
+            graph.delete_auto_by_target(&dc.key)?;
+            orphans += 1;
+            stats.removed += 1;
+        }
+        if orphans > 0 {
+            tracing::warn!(
+                orphans,
+                "the manifest named no documents while the index held some — it was lost or \
+                 unreadable; dropped the documents this walk did not find on disk"
+            );
         }
     }
     // Cross-document REFERENCES: resolve collected link targets against indexed documents.
@@ -5455,6 +5528,9 @@ pub fn reindex_dirs_at_locked_with_progress(
     // writer lock for however long `with_writer_retry` keeps trying, and then fail the pass.
     let manifest =
         apply_label_renames_locked(roots, state_base, Manifest::load(state_base), &idx, &graph)?;
+    // Same witness as the full pass keeps, for the same sweep — see the orphan sweep below. A rename
+    // moves keys and never empties the manifest, so reading it after one is the same answer.
+    let manifest_arrived_empty = manifest.files.is_empty() && manifest.notes.is_empty();
     let mut writer = with_writer_retry(|| idx.index.writer(50_000_000))?;
     let mut stats = IndexStats::default();
     // Files we actually (re)indexed this pass, with the signature we captured — re-stat'd at the
@@ -5468,9 +5544,27 @@ pub fn reindex_dirs_at_locked_with_progress(
     // Scoped walk over just the changed/added dirs (falls back to a full walk when unsafe to scope —
     // see `scan_scoped_delta_at`); the rest of this function mirrors `index_dir_at_locked`'s indexing
     // loop exactly regardless of which walk produced `delta`.
-    let mut delta = scan_scoped_delta_at(
-        roots, state_base, &manifest, changed, added, removed, deadline, cancel, progress,
-    )?;
+    // A manifest that arrived with nothing in it while the index holds documents is a LOST manifest,
+    // and a scoped walk cannot recover from one: removal is `manifest.files - next.files` and this
+    // manifest names no files, so every document in the index stays, tracked by nothing, and a root
+    // dropped in the same window keeps serving. Take the full walk instead — it rebuilds the manifest
+    // from disk and marks the delta `complete_walk`, which is what lets the orphan sweep below know
+    // that absence from `next.files` means absence from the corpus.
+    //
+    // Asked of the INDEX rather than inferred from the dirsig: a genuine first pass arrives looking
+    // exactly the same, and the one difference that cannot be wrong is whether any document exists.
+    let lost_manifest = manifest_arrived_empty && idx.has_documents();
+    let mut delta = if lost_manifest {
+        tracing::warn!(
+            "the manifest names no documents while the index holds some; walking every root to \
+             rebuild it instead of diffing directories"
+        );
+        scan_delta_at(roots, state_base, &manifest)?
+    } else {
+        scan_scoped_delta_at(
+            roots, state_base, &manifest, changed, added, removed, deadline, cancel, progress,
+        )?
+    };
     let mut next = Manifest::default();
     next.files = std::mem::take(&mut delta.next.files);
     // Dirs held back from this pass's dirsig advance for a reason OTHER than "the indexed file's
@@ -5585,6 +5679,39 @@ pub fn reindex_dirs_at_locked_with_progress(
         graph.delete_auto_by_source(k)?;
         graph.delete_auto_by_target(k)?;
         stats.removed += 1;
+    }
+    // The orphan sweep, the freshness face of it. Identical rules to `index_dir_at_locked`'s — read
+    // its comment for why each gate is there — and reachable on this face for the reason the whole
+    // thing exists: a lost manifest has no recorded root identity, so `scan_scoped_delta_at` falls
+    // back to the full walk, which is what makes `complete_walk` true here. This is the face a
+    // SERVED host runs, so a sweep only `kb index` performed would leave a served corpus answering
+    // from documents nothing tracks until somebody happened to run the CLI.
+    if manifest_arrived_empty
+        && delta.complete_walk
+        && delta.empty_mount_roots.is_empty()
+        && delta.stat_failed.is_empty()
+    {
+        let mut orphans = 0usize;
+        for dc in idx.doc_chunks()? {
+            if dc.is_note || next.files.contains_key(&dc.key) {
+                continue;
+            }
+            writer.delete_term(tantivy::Term::from_field_text(
+                idx.fields.path,
+                dc.key.as_str(),
+            ));
+            graph.delete_auto_by_source(&dc.key)?;
+            graph.delete_auto_by_target(&dc.key)?;
+            orphans += 1;
+            stats.removed += 1;
+        }
+        if orphans > 0 {
+            tracing::warn!(
+                orphans,
+                "the manifest named no documents while the index held some — it was lost or \
+                 unreadable; dropped the documents this walk did not find on disk"
+            );
+        }
     }
 
     // Notes: `scan_delta_at` already computed `notes_changed`/`notes_removed` unconditionally
@@ -7172,6 +7299,100 @@ dropterm beta
             INDEX_SCHEMA_VERSION - 1,
             "nothing changed on disk, so nothing is rebuilt"
         );
+    }
+
+    /// Two roots, the manifest lost, one root then dropped: the dropped root's documents must leave
+    /// the index. Before the orphan sweep they stayed searchable for ever — removal on both scan
+    /// paths is `manifest.files - next.files`, and a lost manifest names no files, so the diff that
+    /// would have dropped them is empty on every future pass.
+    ///
+    /// Run twice. With the dirsig still there, the lost manifest is recognisable by it; with the
+    /// dirsig gone too, that proxy says "first pass" and only the index's own document count
+    /// separates the two. Both must recover, or recovery depends on which sidecar was unlucky.
+    #[test]
+    fn a_dropped_root_loses_its_documents_even_when_the_manifest_was_lost() {
+        use crate::root::Root;
+        fn case(also_drop_dirsig: bool) {
+            let keep = tempfile::tempdir().unwrap();
+            let drop_me = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            fs::write(keep.path().join("k.md"), "# K\n\nkeepterm\n").unwrap();
+            fs::write(drop_me.path().join("d.md"), "# D\n\ndropterm\n").unwrap();
+
+            let both = vec![
+                Root {
+                    label: "keep".into(),
+                    path: keep.path().into(),
+                },
+                Root {
+                    label: "gone".into(),
+                    path: drop_me.path().into(),
+                },
+            ];
+            index_dir_at(&both, state.path(), false).unwrap();
+            let idx = DocIndex::open_or_create_at(&both, state.path()).unwrap();
+            assert!(
+                !idx.search("dropterm", 10).unwrap().is_empty(),
+                "the test needs the root it is about to drop to be indexed first"
+            );
+            drop(idx);
+
+            // The manifest goes the way `Manifest::load` cannot distinguish from a first pass.
+            fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
+            if also_drop_dirsig {
+                let _ = fs::remove_file(state.path().join(".glossa").join("dirsig"));
+            }
+
+            let only_keep = vec![Root {
+                label: "keep".into(),
+                path: keep.path().into(),
+            }];
+            let stats = ensure_fresh_at(&only_keep, state.path()).unwrap();
+
+            let after = DocIndex::open_or_create_at(&only_keep, state.path()).unwrap();
+            assert!(
+                after.search("dropterm", 10).unwrap().is_empty(),
+                "a dropped root still serves its documents (dirsig dropped: {also_drop_dirsig}): \
+                 {stats:?}"
+            );
+            assert!(
+                !after.search("keepterm", 10).unwrap().is_empty(),
+                "and the root that stayed must still be searchable: {stats:?}"
+            );
+            assert!(
+                Manifest::load(state.path())
+                    .files
+                    .keys()
+                    .all(|k| k.starts_with("keep/")),
+                "the rebuilt manifest names only the configured root"
+            );
+        }
+        case(false);
+        case(true);
+    }
+
+    /// The sweep must not fire on a FIRST pass, which arrives looking exactly like a lost manifest —
+    /// no files, no identity — and differs only in that the index holds nothing yet. If the two were
+    /// confused in this direction the cost would be invisible rather than loud: a first pass would
+    /// spend a term-dictionary scan finding nothing to delete.
+    #[test]
+    fn a_first_pass_is_not_mistaken_for_a_lost_manifest() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(corpus.path().join("a.md"), "# A\n\nfirstterm\n").unwrap();
+        let roots = [Root {
+            label: "docs".into(),
+            path: corpus.path().into(),
+        }];
+        let stats = index_dir_at(&roots, state.path(), false).unwrap();
+        assert_eq!(stats.added, 1);
+        assert_eq!(
+            stats.removed, 0,
+            "a first pass has nothing to sweep: {stats:?}"
+        );
+        let idx = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
+        assert!(!idx.search("firstterm", 10).unwrap().is_empty());
     }
 
     /// A LOST manifest beside a live dirsig is not a first pass, and the difference decides whether
