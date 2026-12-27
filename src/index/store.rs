@@ -1434,6 +1434,37 @@ fn root_identity(roots: &[crate::root::Root]) -> Vec<(String, String)> {
     v
 }
 
+/// The identity to record, leaving a frozen label's previous pair in place.
+///
+/// A label is frozen when this pass did not re-extract from the path now configured for it — held
+/// as a possibly-unmounted share, or a re-point suppressed because the new path does not resolve.
+/// Advancing it anyway makes the record claim a directory the retained signatures never came from,
+/// and the next pass then finds nothing to be suspicious about: a label aimed at an unreachable B
+/// is correctly held, the record says B regardless, and when B appears with signatures that happen
+/// to match, the old directory's text is served under a label naming the new one.
+fn advance_root_identity(
+    previous: &[(String, String)],
+    roots: &[crate::root::Root],
+    frozen: &[String],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = root_identity(roots)
+        .into_iter()
+        .map(|(label, path)| {
+            if frozen.contains(&label) {
+                previous
+                    .iter()
+                    .find(|(l, _)| l == &label)
+                    .cloned()
+                    .unwrap_or((label, path))
+            } else {
+                (label, path)
+            }
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// The dirsig entry that carries [`root_identity`], so the "has anything changed" gate covers the
 /// ROOT SET as well as the directories.
 ///
@@ -2157,6 +2188,18 @@ pub struct Delta {
     /// field except logging/metrics and the dirsig-advance sites (hold back that root's dirs so the
     /// next freshen re-attempts the walk instead of settling on the empty snapshot).
     pub empty_mount_roots: Vec<String>,
+    /// Labels whose recorded `(label, path)` identity must NOT advance to the current path on this
+    /// pass, because this pass did not re-extract from that path: either its root was HELD as a
+    /// possibly-unmounted share, or a re-point to it was SUPPRESSED because the new path does not
+    /// resolve or list.
+    ///
+    /// Recording the new path anyway closes the hole the last three rounds of fixes opened, in two
+    /// passes: a label aimed at an unreachable B is held (old documents retained, correctly), the
+    /// pass records `(label, B)` anyway, and when B appears with signatures that happen to match,
+    /// the label no longer looks re-pointed — so the retained signatures are trusted and the OLD
+    /// directory's text is served under a label naming the new one. Identity must always describe
+    /// the directory the retained signatures actually came from.
+    pub identity_frozen: Vec<String>,
     /// Changed/added corpus dir keys NOT scanned this pass because a caller-supplied `deadline`
     /// (Task 10, D1) elapsed mid-walk — the scoped rescan stops between dirs, not mid-dir. Every
     /// key here must be excluded from the "scanned" set used to decide what gets carried forward
@@ -2568,6 +2611,17 @@ pub fn scan_delta_at(
             })
         })
         .collect();
+    // A re-point we declined to believe must not be forgotten: its label keeps the recorded path
+    // so the next pass, with the new one readable, still sees the change.
+    for (label, _) in manifest
+        .repointed_labels(&root_identity(roots))
+        .iter()
+        .map(|l| (l.clone(), ()))
+    {
+        if !repointed.contains(&label) {
+            d.identity_frozen.push(label);
+        }
+    }
     for r in roots {
         let root_abs = abs_root(&r.path);
         let before = d.next.files.len();
@@ -2643,6 +2697,9 @@ pub fn scan_delta_at(
                 }
             }
             d.empty_mount_roots.push(r.label.clone());
+            // Held means its documents were retained from the OLD path, so the recorded
+            // identity must keep naming that path — see `Delta::identity_frozen`.
+            d.identity_frozen.push(r.label.clone());
             tracing::warn!(root = %r.label, "root walk returned zero files but was previously populated; holding stale index (possible unmounted network share)");
         }
     }
@@ -3943,7 +4000,8 @@ pub fn index_dir_at_locked_with_progress(
         eprintln!("index committed");
     }
     next.index_schema_version = INDEX_SCHEMA_VERSION;
-    next.root_identity = root_identity(roots);
+    next.root_identity =
+        advance_root_identity(&manifest.root_identity, roots, &delta.identity_frozen);
     next.save(state_base)?;
     // Advance dirsig, holding back any dir whose file changed mid-pass so a full index can't poison
     // the dir-mtime gate either (mirrors reindex_dirs_locked).
@@ -4783,6 +4841,9 @@ fn scan_scoped_delta_at(
                 }
             }
             d.empty_mount_roots.push(r.label.clone());
+            // Held means its documents were retained from the OLD path, so the recorded
+            // identity must keep naming that path — see `Delta::identity_frozen`.
+            d.identity_frozen.push(r.label.clone());
             let reason = match std::fs::metadata(abs_root(&r.path)) {
                 Ok(m) if m.is_dir() => "root is readable but came back empty".to_string(),
                 Ok(_) => "root path is no longer a directory".to_string(),
@@ -5212,7 +5273,8 @@ pub fn reindex_dirs_at_locked_with_progress(
         };
     // Recorded on BOTH passes, or the differential one would keep resetting a field the full one
     // had just set correctly.
-    next.root_identity = root_identity(roots);
+    next.root_identity =
+        advance_root_identity(&manifest.root_identity, roots, &delta.identity_frozen);
     next.save(state_base)?;
     // Advance dirsig, but hold back any dir whose file changed under us (still being written): the
     // lock is held, so the on-disk dirsig is still the value we diffed against (`stored`).
