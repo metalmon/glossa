@@ -201,26 +201,35 @@ fn ensure_label_is_unambiguous(label: &str) -> anyhow::Result<()> {
     );
     anyhow::ensure!(
         label_is_path_safe(label),
-        "root label '{label}' contains a path component that leaves its own directory: \
-         choose a label without '..', a leading separator, or a backslash"
+        "root label '{label}' is not a single path segment: choose a label without '/', '\\' or \
+         '..' — a key is `label/relpath`, and everything that reads one splits it at the FIRST \
+         separator"
     );
     Ok(())
 }
 
-/// Whether a label is safe to JOIN onto a directory path.
+/// Whether a label is ONE ordinary path segment.
 ///
-/// A label is the first segment of every document key its root owns, and keys are joined onto
-/// real directories — the corpus root when a document is resolved, and `.glossa/notes` when its
-/// notes mirror is. A label of `..` would therefore address a directory ABOVE the one it is
-/// joined to; one that is absolute would ignore the base entirely. Renaming a label moves that
-/// mirror directory, so the same string decides what gets written, not only what gets read.
+/// Two separate reasons, and the second is why a nested label is rejected rather than merely
+/// discouraged:
 ///
-/// Backslashes are rejected outright rather than interpreted: on Windows they separate components
-/// and on Linux they are an ordinary character, so a label carrying one means two different trees
-/// depending on where the corpus is served from.
+/// 1. A label is joined onto real directories — the corpus root when a document is resolved, and
+///    `.glossa/notes` when its notes mirror is, which a label RENAME moves wholesale. A label of
+///    `..` addresses the directory above the one it is joined to; an absolute one ignores the base
+///    entirely. So the same string decides what gets written, not only what gets read.
+/// 2. **Nothing in this codebase can read a nested label back.** `split_doc_key` splits a key at the
+///    FIRST `/` and compares that one segment against the configured labels, so a key written under
+///    `team/docs` resolves to no root at all: the empty-mount guard stops seeing the root as
+///    populated, and the orphan sweep reads its documents as belonging to a label nobody configured.
+///    A label with a separator was never supported — it was merely not refused, which is worse.
+///
+/// Backslashes are rejected rather than interpreted: on Windows they separate components and on
+/// Linux they are an ordinary character, so a label carrying one means two different trees depending
+/// on where the corpus is served from.
 pub(crate) fn label_is_path_safe(label: &str) -> bool {
     use std::path::Component;
     !label.contains('\\')
+        && !label.contains('/')
         && Path::new(label)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
@@ -1056,10 +1065,10 @@ mod tests {
         }
         // Dots that are not a whole component are an ordinary name and must still parse.
         assert_eq!(parse_root_arg("v1..2=/mnt/a").unwrap().label, "v1..2");
-        // And a nested label is fine — it is several normal components.
-        assert_eq!(
-            parse_root_arg("team/docs=/mnt/a").unwrap().label,
-            "team/docs"
-        );
+        // A NESTED label is rejected too, and not for the traversal reason: `split_doc_key` splits a
+        // key at the first `/` and compares one segment against the configured labels, so documents
+        // written under `team/docs` resolve to no root — which the empty-mount guard reads as "this
+        // root was never populated" and the orphan sweep reads as "this label is not configured".
+        assert!(parse_root_arg("team/docs=/mnt/a").is_err());
     }
 }
