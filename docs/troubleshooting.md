@@ -120,10 +120,10 @@ reasoning layer's `MENTIONS` edges still point at the old key — its terminals 
 directory does the same, for a different reason: the documents under that label really are other
 documents.
 
-**A changed LABEL is not one of these cases any more.** Renaming a label in the configuration —
-including the label-free ↔ labeled move between discovery / a positional `PATH` and `--root` on a
-single-root corpus — is migrated in place by the next pass, graph rows and all, with nothing
-re-extracted and nothing left ungrounded. See
+**Renaming a LABEL is not one of these cases any more.** A label changed in the configuration is
+migrated in place by the next pass, graph rows and all, with nothing re-extracted and nothing left
+ungrounded. Switching the same corpus between label-free addressing (discovery or a positional
+`PATH`) and `--root` is still a re-addressing rather than a rename, and still lands here. See
 [configuration.md § Renaming a label](configuration.md#renaming-a-label).
 
 Fix it non-destructively with `kb graph doctor --relink` — it matches each affected node's

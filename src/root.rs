@@ -199,7 +199,31 @@ fn ensure_label_is_unambiguous(label: &str) -> anyhow::Result<()> {
         "root label '{label}' contains ':', which is the separator the per-directory map uses: \
          choose a label without it"
     );
+    anyhow::ensure!(
+        label_is_path_safe(label),
+        "root label '{label}' contains a path component that leaves its own directory: \
+         choose a label without '..', a leading separator, or a backslash"
+    );
     Ok(())
+}
+
+/// Whether a label is safe to JOIN onto a directory path.
+///
+/// A label is the first segment of every document key its root owns, and keys are joined onto
+/// real directories — the corpus root when a document is resolved, and `.glossa/notes` when its
+/// notes mirror is. A label of `..` would therefore address a directory ABOVE the one it is
+/// joined to; one that is absolute would ignore the base entirely. Renaming a label moves that
+/// mirror directory, so the same string decides what gets written, not only what gets read.
+///
+/// Backslashes are rejected outright rather than interpreted: on Windows they separate components
+/// and on Linux they are an ordinary character, so a label carrying one means two different trees
+/// depending on where the corpus is served from.
+pub(crate) fn label_is_path_safe(label: &str) -> bool {
+    use std::path::Component;
+    !label.contains('\\')
+        && Path::new(label)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// Parse one `--root` / `GLOSSA_ROOTS` token. `label=path` → explicit label (trimmed); bare `path`
@@ -1011,5 +1035,31 @@ mod tests {
         assert!(e.to_string().contains(':'), "{e}");
         // A colon in the PATH is ordinary on Windows and must still parse.
         assert!(parse_root_arg("ok=C:/x").is_ok());
+    }
+
+    /// A label is the first segment of every document key its root owns, and keys are JOINED onto
+    /// real directories — the corpus root to read a document, `.glossa/notes` to reach its notes
+    /// mirror, which a label rename moves wholesale. A label that can address the directory above
+    /// the one it is joined to is therefore a write outside the corpus, so it never gets to exist.
+    #[test]
+    fn a_label_that_could_leave_its_own_directory_is_rejected_at_root_parse_time() {
+        for bad in [
+            "..=/mnt/a",
+            "../up=/mnt/a",
+            "a/../..=/mnt/a",
+            "back\\slash=/mnt/a",
+        ] {
+            assert!(
+                parse_root_arg(bad).is_err(),
+                "{bad} must not produce a usable root"
+            );
+        }
+        // Dots that are not a whole component are an ordinary name and must still parse.
+        assert_eq!(parse_root_arg("v1..2=/mnt/a").unwrap().label, "v1..2");
+        // And a nested label is fine — it is several normal components.
+        assert_eq!(
+            parse_root_arg("team/docs=/mnt/a").unwrap().label,
+            "team/docs"
+        );
     }
 }

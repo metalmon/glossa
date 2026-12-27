@@ -121,19 +121,21 @@ file is re-read. The pass then reports every document as `unchanged`. Nothing be
 the reasoning layer's grounding moves with its documents, so `kb graph doctor --relink` has nothing
 to do.
 
-The same applies to switching a corpus between bare addressing (discovery or a positional path) and
-labeled addressing (`--root`), in either direction — `manual.pdf` ↔ `plc/manual.pdf` — as long as
-the corpus has exactly ONE root. A bare key has no prefix to identify it by, so with sibling roots
-present there is no way to tell which documents belong to the unlabeled one, and the change is
-reconciled the slow way instead.
+These changes are **not** renames, and each is reconciled as what it is:
 
-Three changes are **not** renames, and each is reconciled as what it is:
-
+- **Switching a corpus between bare addressing (discovery or a positional path) and labeled
+  addressing (`--root`)**, in either direction — `manual.pdf` ↔ `plc/manual.pdf`. A bare key has no
+  prefix at all, so there is nothing to tell a key that has already been migrated from one that has
+  not, and an interrupted migration could not be resumed safely. Every other rename is restartable
+  precisely because its old prefix stops matching once a key has moved. This one still costs a full
+  reconciliation, so pick bare or labeled addressing for a corpus and stay with it.
 - **Pointing an existing label at a different directory** — the label is the same, the documents
   are not. The old directory's documents are removed and the new one's are indexed.
 - **Adding a second label to a path that keeps its first** — that is a new root.
 - **Swapping two labels, or splitting one path across two labels** — ambiguous by construction, so
   neither is read as a rename.
+- **A label with a `..` component, a leading separator, or a backslash** — rejected outright where
+  a label is born, because a label is joined onto real directories.
 
 Only the label moves. **Renaming the DIRECTORY a label points at is a different change** — the
 relative paths beneath it are unchanged, so its keys are unchanged, but the identity recorded for

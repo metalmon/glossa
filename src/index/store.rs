@@ -1453,56 +1453,24 @@ fn repoint_key(key: &str, from: &str, to: &str) -> Option<String> {
 /// Move the notes mirror of a renamed label. A note lives at `.glossa/notes/<doc key>/<file>`, so a
 /// label owns the subtree named after it and the rename is one directory rename.
 ///
-/// The unlabeled root is the exception in both directions: its documents are keyed by their bare
-/// relative path, so it owns the notes ROOT rather than a directory of its own and there is no
-/// directory to rename — the entries move instead. Reachable only for a single-root corpus, the
-/// only shape `pending_label_renames` admits an unlabeled side from.
+/// Both labels are non-empty and path-safe by the time this runs — `pending_label_renames` admits
+/// neither the unlabeled root nor a label with a component that leaves its own directory, and this
+/// is the step that makes the second rule load-bearing: it is a directory rename, so a label that
+/// could address the parent would move something that is not ours.
 fn rename_notes_mirror(state_base: &Path, old: &str, new: &str) -> anyhow::Result<()> {
+    debug_assert!(!old.is_empty() && !new.is_empty());
+    debug_assert!(crate::root::label_is_path_safe(old) && crate::root::label_is_path_safe(new));
     let notes = state_base.join(".glossa").join("notes");
     if !notes.is_dir() {
         return Ok(());
     }
-    let src = if old.is_empty() {
-        notes.clone()
-    } else {
-        notes.join(old)
-    };
+    let src = notes.join(old);
+    // Already moved by an interrupted earlier attempt, or this label never had notes. Either way
+    // there is nothing to do, which is what makes re-running the rename a no-op here.
     if !src.is_dir() {
         return Ok(());
     }
-    let dst = if new.is_empty() {
-        notes.clone()
-    } else {
-        notes.join(new)
-    };
-    if old.is_empty() {
-        // Everything under the notes root becomes the new label's subtree. Done by moving the whole
-        // root aside first: moving entry by entry into a directory that is itself an entry of the
-        // source cannot be made unambiguous.
-        let aside = notes.with_file_name("notes.renaming");
-        let _ = std::fs::remove_dir_all(&aside);
-        std::fs::rename(&notes, &aside).context("move the notes root aside")?;
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).context("recreate the notes root")?;
-        }
-        return std::fs::rename(&aside, &dst).context("move the notes under the new label");
-    }
-    if new.is_empty() {
-        // The label's subtree becomes the notes root's own contents. A name already there belongs to
-        // a document this rename is not touching, so a collision is refused, not resolved.
-        for e in std::fs::read_dir(&src).context("read the renamed label's notes")? {
-            let e = e.context("read the renamed label's notes")?;
-            let target = notes.join(e.file_name());
-            anyhow::ensure!(
-                !target.exists(),
-                "cannot unlabel the corpus root: its notes mirror would overwrite {}",
-                target.display()
-            );
-            std::fs::rename(e.path(), &target).context("move a note mirror to the notes root")?;
-        }
-        let _ = std::fs::remove_dir(&src);
-        return Ok(());
-    }
+    let dst = notes.join(new);
     anyhow::ensure!(
         !dst.exists(),
         "cannot rename the corpus root to {new}: its notes mirror already exists at {}",
@@ -1643,8 +1611,14 @@ fn apply_label_renames_locked(
         );
     }
     manifest.root_identity = identity;
-    rewrite_dirsig_for_renames(state_base, &renames, &manifest.root_identity);
     manifest.save(state_base)?;
+    // AFTER the manifest, and this order is load-bearing in the other direction from every step
+    // above. The dirsig is not a store the rename has to move, it is the gate both freshness faces
+    // consult BEFORE they scan anything: a dirsig already re-stamped with the new identity, over a
+    // manifest still recording the old label, reads as "nothing changed" — and then the rename
+    // never finishes, because no pass ever looks again. Left stale instead, it costs the next pass
+    // one full walk against a manifest that already matches the disk, which settles it.
+    rewrite_dirsig_for_renames(state_base, &renames, &manifest.root_identity);
     Ok(manifest)
 }
 
@@ -2278,10 +2252,9 @@ impl DocIndex {
     ///
     /// Committed in batches bounded by the body bytes they hold, so renaming a large corpus does
     /// not pull its whole text into memory. Interrupting it is safe: a key that has already moved
-    /// no longer carries `from`, so a re-run picks up exactly the remainder. The one exception is
-    /// an EMPTY `from` — the unlabeled root moving under a label — where every key matches,
-    /// including the ones already moved, and a resumed run could not tell them apart; that case
-    /// commits once, as a whole, and holds its corpus in memory while it does.
+    /// no longer carries `from`, so a re-run picks up exactly the remainder — which is why `from`
+    /// is never the empty prefix (see `Manifest::pending_label_renames`), the one case where a
+    /// moved key still matches and a resumed run would move it twice.
     pub(crate) fn rename_key_prefix(&self, from: &str, to: &str) -> anyhow::Result<usize> {
         use tantivy::collector::DocSetCollector;
         use tantivy::query::TermQuery;
@@ -2289,11 +2262,7 @@ impl DocIndex {
         if keys.is_empty() {
             return Ok(0);
         }
-        let batch_bytes: usize = if from.is_empty() {
-            usize::MAX
-        } else {
-            32 * 1024 * 1024
-        };
+        let batch_bytes: usize = 32 * 1024 * 1024;
         let mut writer = with_writer_retry(|| self.index.writer(50_000_000))?;
         let mut moved = 0usize;
         let mut i = 0usize;
@@ -5050,14 +5019,20 @@ fn scan_scoped_delta_at(
     // revocation, reached by a different road. So ask the manifest, which records the set it was
     // built from.
     //
-    // An EMPTY record means "unknown" (a manifest written before the field existed) and must not
-    // force a walk, or every deployment reindexes itself once on upgrade for nothing. The first
-    // pass after the upgrade writes the real set.
-    // Unknown counts as changed. A scoped pass cannot verify a set it never looked at, and
-    // recording the current one afterwards would turn "we do not know" into "we checked" without
-    // checking — which is how the previous round of this fix failed. The cost is one WALK, not a
-    // re-extraction, once per deployment.
-    if manifest.root_identity != root_identity(roots) {
+    // An EMPTY record means "unknown" — a manifest written before the field existed — and unknown
+    // counts as CHANGED. A scoped pass cannot verify a set it never looked at, and recording the
+    // current one afterwards would turn "we do not know" into "we checked" without checking, which
+    // is how the previous round of this fix failed. The cost is one WALK, not a re-extraction, once
+    // per deployment.
+    //
+    // Unless the manifest has no files either, which is not an unknown set but an EMPTY one: a
+    // first pass, carrying nothing forward that a wrong answer here could strand. Excluding it is
+    // not a cost saving — the full walk honours no discovery deadline (only the scoped walk stops
+    // between directories), so sending a first pass down it hands an added folder an unbounded walk
+    // whatever budget the caller set, which is the opposite of what a bounded first pass is for.
+    if !(manifest.root_identity.is_empty() && manifest.files.is_empty())
+        && manifest.root_identity != root_identity(roots)
+    {
         return scan_delta_at(roots, state_base, manifest);
     }
     let mut d = Delta::default();
@@ -7172,6 +7147,11 @@ dropterm beta
     /// An unmounted share answers `NotFound` for every document under it. The guard that turns that
     /// into a HOLD rather than a mass delete lives in the locked pass, so the wrapper must still
     /// reach it — and must not record that it looked, because a hold expects a next pass.
+    ///
+    /// The share is modelled by emptying the root IN PLACE, which is what an unmount looks like:
+    /// the path is the one the manifest recorded and its contents are gone. Aiming the label at a
+    /// different empty directory is a RE-POINT, and a re-point is deliberately NOT held — the
+    /// signatures taken in the old directory are not evidence about the new one.
     #[test]
     fn an_empty_mount_hold_still_reaches_the_locked_pass() {
         use crate::root::Root;
@@ -7186,12 +7166,9 @@ dropterm beta
         index_dir_at(&roots, state.path(), true).unwrap();
         assert_eq!(Manifest::load(state.path()).files.len(), 2);
 
-        let gone = tempfile::tempdir().unwrap();
-        let empty_roots = [Root {
-            label: String::new(),
-            path: gone.path().into(),
-        }];
-        let stats = ensure_fresh_at(&empty_roots, state.path()).unwrap();
+        fs::remove_file(c.path().join("one.md")).unwrap();
+        fs::remove_file(c.path().join("two.md")).unwrap();
+        let stats = ensure_fresh_at(&roots, state.path()).unwrap();
         assert_eq!(
             Manifest::load(state.path()).files.len(),
             2,
@@ -9066,12 +9043,13 @@ alpha beta
         let manifest = Manifest::load(state.path());
         assert_eq!(manifest.files.len(), 2);
 
-        let empty = tempfile::tempdir().unwrap();
-        let empty_roots = [Root {
-            label: String::new(),
-            path: empty.path().into(),
-        }];
-        let d = scan_delta_at(&empty_roots, state.path(), &manifest).unwrap();
+        // Emptied IN PLACE — the same path the manifest recorded, now listing nothing, which is what
+        // an unmounted share looks like. Pointing the label at a different empty directory would be
+        // a re-point, and a re-point is deliberately not held (see
+        // `repointing_a_label_at_an_empty_directory_is_not_an_unmounted_share`).
+        std::fs::remove_file(a.path().join("one.md")).unwrap();
+        std::fs::remove_file(a.path().join("two.md")).unwrap();
+        let d = scan_delta_at(&roots, state.path(), &manifest).unwrap();
         assert!(
             d.removed.is_empty(),
             "held back, not mass-removed: {:?}",

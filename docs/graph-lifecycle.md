@@ -227,11 +227,12 @@ break that link anyway, because the target's **key** changes even though nothing
 - **Re-pointing a label** at a different directory whose layout differs — the documents under that
   label really are other documents, so the nodes grounded at the old ones have nothing to attach to.
 
-**Renaming a label is no longer one of them.** A label changed in the configuration — including the
-bare ↔ labeled move described in
-[configuration.md § Renaming a label](configuration.md#renaming-a-label) — is migrated in place by
-the next pass: the graph's rows move with the document keys, nothing is re-extracted, and nothing
-reports `ungrounded`. The rest of this section is about the changes that still break grounding.
+**Renaming a label is no longer one of them.** A label changed in the configuration is migrated in
+place by the next pass: the graph's rows move with the document keys, nothing is re-extracted, and
+nothing reports `ungrounded`. The bare ↔ labeled re-addressing is NOT a rename and does still break
+grounding — see [configuration.md § Renaming a label](configuration.md#renaming-a-label) for why
+that one direction cannot be migrated. The rest of this section is about the changes that still
+break grounding.
 
 Either way, a fresh `kb index` updates the *structural* layer to the new keys immediately — but the
 *reasoning* layer's `MENTIONS` edges still point at the old ones, so their terminals suddenly report

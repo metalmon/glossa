@@ -17,11 +17,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   every document as `unchanged`, and nothing becomes `ungrounded`: the reasoning layer's
   grounding moves with its documents, so `kb graph doctor --relink` has nothing to do.
   Extraction is roughly 90 % of a reindex, so the rename pays about a tenth of what rebuilding
-  would — on a 503-document corpus, seconds against 41. The label-free ↔ labeled move (discovery
-  or a positional `PATH` against `--root`) is a rename too, on a single-root corpus: a bare key
-  has no prefix to identify it by, so with sibling roots present there is nothing to tell the
-  unlabeled root's documents apart. Pointing an existing label at a DIFFERENT directory is not a
-  rename and is still reconciled as what it is — those documents really are other documents.
+  would — on a 503-document corpus, seconds against 41. Deliberately narrow: pointing an
+  existing label at a DIFFERENT directory is not a rename (those documents really are other
+  documents), and neither is the label-free ↔ labeled re-addressing between discovery / a
+  positional `PATH` and `--root` — a bare key has no prefix at all, so an interrupted migration
+  could not tell a key it had already moved from one it had not, while every other rename is
+  restartable exactly because its old prefix stops matching. A label with a `..` component, a
+  leading separator or a backslash is now rejected where labels are born: a label is joined onto
+  real directories, and the rename moves the notes mirror named after it.
 
 - **The corpus root set can be replaced while the service runs.** `Freshness::set_roots` swaps
   the set an embedded host serves without restarting it; the next pass reconciles the change.

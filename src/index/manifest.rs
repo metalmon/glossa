@@ -192,9 +192,17 @@ impl Manifest {
     /// A disqualified change is not refused, it is simply not a rename: the pass falls back to the
     /// full walk that reconciles any other root-set change.
     ///
-    /// The unlabeled root is a legitimate side (moving a positional root under `--root`, and back),
-    /// but only from or to a corpus of exactly ONE root — its documents are keyed by their bare
-    /// relative path, so with siblings present there is no prefix that identifies them.
+    /// **The unlabeled root is never a side of a rename**, in either direction, so the bare ↔
+    /// labeled move (a positional root going under `--root`, or coming back) still costs a full
+    /// reconciliation. Its documents are keyed by their bare relative path, so the prefix that
+    /// identifies them is the EMPTY one — it matches every key, including keys a previous,
+    /// interrupted attempt already moved, which a resumed run then prefixes twice. Every other
+    /// rename is idempotent precisely because its prefix stops matching once a key has moved, and
+    /// that is the whole crash-safety argument; a direction that cannot have it does not get to
+    /// borrow it.
+    ///
+    /// A label that could leave its own directory (`..`, absolute, or carrying a backslash) is not
+    /// renameable either — the rename MOVES the notes mirror directory named after it.
     pub fn pending_label_renames(&self, current: &[(String, String)]) -> Vec<(String, String)> {
         use std::collections::HashSet;
         if self.root_identity.is_empty() {
@@ -216,9 +224,10 @@ impl Manifest {
             if at_path.next().is_some() || configured.contains(old.as_str()) {
                 continue;
             }
-            if (old.is_empty() || label.is_empty())
-                && (self.root_identity.len() != 1 || current.len() != 1)
-            {
+            if old.is_empty() || label.is_empty() {
+                continue;
+            }
+            if !crate::root::label_is_path_safe(old) || !crate::root::label_is_path_safe(label) {
                 continue;
             }
             renames.push((old.clone(), label.clone()));
@@ -329,25 +338,38 @@ mod rename_detection_tests {
     }
 
     #[test]
-    fn the_unlabeled_root_renames_only_from_a_single_root_corpus() {
-        let one = with_identity(&[("", "/a")]);
-        assert_eq!(
-            one.pending_label_renames(&current(&[("docs", "/a")])),
-            vec![(String::new(), "docs".to_string())],
-            "a lone positional root moving under a label is a rename"
+    fn the_unlabeled_root_is_never_a_side_of_a_rename() {
+        let out = with_identity(&[("", "/a")]);
+        assert!(
+            out.pending_label_renames(&current(&[("docs", "/a")]))
+                .is_empty(),
+            "the empty prefix matches every key, so a resumed attempt would prefix keys twice"
         );
         let back = with_identity(&[("docs", "/a")]);
-        assert_eq!(
-            back.pending_label_renames(&current(&[("", "/a")])),
-            vec![("docs".to_string(), String::new())],
-            "and so is the way back"
-        );
-        let two = with_identity(&[("", "/a"), ("specs", "/b")]);
         assert!(
-            two.pending_label_renames(&current(&[("docs", "/a"), ("specs", "/b")]))
+            back.pending_label_renames(&current(&[("", "/a")]))
                 .is_empty(),
-            "with siblings present no prefix identifies the unlabeled root's documents"
+            "and the way back is refused with it, so the rule is one rule and not a direction"
         );
+    }
+
+    /// The rename moves the notes mirror DIRECTORY named after the label, so a label that can
+    /// address a directory above it is a write outside the corpus, not a rename.
+    #[test]
+    fn a_label_that_could_leave_its_own_directory_is_not_renameable() {
+        for bad in ["..", "../up", "a/../..", "/abs", "back\\slash"] {
+            let m = with_identity(&[("docs", "/a")]);
+            assert!(
+                m.pending_label_renames(&current(&[(bad, "/a")])).is_empty(),
+                "renaming TO {bad:?} must not be read as a rename"
+            );
+            let m = with_identity(&[(bad, "/a")]);
+            assert!(
+                m.pending_label_renames(&current(&[("docs", "/a")]))
+                    .is_empty(),
+                "renaming FROM {bad:?} must not be read as a rename"
+            );
+        }
     }
 }
 
