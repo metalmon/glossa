@@ -4069,10 +4069,6 @@ pub fn index_dir_at_locked_with_progress(
             }
         }
     }
-    // Captured before the reset below throws it away: a manifest that arrived with nothing in it
-    // while the index holds documents is a LOST manifest, not a first pass. See the orphan sweep
-    // after this pass's removal loop, which is the only thing that can see those documents.
-    let manifest_arrived_empty = stored.files.is_empty() && stored.notes.is_empty();
     let mut manifest = if force { Manifest::default() } else { stored };
     let schema_migrate = manifest.index_schema_version < INDEX_SCHEMA_VERSION;
     if force {
@@ -4311,8 +4307,7 @@ pub fn index_dir_at_locked_with_progress(
     //   trusted it would delete every note document the moment such a build served the state dir.
     //   `is_note` comes from the index's own `file_type` postings, not from the manifest.
     if delta.complete_walk {
-        let (orphans, held) =
-            plan_orphan_sweep(&idx, roots, &delta, &next.files, manifest_arrived_empty)?;
+        let (orphans, held) = plan_orphan_sweep(&idx, roots, state_base, &delta, &next.files)?;
         for key in &orphans {
             writer.delete_term(tantivy::Term::from_field_text(
                 idx.fields.path,
@@ -5391,38 +5386,53 @@ fn settled_dirsig(
 /// `resolve_dir_key`) to a flagged label is held back wholesale, in both `cur` and `stored` (a
 /// vanished root may be missing its keys from one map or the other), so the next freshen fully
 /// re-attempts the whole root rather than settling on the empty snapshot.
-/// Plan the orphan sweep for a pass whose manifest arrived EMPTY while the index held documents:
-/// which index keys this walk proved are gone, and which roots must be HELD instead of swept.
+/// Plan the orphan sweep for a COMPLETE walk: which index documents this walk proved are gone, and
+/// which roots must be HELD instead of swept. Returns `(keys to drop, labels to hold)`.
 ///
-/// Returns `(keys to drop, labels to hold)`. Both faces call this rather than keeping a copy each —
-/// two copies of a deletion rule drift, and the first review of the copies found three ways they
-/// were wrong in parallel.
+/// Both faces call this rather than keeping a copy each — two copies of a deletion rule drift, and
+/// the first review of the copies found three ways they were wrong in parallel.
 ///
-/// Three rules, and each exists because a whole-sweep gate could not express it:
+/// **Why a sweep exists at all.** Removal is normally `manifest.files - next.files`, so a document
+/// the manifest does not name can never be removed by it. `Manifest::load` answers a deleted or
+/// unparsable `manifest.json` with an empty default, so after a lost manifest that is EVERY document
+/// in the index: they stay searchable, referenced by nothing, and a root dropped in the same window
+/// keeps serving its documents for ever.
 ///
-/// 1. **What the WALK saw, not what the manifest ends up naming.** `next.files` is mutated after the
-///    delta: a read failure during the indexing loop removes the key. Deciding against it would have
-///    the sweep delete a document whose file is sitting on disk and merely failed to be read this
-///    pass. `delta.abs_paths` is every key the walk actually reached, and that is the witness.
-/// 2. **A root the walk found EMPTY is held, and prior population is read off the INDEX.** The
-///    empty-mount guard infers "the share went away" from "previously populated, now empty" — but it
-///    reads prior population from the manifest, and the manifest is the thing that was lost, so
-///    `had_prior` is false for every root and the guard cannot fire here at all. Gating the sweep on
-///    `delta.empty_mount_roots` was therefore a DEAD guard in exactly the situation the sweep runs.
-///    The index's own documents are the surviving evidence of prior population.
-/// 3. **A label no configured root claims is always swept.** Nothing can be unmounted about a root
-///    nobody configured, so holding there would keep a dropped root's documents for ever — and that
-///    is the very failure this sweep exists to fix.
+/// Every rule is per DOCUMENT. Three rounds of review on the per-pass gates this replaced found that
+/// each of them was either dead, wrong, or one-shot — a whole-pass skip forfeits the only pass that
+/// could ever sweep, because the next one rebuilds the manifest and the condition never holds again.
 ///
-/// Per-root rather than whole-sweep is what keeps it from being one-shot: a hold skips that root's
-/// keys and nothing else, so one blip no longer forfeits the only pass that could ever sweep (the
-/// next one rebuilds the manifest, and then `manifest_arrived_empty` is false for ever).
+/// - **Decide against what the WALK saw, not what the pass ends up writing.** `next.files` is
+///   mutated after the delta: a read failure during the indexing loop removes the key. Deciding
+///   against it deletes a document whose file is sitting on disk and merely failed to be read.
+///   `delta.abs_paths` is every key the walk actually reached.
+/// - **A transient `stat` is not evidence of absence.** With no manifest entry to fall back on — the
+///   lost-manifest case, which is the case this runs in — such a key reaches NEITHER witness above,
+///   only `delta.stat_failed`. The file is there and the index has its document.
+/// - **A configured root that listed NOTHING is held, and prior population is read off the INDEX.**
+///   The empty-mount guard infers "the share went away" from "previously populated, now empty", but
+///   it reads prior population from the manifest — the thing that was lost — so `had_prior` is false
+///   for every root here and `delta.empty_mount_roots` is always empty. Gating on that list looked
+///   careful and protected nothing. The index's own documents are the evidence that survives.
+/// - **A label no configured root claims is always dropped.** Nothing about it can be unmounted and
+///   nothing will ever refresh it. This is also what eventually cleans up a root held under a lost
+///   manifest: a held root contributes nothing to the rebuilt manifest, so removing it from the
+///   configuration has to be enough on its own.
+/// - **Under a root the walk DID cover, a key the walk did not find is gone.** Manifest or no
+///   manifest, a successful walk of that root is the evidence.
+/// - **Notes are dropped only when the file is really absent.** `manifest.notes` is filled behind the
+///   `notebook` feature, so a build without it has an empty map and no business concluding the
+///   agent's notes vanished; and even with the feature, absence from `next.notes` can mean the notes
+///   walk did not reach it rather than that it is gone. So the note's own file is stat'd before its
+///   document is dropped.
+// `state_base` is read only by the notes rule, which compiles only with `notebook`.
+#[cfg_attr(not(feature = "notebook"), allow(unused_variables))]
 fn plan_orphan_sweep(
     idx: &DocIndex,
     roots: &[crate::root::Root],
+    state_base: &Path,
     delta: &Delta,
     walked_files: &BTreeMap<String, FileSig>,
-    manifest_arrived_empty: bool,
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     // Labels this walk reached at least one file under. `abs_paths` is populated only by a walk that
     // actually stat'd something, so a label absent here contributed nothing.
@@ -5433,43 +5443,38 @@ fn plan_orphan_sweep(
         .collect();
     let configured: std::collections::HashSet<&str> =
         roots.iter().map(|r| r.label.as_str()).collect();
+    let blipped: std::collections::HashSet<&str> =
+        delta.stat_failed.iter().map(|k| k.as_str()).collect();
+    // Only the notes rule reads it, and that rule compiles only with the feature.
+    #[cfg(feature = "notebook")]
+    let notes_root = state_base.join(".glossa").join("notes");
     let mut drop_keys: Vec<String> = Vec::new();
     let mut held: Vec<String> = Vec::new();
     for dc in idx.doc_chunks()? {
         if dc.is_note {
-            // A note's own key is its path under `.glossa/notes`, and `scan_delta_at` fills
-            // `next.notes` unconditionally — but only where the feature compiles it. A build without
-            // `notebook` has an empty notes map and no business deciding that every note the agent
-            // wrote has disappeared.
             #[cfg(feature = "notebook")]
-            if !delta.next.notes.contains_key(&dc.key) {
+            if !delta.next.notes.contains_key(&dc.key)
+                && !notes_root.join(&dc.key).exists()
+                && !blipped.contains(dc.key.as_str())
+            {
                 drop_keys.push(dc.key);
             }
             continue;
         }
-        if delta.abs_paths.contains_key(&dc.key) || walked_files.contains_key(&dc.key) {
+        if blipped.contains(dc.key.as_str())
+            || delta.abs_paths.contains_key(&dc.key)
+            || walked_files.contains_key(&dc.key)
+        {
             continue;
         }
         let label = split_doc_key(&dc.key, roots).0.to_string();
         if !configured.contains(label.as_str()) {
-            // Rule 3, and the one rule that holds whether or not the manifest arrived empty: a label
-            // nobody configured can never be refreshed and can never be unmounted. This is also how a
-            // root HELD under a lost manifest is eventually cleaned up — a held root contributes
-            // nothing to the rebuilt manifest, so the next pass no longer sees an empty one and the
-            // rules below stop running, leaving its documents tracked by nothing. Dropping the root
-            // from the configuration then has to be enough on its own.
             drop_keys.push(dc.key);
-            continue;
-        }
-        if !manifest_arrived_empty {
-            // With a manifest in hand, `delta.removed` already named everything it knows is gone.
-            // Anything left is a key the manifest does not mention under a root it does mention,
-            // which this pass has no evidence about either way.
             continue;
         }
         if !walked_labels.contains(&label) {
             // Configured, holds documents, and this walk found nothing under it: the shape of a
-            // share that is mounted-but-empty or has just gone away. Hold the root, sweep nothing
+            // share that is mounted-but-empty or has just gone away. Hold the root and sweep nothing
             // of it; `hold_back_empty_mount_roots` keeps its dirs unsettled so the next pass
             // re-attempts the walk instead of settling on the empty snapshot.
             if !held.contains(&label) {
@@ -5783,8 +5788,7 @@ pub fn reindex_dirs_at_locked_with_progress(
     // SERVED host runs, so a sweep only `kb index` performed would leave a served corpus answering
     // from documents nothing tracks until somebody happened to run the CLI.
     if delta.complete_walk {
-        let (orphans, held) =
-            plan_orphan_sweep(&idx, roots, &delta, &next.files, manifest_arrived_empty)?;
+        let (orphans, held) = plan_orphan_sweep(&idx, roots, state_base, &delta, &next.files)?;
         for key in &orphans {
             writer.delete_term(tantivy::Term::from_field_text(
                 idx.fields.path,
@@ -7518,6 +7522,45 @@ dropterm beta
         assert!(
             stats.empty_mount_holds > 0,
             "the hold must be reported, so an operator sees why nothing was dropped: {stats:?}"
+        );
+    }
+
+    /// A transient `stat` is not evidence of absence, and under a lost manifest it is the ONLY thing
+    /// such a document leaves behind. The transient branch falls back to the manifest entry to carry
+    /// the file forward — with the manifest gone there is no entry, so the key reaches neither
+    /// `next.files` nor `abs_paths`, only `delta.stat_failed`. The file is on disk and the index has
+    /// its document, so a sweep that read only the first two witnesses deleted it.
+    #[test]
+    fn a_transient_stat_under_a_lost_manifest_does_not_look_like_an_absent_document() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(corpus.path().join("blip.md"), "# Blip\n\nblipterm\n").unwrap();
+        fs::write(corpus.path().join("ok.md"), "# Ok\n\nokterm\n").unwrap();
+        let roots = [Root {
+            label: "docs".into(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), false).unwrap();
+
+        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
+        read_fault::arm_stat(
+            &corpus.path().join("blip.md"),
+            1,
+            std::io::ErrorKind::TimedOut,
+            None,
+        );
+        let stats = index_dir_at(&roots, state.path(), false).unwrap();
+        read_fault::clear();
+
+        let after = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
+        assert!(
+            !after.search("blipterm", 10).unwrap().is_empty(),
+            "a blipped stat deleted a document that is sitting on disk: {stats:?}"
+        );
+        assert!(
+            !after.search("okterm", 10).unwrap().is_empty(),
+            "and its healthy sibling must be untouched: {stats:?}"
         );
     }
 
