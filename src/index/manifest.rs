@@ -357,7 +357,7 @@ mod rename_detection_tests {
     /// address a directory above it is a write outside the corpus, not a rename.
     #[test]
     fn a_label_that_could_leave_its_own_directory_is_not_renameable() {
-        for bad in ["..", "../up", "a/../..", "/abs", "back\\slash"] {
+        for bad in ["..", "../up", "a/../..", "/abs", "back\\slash", "team/docs"] {
             let m = with_identity(&[("docs", "/a")]);
             assert!(
                 m.pending_label_renames(&current(&[(bad, "/a")])).is_empty(),

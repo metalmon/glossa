@@ -1442,10 +1442,10 @@ fn dirsig_corpus_prefix(label: &str) -> String {
 
 /// `key` with the prefix `from` replaced by `to`, or `None` when it does not carry `from`.
 ///
-/// A literal prefix match, never `split_once('/')`: a label may itself contain `/` (only `:` is
-/// rejected — see `root::validate_label`), so the first segment of a key is not necessarily its
-/// whole label. An empty `from` matches every key, which is what moving the unlabeled root under a
-/// label means.
+/// A literal prefix match, with `from` already carrying its trailing separator. A label is one path
+/// segment (`root::label_is_path_safe`), so `split_once('/')` would also work on today's keys — this
+/// form is used because it says what it means and stays correct if the key shape ever grows a
+/// segment. An empty `from` matches every key, which is why no rename is allowed to have one.
 fn repoint_key(key: &str, from: &str, to: &str) -> Option<String> {
     key.strip_prefix(from).map(|rest| format!("{to}{rest}"))
 }
@@ -4015,20 +4015,37 @@ pub fn index_dir_at_locked_with_progress(
     // The index's own documents are the surviving evidence. A genuine first pass opens an empty index
     // here and answers "nothing", which keeps the useful partial first pass — index the roots you can
     // reach, name the ones you cannot — exactly as before.
-    let indexed_labels: std::collections::HashSet<String> = if stored.files.is_empty() {
-        DocIndex::open_or_create_at(roots, state_base)
-            .ok()
-            .and_then(|i| i.doc_chunks().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|dc| !dc.is_note)
-            .map(|dc| split_doc_key(&dc.key, roots).0.to_string())
-            .collect()
+    //
+    // `None` means the index could not be READ, which is not the same as holding nothing — and the
+    // difference decides a deletion, so it fails closed: unknown is treated as "every root was
+    // populated", which refuses the rebuild instead of performing it blind. Computed whenever a wipe
+    // is in prospect (`force` included), not only when the manifest is empty: a root the index holds
+    // and the manifest does not is exactly the state a previous lost-manifest pass can leave behind.
+    let wipe_in_prospect = force || stored.index_schema_version < INDEX_SCHEMA_VERSION;
+    let indexed_labels: Option<std::collections::HashSet<String>> = if wipe_in_prospect {
+        match DocIndex::open_or_create_at(roots, state_base).and_then(|i| i.doc_chunks()) {
+            Ok(chunks) => Some(
+                chunks
+                    .into_iter()
+                    .filter(|dc| !dc.is_note)
+                    .map(|dc| split_doc_key(&dc.key, roots).0.to_string())
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "could not read the index to tell whether this corpus was already populated; \
+                     treating every root as populated, which refuses a rebuild rather than risking one"
+                );
+                None
+            }
+        }
     } else {
-        std::collections::HashSet::new()
+        Some(std::collections::HashSet::new())
     };
-    let had_prior_anywhere = !stored.files.is_empty() || !indexed_labels.is_empty();
-    if (force || stored.index_schema_version < INDEX_SCHEMA_VERSION) && had_prior_anywhere {
+    let had_prior_anywhere =
+        !stored.files.is_empty() || indexed_labels.as_ref().is_none_or(|l| !l.is_empty());
+    if wipe_in_prospect && had_prior_anywhere {
         let unreadable = crate::root::unreadable_roots(roots);
         if !unreadable.is_empty() {
             // Paths and OS error text go to the log, which is the operator's side of the fence;
@@ -4070,7 +4087,7 @@ pub fn index_dir_at_locked_with_progress(
                         .files
                         .keys()
                         .any(|k| split_doc_key(k, roots).0 == r.label)
-                        || indexed_labels.contains(&r.label)
+                        || indexed_labels.as_ref().is_none_or(|l| l.contains(&r.label))
                 })
                 .filter(|r| {
                     std::fs::read_dir(abs_root(&r.path))
