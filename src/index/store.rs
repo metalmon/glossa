@@ -2545,7 +2545,29 @@ pub fn scan_delta_at(
     // Labels now pointing somewhere other than where this manifest's signatures were taken. Their
     // recorded mtime+size describe another directory, so "unchanged" cannot be believed for them —
     // see `Manifest::repointed_labels` for the copy-of-a-tree case that makes this concrete.
-    let repointed = manifest.repointed_labels(&root_identity(roots));
+    // Only a POSITIVELY READABLE new path counts as a re-point, and that qualifier is the whole
+    // difference between a protective inference and a destructive one.
+    //
+    // `abs_root` falls back to the path as given when canonicalization fails. So a root reached
+    // through a symlink whose target has vanished produces a different string than the canonical one
+    // recorded while the target existed — the label then LOOKS re-pointed, the empty-mount hold
+    // below is bypassed as "deliberate", the walk finds nothing, and every document under it is
+    // deleted. A vanished mount is exactly the case that hold exists for, and bypassing it there
+    // turns the guard into the destructive sync it was built to prevent.
+    //
+    // So a label is re-pointed only when the new path canonicalizes AND lists: a directory we can
+    // see is a directory somebody chose, and anything else keeps the hold.
+    let repointed: std::collections::HashSet<String> = manifest
+        .repointed_labels(&root_identity(roots))
+        .into_iter()
+        .filter(|label| {
+            roots.iter().any(|r| {
+                &r.label == label
+                    && canonicalize_stripped(&r.path).is_some()
+                    && std::fs::read_dir(&r.path).is_ok()
+            })
+        })
+        .collect();
     for r in roots {
         let root_abs = abs_root(&r.path);
         let before = d.next.files.len();
@@ -5882,6 +5904,50 @@ alpha
             out,
             PassOutcome::Fresh,
             "nothing on disk moved, so the gate answers before the scan — the unknown record is              not what decides here"
+        );
+    }
+
+    /// A root whose path no longer resolves must NOT read as re-pointed. `abs_root` hands back the
+    /// path as given when canonicalization fails, so an unresolvable root produces a different
+    /// identity string than the canonical one recorded earlier — and treating that as "somebody
+    /// aimed this elsewhere" bypasses the empty-mount hold and deletes the corpus. A vanished mount
+    /// is the case that hold exists for.
+    #[test]
+    fn an_unresolvable_root_is_held_not_treated_as_repointed() {
+        use crate::root::Root;
+        let real = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            real.path().join("m.md"),
+            "# M
+
+mountterm
+",
+        )
+        .unwrap();
+
+        let as_real = vec![Root {
+            label: "share".into(),
+            path: real.path().into(),
+        }];
+        index_dir_at(&as_real, state.path(), false).unwrap();
+        let idx = DocIndex::open_or_create_at(&as_real, state.path()).unwrap();
+        assert!(!idx.search("mountterm", 10).unwrap().is_empty());
+
+        // The same label, now naming a path that does not exist — an unmounted share, not a choice.
+        let gone = real.path().join("no-such-mount-point");
+        let as_gone = vec![Root {
+            label: "share".into(),
+            path: gone.clone(),
+        }];
+        assert!(!gone.exists(), "the test needs this path to be absent");
+
+        let stats = index_dir_at(&as_gone, state.path(), false).unwrap();
+        let after = DocIndex::open_or_create_at(&as_gone, state.path()).unwrap();
+        assert!(
+            !after.search("mountterm", 10).unwrap().is_empty(),
+            "an unreachable root must HOLD its documents, not have them deleted — {} holds              reported",
+            stats.empty_mount_holds
         );
     }
 
