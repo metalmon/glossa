@@ -112,13 +112,32 @@ appears only when you opt into one via `--root`:
   label explicitly instead of deriving it from the basename. This exists for multi-root setups and
   network/shared corpora where a stable, explicit name matters more than brevity.
 
-**Pick one way to address a given corpus and stay consistent.** Switching a corpus between bare
-addressing (discovery or a positional path) and labeled addressing (`--root`) changes every
-document's key — `manual.pdf` becomes `plc/manual.pdf` or back again — which breaks any
-reasoning-layer grounding built under the old key form, even though the file itself never moved. If
-that happens, it's non-destructively recoverable: see
-[graph-lifecycle.md § You relabeled the corpus, or moved a document between
-folders](graph-lifecycle.md#you-relabeled-the-corpus-or-moved-a-document-between-folders).
+### Renaming a label
+
+**Renaming a root's label costs no reindex.** Change `plc` to `controllers` in the configuration
+and the next pass *migrates* the corpus instead of rebuilding it: every document key, every graph
+row, the notes mirror and the manifest are rewritten from `plc/` to `controllers/`, and not one
+file is re-read. The pass then reports every document as `unchanged`. Nothing becomes ungrounded —
+the reasoning layer's grounding moves with its documents, so `kb graph doctor --relink` has nothing
+to do.
+
+The same applies to switching a corpus between bare addressing (discovery or a positional path) and
+labeled addressing (`--root`), in either direction — `manual.pdf` ↔ `plc/manual.pdf` — as long as
+the corpus has exactly ONE root. A bare key has no prefix to identify it by, so with sibling roots
+present there is no way to tell which documents belong to the unlabeled one, and the change is
+reconciled the slow way instead.
+
+Three changes are **not** renames, and each is reconciled as what it is:
+
+- **Pointing an existing label at a different directory** — the label is the same, the documents
+  are not. The old directory's documents are removed and the new one's are indexed.
+- **Adding a second label to a path that keeps its first** — that is a new root.
+- **Swapping two labels, or splitting one path across two labels** — ambiguous by construction, so
+  neither is read as a rename.
+
+Only the label moves. **Renaming the DIRECTORY a label points at is a different change** — the
+relative paths beneath it are unchanged, so its keys are unchanged, but the identity recorded for
+that label is not, and the pass reconciles it as a re-point.
 
 **Multiple roots** each need a distinct label — a key is `label/relpath` — since two roots sharing
 a label would collide on the same keys.

@@ -1420,6 +1420,234 @@ pub(crate) fn strip_section_anchor(input: &str) -> String {
 /// its path — the set reads as unchanged while the old path's documents sit under the keys the new
 /// path now writes. Sorted because the caller's order is not meaningful, and an unsorted comparison
 /// would re-walk a corpus over a re-ordering that changed nothing.
+/// The key prefix a label contributes to every document key it owns. Empty for the unlabeled root,
+/// whose documents are keyed by their bare relative path.
+fn label_key_prefix(label: &str) -> String {
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!("{label}/")
+    }
+}
+
+/// The dirsig key prefix a label's corpus directories carry — see `collect_dir_mtimes`, which
+/// builds them as `c:<label>:<rel>`, and `c:<rel>` for the unlabeled root.
+fn dirsig_corpus_prefix(label: &str) -> String {
+    if label.is_empty() {
+        "c:".to_string()
+    } else {
+        format!("c:{label}:")
+    }
+}
+
+/// `key` with the prefix `from` replaced by `to`, or `None` when it does not carry `from`.
+///
+/// A literal prefix match, never `split_once('/')`: a label may itself contain `/` (only `:` is
+/// rejected — see `root::validate_label`), so the first segment of a key is not necessarily its
+/// whole label. An empty `from` matches every key, which is what moving the unlabeled root under a
+/// label means.
+fn repoint_key(key: &str, from: &str, to: &str) -> Option<String> {
+    key.strip_prefix(from).map(|rest| format!("{to}{rest}"))
+}
+
+/// Move the notes mirror of a renamed label. A note lives at `.glossa/notes/<doc key>/<file>`, so a
+/// label owns the subtree named after it and the rename is one directory rename.
+///
+/// The unlabeled root is the exception in both directions: its documents are keyed by their bare
+/// relative path, so it owns the notes ROOT rather than a directory of its own and there is no
+/// directory to rename — the entries move instead. Reachable only for a single-root corpus, the
+/// only shape `pending_label_renames` admits an unlabeled side from.
+fn rename_notes_mirror(state_base: &Path, old: &str, new: &str) -> anyhow::Result<()> {
+    let notes = state_base.join(".glossa").join("notes");
+    if !notes.is_dir() {
+        return Ok(());
+    }
+    let src = if old.is_empty() {
+        notes.clone()
+    } else {
+        notes.join(old)
+    };
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let dst = if new.is_empty() {
+        notes.clone()
+    } else {
+        notes.join(new)
+    };
+    if old.is_empty() {
+        // Everything under the notes root becomes the new label's subtree. Done by moving the whole
+        // root aside first: moving entry by entry into a directory that is itself an entry of the
+        // source cannot be made unambiguous.
+        let aside = notes.with_file_name("notes.renaming");
+        let _ = std::fs::remove_dir_all(&aside);
+        std::fs::rename(&notes, &aside).context("move the notes root aside")?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).context("recreate the notes root")?;
+        }
+        return std::fs::rename(&aside, &dst).context("move the notes under the new label");
+    }
+    if new.is_empty() {
+        // The label's subtree becomes the notes root's own contents. A name already there belongs to
+        // a document this rename is not touching, so a collision is refused, not resolved.
+        for e in std::fs::read_dir(&src).context("read the renamed label's notes")? {
+            let e = e.context("read the renamed label's notes")?;
+            let target = notes.join(e.file_name());
+            anyhow::ensure!(
+                !target.exists(),
+                "cannot unlabel the corpus root: its notes mirror would overwrite {}",
+                target.display()
+            );
+            std::fs::rename(e.path(), &target).context("move a note mirror to the notes root")?;
+        }
+        let _ = std::fs::remove_dir(&src);
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !dst.exists(),
+        "cannot rename the corpus root to {new}: its notes mirror already exists at {}",
+        dst.display()
+    );
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).context("create the new label's notes parent")?;
+    }
+    std::fs::rename(&src, &dst).context("rename the notes mirror")
+}
+
+/// Repoint the directory signature for a set of label renames, and re-stamp the identity it records.
+///
+/// Best-effort on the read: the dirsig is a cache, and a pass that cannot read it re-diffs and
+/// settles it. What must NOT happen is leaving it keyed by labels that are gone — a departed `c:`
+/// key reads as a removed directory and takes the whole corpus with it.
+fn rewrite_dirsig_for_renames(
+    state_base: &Path,
+    renames: &[(String, String)],
+    identity: &[(String, String)],
+) {
+    let Some(map) = read_dirsig(state_base) else {
+        return;
+    };
+    // Per rename: the corpus prefix, the label's own notes key, and the notes prefix beneath it.
+    let rules: Vec<(String, String, String, String, String, String)> = renames
+        .iter()
+        .map(|(old, new)| {
+            (
+                dirsig_corpus_prefix(old),
+                dirsig_corpus_prefix(new),
+                format!("n:{old}"),
+                format!("n:{new}"),
+                format!("n:{}", label_key_prefix(old)),
+                format!("n:{}", label_key_prefix(new)),
+            )
+        })
+        .collect();
+    let mut next: BTreeMap<String, DirSig> = BTreeMap::new();
+    for (key, sig) in map {
+        let mut moved = None;
+        for (cfrom, cto, ndir_from, ndir_to, nfrom, nto) in &rules {
+            if let Some(k) = repoint_key(&key, cfrom, cto) {
+                moved = Some(k);
+                break;
+            }
+            if &key == ndir_from {
+                moved = Some(ndir_to.clone());
+                break;
+            }
+            if let Some(k) = repoint_key(&key, nfrom, nto) {
+                moved = Some(k);
+                break;
+            }
+        }
+        next.insert(moved.unwrap_or(key), sig);
+    }
+    // The identity entry is a hash, not a key, so no rewrite above reaches it — and leaving the old
+    // hash would make the very next pass read the root set as changed and fall back to the full
+    // walk, which is the cost this whole operation exists to avoid.
+    next.insert("r:".to_string(), root_identity_sig_of(identity));
+    write_dirsig(state_base, &next);
+}
+
+/// Repoint every manifest key that carries `from` so it carries `to`.
+fn repoint_manifest_keys(manifest: &mut Manifest, from: &str, to: &str) {
+    let repoint = |k: String| -> String { repoint_key(&k, from, to).unwrap_or(k) };
+    manifest.files = std::mem::take(&mut manifest.files)
+        .into_iter()
+        .map(|(k, v)| (repoint(k), v))
+        .collect();
+    manifest.notes = std::mem::take(&mut manifest.notes)
+        .into_iter()
+        .map(|(k, v)| (repoint(k), v))
+        .collect();
+    // `(src, raw_target)`: the source is a document key and moves; the target is the link text as
+    // the document wrote it, which a rename does not change.
+    for (src, _) in manifest.unresolved_links.iter_mut() {
+        if let Some(next) = repoint_key(src, from, to) {
+            *src = next;
+        }
+    }
+}
+
+/// Carry out every label rename the configuration asks for, and return the manifest recording the
+/// new identity — SAVED by this function, because the manifest write is the last step.
+///
+/// Nothing is re-extracted: a label rename moves the label half of every document key and leaves the
+/// documents, their text and their meaning untouched. The five stores that embed a key are rewritten
+/// in place — tantivy (documents AND notes), `graph.sqlite`, the notes mirror, the dirsig and the
+/// manifest.
+///
+/// **The ordering is the crash-safety argument, and the manifest goes LAST because the manifest is
+/// the detector.** While it still records the old label, a re-run finds the same rename pending and
+/// redoes it — and every earlier step is a no-op the second time: no key carries the old prefix, no
+/// row matches it, the notes directory is already moved. So a crash before the manifest write leaves
+/// a state the next pass finishes, and one after it leaves the finished state. No shared transaction
+/// is needed, and none exists: an index commit, a sqlite transaction, a directory rename and two
+/// JSON files cannot be committed together.
+///
+/// Callers must hold the index lock. A freshen interleaving here would see the new label on disk
+/// against the old one in the manifest and call the whole corpus `added` — the exact failure this
+/// replaces.
+fn apply_label_renames_locked(
+    roots: &[crate::root::Root],
+    state_base: &Path,
+    mut manifest: Manifest,
+    idx: &DocIndex,
+    graph: &crate::graph::store::GraphStore,
+) -> anyhow::Result<Manifest> {
+    let identity = root_identity(roots);
+    let renames = manifest.pending_label_renames(&identity);
+    if renames.is_empty() {
+        return Ok(manifest);
+    }
+    let shown = |l: &str| {
+        if l.is_empty() {
+            "<unlabeled>".to_string()
+        } else {
+            l.to_string()
+        }
+    };
+    for (old, new) in &renames {
+        let t0 = std::time::Instant::now();
+        let from = label_key_prefix(old);
+        let to = label_key_prefix(new);
+        let chunks = idx.rename_key_prefix(&from, &to)?;
+        let nodes = graph.rename_key_prefix(&from, &to)?;
+        rename_notes_mirror(state_base, old, new)?;
+        repoint_manifest_keys(&mut manifest, &from, &to);
+        tracing::info!(
+            old = %shown(old),
+            new = %shown(new),
+            chunks,
+            nodes,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "corpus root renamed in place; nothing was re-extracted"
+        );
+    }
+    manifest.root_identity = identity;
+    rewrite_dirsig_for_renames(state_base, &renames, &manifest.root_identity);
+    manifest.save(state_base)?;
+    Ok(manifest)
+}
+
 fn root_identity(roots: &[crate::root::Root]) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = roots
         .iter()
@@ -1990,6 +2218,155 @@ pub(crate) mod stored_fetch_probe {
 }
 
 impl DocIndex {
+    /// Every live document key that carries `key_prefix`, read from the term dictionary.
+    ///
+    /// Cheap on purpose: `path` is a `STRING` field, so one key is one term, and this answers from
+    /// the dictionary plus a liveness probe of each term's first posting — no stored record is
+    /// fetched. An empty prefix returns every key.
+    fn keys_with_prefix(&self, key_prefix: &str) -> anyhow::Result<Vec<String>> {
+        use tantivy::termdict::TermDictionary;
+        use tantivy::DocSet;
+        let searcher = self.reader.searcher();
+        let mut keys: BTreeMap<String, ()> = BTreeMap::new();
+        for seg in searcher.segment_readers() {
+            let inv = seg.inverted_index(self.fields.path)?;
+            let dict: &TermDictionary = inv.terms();
+            let mut stream = dict.stream()?;
+            while stream.advance() {
+                let Ok(key) = std::str::from_utf8(stream.key()) else {
+                    continue;
+                };
+                if !key.starts_with(key_prefix) {
+                    continue;
+                }
+                let info = stream.value();
+                let mut postings = inv
+                    .read_postings_from_terminfo(info, IndexRecordOption::Basic)
+                    .map_err(|e| anyhow::anyhow!("read postings for {key}: {e}"))?;
+                // A key whose every posting is tombstoned is a document this segment no longer
+                // holds; moving it would resurrect it.
+                let mut live = false;
+                loop {
+                    let doc = postings.doc();
+                    if doc == tantivy::TERMINATED {
+                        break;
+                    }
+                    if !seg.is_deleted(doc) {
+                        live = true;
+                        break;
+                    }
+                    postings.advance();
+                }
+                if live {
+                    keys.insert(key.to_string(), ());
+                }
+            }
+        }
+        Ok(keys.into_keys().collect())
+    }
+
+    /// Move every chunk whose key carries `from` to the same key under `to`, by reading the
+    /// documents back out of the index and re-adding them. Returns the number of chunks moved.
+    ///
+    /// **Nothing is re-extracted.** That is sound, and it rests on one property of the schema: the
+    /// two fields it does NOT store, `body_trigrams` and `gate_terms`, are fed the IDENTICAL string
+    /// as `body`, which it does store — both write sites hand one `c.text` to all three. Tokenizers
+    /// are deterministic, so the postings rebuilt from the read-back body are exactly the ones
+    /// indexing produced; `location`, `file_type` and `ord` are stored and re-added verbatim. A
+    /// field added to the schema later that is indexed-only and NOT derived from `body` breaks this
+    /// and must bump `INDEX_SCHEMA_VERSION` instead.
+    ///
+    /// Committed in batches bounded by the body bytes they hold, so renaming a large corpus does
+    /// not pull its whole text into memory. Interrupting it is safe: a key that has already moved
+    /// no longer carries `from`, so a re-run picks up exactly the remainder. The one exception is
+    /// an EMPTY `from` — the unlabeled root moving under a label — where every key matches,
+    /// including the ones already moved, and a resumed run could not tell them apart; that case
+    /// commits once, as a whole, and holds its corpus in memory while it does.
+    pub(crate) fn rename_key_prefix(&self, from: &str, to: &str) -> anyhow::Result<usize> {
+        use tantivy::collector::DocSetCollector;
+        use tantivy::query::TermQuery;
+        let keys = self.keys_with_prefix(from)?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let batch_bytes: usize = if from.is_empty() {
+            usize::MAX
+        } else {
+            32 * 1024 * 1024
+        };
+        let mut writer = with_writer_retry(|| self.index.writer(50_000_000))?;
+        let mut moved = 0usize;
+        let mut i = 0usize;
+        while i < keys.len() {
+            // A fresh searcher per batch: earlier batches have already committed, and the segments
+            // the previous snapshot read may be gone. Keys not yet moved are still under `from`.
+            self.reader.reload()?;
+            let searcher = self.reader.searcher();
+            let start = i;
+            let mut bytes = 0usize;
+            // (new key, location, file_type, ord, body) — everything the re-add needs.
+            let mut batch: Vec<(String, String, String, u64, String)> = Vec::new();
+            while i < keys.len() {
+                let key = &keys[i];
+                i += 1;
+                let Some(next_key) = repoint_key(key, from, to) else {
+                    continue;
+                };
+                let q = TermQuery::new(
+                    tantivy::Term::from_field_text(self.fields.path, key),
+                    IndexRecordOption::Basic,
+                );
+                for addr in searcher.search(&q, &DocSetCollector)? {
+                    let d: TantivyDocument = searcher.doc(addr)?;
+                    let s = |fld| {
+                        d.get_first(fld)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let body = s(self.fields.body);
+                    bytes += body.len();
+                    batch.push((
+                        next_key.clone(),
+                        s(self.fields.location),
+                        s(self.fields.file_type),
+                        d.get_first(self.fields.ord)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        body,
+                    ));
+                }
+                if bytes >= batch_bytes {
+                    break;
+                }
+            }
+            // Delete before add, in one commit: tantivy applies a delete only to documents whose
+            // opstamp precedes it, so the re-added documents survive it. Same order, same reason,
+            // as `write_chunks_and_delete`.
+            for key in &keys[start..i] {
+                writer.delete_term(tantivy::Term::from_field_text(
+                    self.fields.path,
+                    key.as_str(),
+                ));
+            }
+            for (path, location, file_type, ord, body) in &batch {
+                writer.add_document(doc!(
+                    self.fields.body => body.clone(),
+                    self.fields.body_trigrams => body.clone(),
+                    self.fields.path => path.clone(),
+                    self.fields.location => location.clone(),
+                    self.fields.file_type => file_type.clone(),
+                    self.fields.ord => *ord,
+                    self.fields.gate_terms => body.clone(),
+                ))?;
+            }
+            moved += batch.len();
+            writer.commit()?;
+        }
+        self.reader.reload()?;
+        Ok(moved)
+    }
+
     /// Visit every stored chunk: `f(path, ord, file_type, body)`. Used by grep's full scan.
     ///
     /// Costs a stored-record fetch per chunk. A caller that does not need the BODY wants
@@ -3721,6 +4098,18 @@ pub fn index_dir_at_locked_with_progress(
     if force || schema_migrate {
         graph.delete_auto()?;
     }
+    // A label the configuration RENAMED is not a root that left and another that arrived: the
+    // documents are the same documents at the same paths, and only the label half of their keys
+    // moved. Rewrite the five stores that embed a key, in place, and the pass below then finds a
+    // corpus whose keys already match the configuration and nothing to re-extract.
+    //
+    // Skipped under `force` and under a schema migration, which have already emptied the manifest
+    // and the index: with nothing left to move, every document is re-extracted anyway — and the
+    // guards above read `stored.files` through `split_doc_key`, which cannot resolve a label the
+    // configuration no longer has.
+    if !force && !schema_migrate {
+        manifest = apply_label_renames_locked(roots, state_base, manifest, &idx, &graph)?;
+    }
     // The delta drives everything below in a single tree walk (over ALL roots): the hot-path gate
     // skips all work when nothing changed, the walk-free indexing loop re-extracts just
     // `delta.changed`, and the notes pass reuses the same `notes_changed`/`notes_removed`. Under
@@ -5073,8 +5462,16 @@ pub fn reindex_dirs_at_locked_with_progress(
     ensure_type_whitelist(roots, state_base);
     let idx = DocIndex::open_or_create_at(roots, state_base)?;
     let graph = crate::graph::store::GraphStore::open(state_base)?;
+    // Same first step as the full pass, and needed on this face too: the freshness pass is what a
+    // served host actually runs, so a rename noticed only by `kb index` would cost that host the
+    // full-walk fallback `scan_scoped_delta_at` takes on a changed root identity.
+    //
+    // BEFORE this pass's writer, not after: tantivy allows one `IndexWriter` per index at a time,
+    // and the rename opens its own to commit in batches. Holding both would deadlock on the
+    // writer lock for however long `with_writer_retry` keeps trying, and then fail the pass.
+    let manifest =
+        apply_label_renames_locked(roots, state_base, Manifest::load(state_base), &idx, &graph)?;
     let mut writer = with_writer_retry(|| idx.index.writer(50_000_000))?;
-    let manifest = Manifest::load(state_base);
     let mut stats = IndexStats::default();
     // Files we actually (re)indexed this pass, with the signature we captured — re-stat'd at the
     // end so a file that changed WHILE we were indexing it holds back its dir's dirsig entry.
@@ -6110,6 +6507,211 @@ blueterm x
         assert!(
             after.search("redterm", 10).unwrap().is_empty(),
             "and the previous directory's text must be gone — a matching mtime and size is not              evidence about a directory the signature was never taken in"
+        );
+    }
+
+    /// Renaming a label must move the documents, not re-extract them. The proof is the pass's own
+    /// counters: a rename that worked reports every document as UNCHANGED, because the delta finds
+    /// the manifest already keyed the way the configuration now is.
+    #[test]
+    fn renaming_a_label_moves_its_documents_without_re_extracting_them() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(corpus.path().join("a.md"), "# A\n\nrenameterm one\n").unwrap();
+        fs::write(corpus.path().join("b.md"), "# B\n\nrenameterm two\n").unwrap();
+
+        let before = vec![Root {
+            label: "docs".into(),
+            path: corpus.path().into(),
+        }];
+        let first = index_dir_at(&before, state.path(), false).unwrap();
+        assert_eq!(first.added, 2, "the first pass indexes both documents");
+
+        let after_roots = vec![Root {
+            label: "guides".into(),
+            path: corpus.path().into(),
+        }];
+        let second = index_dir_at(&after_roots, state.path(), false).unwrap();
+        assert_eq!(
+            (second.added, second.removed),
+            (0, 0),
+            "a rename re-extracts nothing and deletes nothing"
+        );
+        assert_eq!(
+            second.unchanged, 2,
+            "both documents are carried over under the new label"
+        );
+
+        let keys: Vec<String> = Manifest::load(state.path()).files.keys().cloned().collect();
+        assert_eq!(
+            keys,
+            vec!["guides/a.md".to_string(), "guides/b.md".to_string()],
+            "the manifest keys carry the new label"
+        );
+        assert_eq!(
+            Manifest::load(state.path()).root_identity.len(),
+            1,
+            "and the identity it records is the new one"
+        );
+
+        let idx = DocIndex::open_or_create_at(&after_roots, state.path()).unwrap();
+        let hits = idx.search("renameterm", 10).unwrap();
+        assert_eq!(hits.len(), 2, "both documents are still retrievable");
+        for h in &hits {
+            assert!(
+                h.path.starts_with("guides/"),
+                "a hit still keyed by the old label: {}",
+                h.path
+            );
+        }
+    }
+
+    /// The graph is the half a re-extraction would have rebuilt for free, and a rename does not
+    /// re-extract — so the rewrite has to reach it. Structural nodes are keyed `<doc key>#<ord>`
+    /// and their provenance carries the bare key; both move.
+    #[test]
+    fn renaming_a_label_moves_the_graph_rows_with_the_documents() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(
+            corpus.path().join("a.md"),
+            "# Heading one\n\ngraphterm\n\n## Heading two\n\nmore graphterm\n",
+        )
+        .unwrap();
+
+        let before = vec![Root {
+            label: "docs".into(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&before, state.path(), false).unwrap();
+        let grounded_before = crate::graph::store::GraphStore::open(state.path())
+            .unwrap()
+            .all_nodes()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.prov.source_path.starts_with("docs/"))
+            .count();
+        assert!(
+            grounded_before > 0,
+            "the test needs the structural pass to have produced nodes"
+        );
+
+        let after_roots = vec![Root {
+            label: "guides".into(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&after_roots, state.path(), false).unwrap();
+
+        let g = crate::graph::store::GraphStore::open(state.path()).unwrap();
+        let nodes = g.all_nodes().unwrap();
+        assert!(
+            !nodes
+                .iter()
+                .any(|n| n.id.starts_with("docs/") || n.prov.source_path.starts_with("docs/")),
+            "graph rows left behind under the old label"
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.prov.source_path.starts_with("guides/"))
+                .count(),
+            grounded_before,
+            "every grounded node followed its document"
+        );
+    }
+
+    /// A note lives in a mirror directory named after its document, so the whole subtree moves with
+    /// the label. Nothing re-reads a note either — the agent wrote it, and a rename is not an edit.
+    #[test]
+    fn renaming_a_label_moves_the_notes_mirror() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(corpus.path().join("a.md"), "# A\n\nnoteterm\n").unwrap();
+
+        let before = vec![Root {
+            label: "docs".into(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&before, state.path(), false).unwrap();
+
+        let mirror = state
+            .path()
+            .join(".glossa")
+            .join("notes")
+            .join("docs")
+            .join("a.md");
+        fs::create_dir_all(&mirror).unwrap();
+        fs::write(mirror.join("n.md"), "a note about noteterm\n").unwrap();
+        // Index once more so the note is in the manifest under the OLD label, which is the state a
+        // rename has to move.
+        index_dir_at(&before, state.path(), false).unwrap();
+        assert!(
+            Manifest::load(state.path())
+                .notes
+                .keys()
+                .any(|k| k.starts_with("docs/")),
+            "the test needs the note recorded under the old label"
+        );
+
+        let after_roots = vec![Root {
+            label: "guides".into(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&after_roots, state.path(), false).unwrap();
+
+        let notes = state.path().join(".glossa").join("notes");
+        assert!(
+            notes.join("guides").join("a.md").join("n.md").is_file(),
+            "the note file moved with its label"
+        );
+        assert!(
+            !notes.join("docs").exists(),
+            "and nothing was left under the old label"
+        );
+        assert!(
+            Manifest::load(state.path())
+                .notes
+                .keys()
+                .all(|k| k.starts_with("guides/")),
+            "the manifest's note keys moved too"
+        );
+    }
+
+    /// Re-pointing a label at a DIFFERENT directory is not a rename and must stay the full
+    /// reconciliation it was: the path half of the identity differs, so the documents really are
+    /// other documents. Pins that the rename detector cannot be reached by a re-point.
+    #[test]
+    fn repointing_a_label_is_not_treated_as_a_rename() {
+        use crate::root::Root;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(first.path().join("a.md"), "# A\n\noldonly\n").unwrap();
+        fs::write(second.path().join("b.md"), "# B\n\nnewonly\n").unwrap();
+
+        let as_first = vec![Root {
+            label: "docs".into(),
+            path: first.path().into(),
+        }];
+        index_dir_at(&as_first, state.path(), false).unwrap();
+
+        let as_second = vec![Root {
+            label: "docs".into(),
+            path: second.path().into(),
+        }];
+        index_dir_at(&as_second, state.path(), false).unwrap();
+
+        let idx = DocIndex::open_or_create_at(&as_second, state.path()).unwrap();
+        assert!(
+            idx.search("oldonly", 10).unwrap().is_empty(),
+            "the departed directory's text must be gone, not renamed into place"
+        );
+        assert!(
+            !idx.search("newonly", 10).unwrap().is_empty(),
+            "and the new directory's text must be indexed"
         );
     }
 

@@ -1366,6 +1366,55 @@ impl GraphStore {
         Ok(merged)
     }
 
+    /// Repoint every row that embeds a document key under label `from` to the same key under `to`,
+    /// in one transaction. Returns the number of node rows moved.
+    ///
+    /// A document node's id is its document key (`label/rel`) or that key plus `#<ord>`, and its
+    /// provenance carries the bare key, so renaming a label is a prefix rewrite over five columns
+    /// and never touches what a node MEANS. Agent-authored nodes whose ids are not document keys
+    /// carry no such prefix and are left alone; the ones grounded at a document do carry it and
+    /// follow their document, which is the whole point of renaming instead of re-adding.
+    ///
+    /// `from` is matched with `substr`, not `LIKE`: a label may contain `_` or `%`, and `LIKE`
+    /// would read both as wildcards. An empty `from` matches every row — that is the unlabeled root
+    /// moving under a label, where every key gains the prefix.
+    ///
+    /// Ids are primary keys, so a rewrite that would collide with an existing row fails the whole
+    /// transaction rather than merging two nodes.
+    pub fn rename_key_prefix(&self, from: &str, to: &str) -> anyhow::Result<usize> {
+        let c = self.conn();
+        let txn = c
+            .unchecked_transaction()
+            .context("begin rename_key_prefix txn")?;
+        // (table, column) in an order that does not matter: this store has no foreign keys, and the
+        // whole set moves or none of it does.
+        let cols = [
+            ("nodes", "id"),
+            ("nodes", "source_path"),
+            ("edges", "efrom"),
+            ("edges", "eto"),
+            ("edges", "source_path"),
+            ("node_meta", "id"),
+            ("node_validity", "node_id"),
+        ];
+        let mut moved = 0usize;
+        for (table, col) in cols {
+            let n = txn
+                .execute(
+                    &format!(
+                        "UPDATE {table} SET {col} = ?2 || substr({col}, length(?1) + 1)                          WHERE substr({col}, 1, length(?1)) = ?1"
+                    ),
+                    rusqlite::params![from, to],
+                )
+                .with_context(|| format!("rename_key_prefix: {table}.{col}"))?;
+            if (table, col) == ("nodes", "id") {
+                moved = n;
+            }
+        }
+        txn.commit().context("commit rename_key_prefix")?;
+        Ok(moved)
+    }
+
     /// Delete the given node ids plus every incident edge and `node_meta` row, in one transaction.
     /// Returns the number of node rows removed. Ids that don't exist are silently skipped.
     /// Used by the hygiene pass to cull degenerate reasoning chains before generalization.

@@ -4,6 +4,56 @@ All notable changes to glossa are documented here. Release tags ship **`kb`**, *
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Renaming a corpus root's label no longer costs a reindex.** A label changed in the
+  configuration is now recognised as a rename and migrated in place: every document key, every
+  graph row, the notes mirror, the directory signature and the manifest are rewritten from the
+  old prefix to the new one, and not one file is re-read. The documents come back out of the
+  index itself — the two indexed-only fields are fed the identical string the stored `body`
+  carries, so the postings rebuilt from it are the ones indexing produced. The pass then reports
+  every document as `unchanged`, and nothing becomes `ungrounded`: the reasoning layer's
+  grounding moves with its documents, so `kb graph doctor --relink` has nothing to do.
+  Extraction is roughly 90 % of a reindex, so the rename pays about a tenth of what rebuilding
+  would — on a 503-document corpus, seconds against 41. The label-free ↔ labeled move (discovery
+  or a positional `PATH` against `--root`) is a rename too, on a single-root corpus: a bare key
+  has no prefix to identify it by, so with sibling roots present there is nothing to tell the
+  unlabeled root's documents apart. Pointing an existing label at a DIFFERENT directory is not a
+  rename and is still reconciled as what it is — those documents really are other documents.
+
+- **The corpus root set can be replaced while the service runs.** `Freshness::set_roots` swaps
+  the set an embedded host serves without restarting it; the next pass reconciles the change.
+  Removing a root really removes its documents, on that pass rather than on the call.
+
+### Changed
+
+- **Stopping the index worker cancels a running pass.** Batches still finish — a document
+  already being written is not abandoned half-indexed.
+
+### Fixed
+
+- **A changed root set is part of the freshness gate.** The manifest now records the identity it
+  was built from — `(label, absolute path)` per root — and the directory signature carries a
+  hash of it. Before this, the dirsig diff was the only witness that the set had changed, and it
+  can be missing or stale: a departed root then produced no removed key at all and its documents
+  stayed searchable for ever, while a root that kept its label and changed its path wrote into
+  the very keys the old path's documents still occupied.
+
+- **`until_converged()` was discarded whenever a worker was attached.** A freshener built to run
+  its walk to completion still submitted the default three-second discovery budget through the
+  worker, so the first collection of a large folder stopped short every pass and never finished.
+
+- **`kb index --force` left a corpus permanently empty when a root was unreachable, and the
+  index-schema migration did the same unattended.** Both rebuild from an emptied manifest, so a
+  root that cannot be read right now contributes nothing and its documents simply cease to exist
+  — no diff, no `removed` count. Both now refuse while any root is unreachable, and the
+  migration also refuses when a previously-populated root lists no entries at all. The refusal
+  crosses the MCP boundary as a typed error carrying the labels, not the paths.
+
+- **A library host got no corpus type whitelist.** The walk honours a whitelist it does not
+  create, so a host that never ran `kb index` had none at all. Both locked passes seed it now.
 ## [0.5.14] — 2026-12-25
 
 ### Added

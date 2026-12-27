@@ -173,6 +173,67 @@ impl Manifest {
     /// is cheap and catches a dropped root; it does not earn distrusting every signature in the
     /// corpus, which would re-extract everything once per deployment on upgrade to clean a
     /// re-point that may never have happened.
+    /// Labels the configuration RENAMED since this manifest was written, as `(old, new)`.
+    ///
+    /// A rename is the one root-set change that must not cost a re-extraction: the documents are
+    /// the same documents at the same paths, only the label half of their keys moved. It is read
+    /// off the identity rather than declared, because the configuration is the only place a label
+    /// lives — a root is recorded here as `(label, absolute path)`, so a configured root whose PATH
+    /// is already recorded under a DIFFERENT, now-departed label is a rename and nothing else.
+    ///
+    /// Deliberately narrow. Each of these disqualifies a candidate, and each is a case where
+    /// "rename" would be a guess:
+    /// - the new label is already recorded — then it is an existing root, not a new name;
+    /// - two recorded roots share the path — then which one was renamed is unanswerable;
+    /// - the old label is still configured — then the path gained a second root, which is an ADD;
+    /// - two configured roots would rename the same old label — a split, not a rename;
+    /// - a swap (`A`→`B` and `B`→`A`) — excluded by the first rule on both halves.
+    ///
+    /// A disqualified change is not refused, it is simply not a rename: the pass falls back to the
+    /// full walk that reconciles any other root-set change.
+    ///
+    /// The unlabeled root is a legitimate side (moving a positional root under `--root`, and back),
+    /// but only from or to a corpus of exactly ONE root — its documents are keyed by their bare
+    /// relative path, so with siblings present there is no prefix that identifies them.
+    pub fn pending_label_renames(&self, current: &[(String, String)]) -> Vec<(String, String)> {
+        use std::collections::HashSet;
+        if self.root_identity.is_empty() {
+            // Unknown identity (a manifest written before the field existed) cannot witness a
+            // rename: every label reads as new. The full walk handles it, once, on upgrade.
+            return Vec::new();
+        }
+        let recorded: HashSet<&str> = self.root_identity.iter().map(|(l, _)| l.as_str()).collect();
+        let configured: HashSet<&str> = current.iter().map(|(l, _)| l.as_str()).collect();
+        let mut renames: Vec<(String, String)> = Vec::new();
+        for (label, path) in current {
+            if recorded.contains(label.as_str()) {
+                continue;
+            }
+            let mut at_path = self.root_identity.iter().filter(|(_, p)| p == path);
+            let Some((old, _)) = at_path.next() else {
+                continue;
+            };
+            if at_path.next().is_some() || configured.contains(old.as_str()) {
+                continue;
+            }
+            if (old.is_empty() || label.is_empty())
+                && (self.root_identity.len() != 1 || current.len() != 1)
+            {
+                continue;
+            }
+            renames.push((old.clone(), label.clone()));
+        }
+        // A split — two configured roots at the same path, so the same old label renamed twice —
+        // leaves the second rename reading keys the first already moved. Not a rename.
+        renames.sort();
+        let mut by_old = renames.clone();
+        by_old.dedup_by(|a, b| a.0 == b.0);
+        if by_old.len() != renames.len() {
+            return Vec::new();
+        }
+        renames
+    }
+
     pub fn repointed_labels(
         &self,
         current: &[(String, String)],
@@ -186,6 +247,107 @@ impl Manifest {
             })
             .map(|(label, _)| label.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod rename_detection_tests {
+    use super::*;
+
+    fn with_identity(pairs: &[(&str, &str)]) -> Manifest {
+        Manifest {
+            root_identity: pairs
+                .iter()
+                .map(|(l, p)| (l.to_string(), p.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn current(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(l, p)| (l.to_string(), p.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_label_whose_path_is_already_recorded_under_a_departed_label_is_a_rename() {
+        let m = with_identity(&[("docs", "/a"), ("specs", "/b")]);
+        assert_eq!(
+            m.pending_label_renames(&current(&[("guides", "/a"), ("specs", "/b")])),
+            vec![("docs".to_string(), "guides".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_root_at_a_new_path_is_an_addition_not_a_rename() {
+        let m = with_identity(&[("docs", "/a")]);
+        assert!(m
+            .pending_label_renames(&current(&[("docs", "/a"), ("guides", "/c")]))
+            .is_empty());
+    }
+
+    #[test]
+    fn a_second_label_on_a_path_that_keeps_its_first_is_an_addition() {
+        let m = with_identity(&[("docs", "/a")]);
+        assert!(
+            m.pending_label_renames(&current(&[("docs", "/a"), ("guides", "/a")]))
+                .is_empty(),
+            "the old label is still configured, so its documents are not going anywhere"
+        );
+    }
+
+    #[test]
+    fn a_swap_of_two_labels_is_not_a_rename() {
+        let m = with_identity(&[("a", "/1"), ("b", "/2")]);
+        assert!(
+            m.pending_label_renames(&current(&[("b", "/1"), ("a", "/2")]))
+                .is_empty(),
+            "both new labels are already recorded, so neither half reads as a new name"
+        );
+    }
+
+    #[test]
+    fn a_split_of_one_label_into_two_is_not_a_rename() {
+        let m = with_identity(&[("docs", "/a")]);
+        assert!(
+            m.pending_label_renames(&current(&[("x", "/a"), ("y", "/a")]))
+                .is_empty(),
+            "two configured roots at one path would rename the same documents twice"
+        );
+    }
+
+    #[test]
+    fn an_unknown_identity_witnesses_no_rename() {
+        let m = Manifest::default();
+        assert!(
+            m.pending_label_renames(&current(&[("docs", "/a")]))
+                .is_empty(),
+            "a manifest written before the identity existed cannot tell a rename from a first pass"
+        );
+    }
+
+    #[test]
+    fn the_unlabeled_root_renames_only_from_a_single_root_corpus() {
+        let one = with_identity(&[("", "/a")]);
+        assert_eq!(
+            one.pending_label_renames(&current(&[("docs", "/a")])),
+            vec![(String::new(), "docs".to_string())],
+            "a lone positional root moving under a label is a rename"
+        );
+        let back = with_identity(&[("docs", "/a")]);
+        assert_eq!(
+            back.pending_label_renames(&current(&[("", "/a")])),
+            vec![("docs".to_string(), String::new())],
+            "and so is the way back"
+        );
+        let two = with_identity(&[("", "/a"), ("specs", "/b")]);
+        assert!(
+            two.pending_label_renames(&current(&[("docs", "/a"), ("specs", "/b")]))
+                .is_empty(),
+            "with siblings present no prefix identifies the unlabeled root's documents"
+        );
     }
 }
 

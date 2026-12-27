@@ -222,14 +222,16 @@ A reasoning node is *grounded* while its `MENTIONS` edge points at a structural 
 (`Document`/`Section`) that still exists. Two changes leave a document's **content** untouched but
 break that link anyway, because the target's **key** changes even though nothing was deleted:
 
-- **Relabeling** — the same corpus, addressed a different way. As covered in
-  [configuration.md § Corpus roots and document keys](configuration.md#corpus-roots-and-document-keys),
-  discovery and a positional `PATH` both yield label-free keys; only `--root` yields a labeled one
-  (basename-derived, or explicit via `LABEL=PATH`). Index once by discovery (or `kb index
-  /data/plc`) and once with `--root /data/plc`, and every key gains (or loses) a `plc/` prefix —
-  `manual.pdf` ↔ `plc/manual.pdf`.
 - **Moving a file between folders** inside the corpus — `plc/manual.pdf` becomes
   `arch/2024/manual.pdf`. The filename and section are unchanged; only the leading folder path is.
+- **Re-pointing a label** at a different directory whose layout differs — the documents under that
+  label really are other documents, so the nodes grounded at the old ones have nothing to attach to.
+
+**Renaming a label is no longer one of them.** A label changed in the configuration — including the
+bare ↔ labeled move described in
+[configuration.md § Renaming a label](configuration.md#renaming-a-label) — is migrated in place by
+the next pass: the graph's rows move with the document keys, nothing is re-extracted, and nothing
+reports `ungrounded`. The rest of this section is about the changes that still break grounding.
 
 Either way, a fresh `kb index` updates the *structural* layer to the new keys immediately — but the
 *reasoning* layer's `MENTIONS` edges still point at the old ones, so their terminals suddenly report

@@ -114,14 +114,17 @@ produces no error at all.
 ## Many nodes report `ungrounded` after reindexing or re-addressing a corpus
 
 The documents are still there — what changed is their **key**. A document's key is its path
-relative to the corpus root, and the key's label form depends on how you addressed the root:
-discovery (no path given) and a positional `PATH` are both label-free; only `--root PATH` prefixes
-the key with the corpus's basename (or an explicit `LABEL=PATH`). Index the same corpus once by
-discovery/positional path and once with `--root` (or move a file between folders inside the
-corpus), and the reasoning layer's `MENTIONS` edges still point at the old key — its terminals now
-report `ungrounded` even though the source document didn't go anywhere. See
-[configuration.md § Corpus roots and document keys](configuration.md#corpus-roots-and-document-keys)
-for the label rule.
+relative to the corpus root, so moving a file between folders inside the corpus changes it, and the
+reasoning layer's `MENTIONS` edges still point at the old key — its terminals now report
+`ungrounded` even though the source document didn't go anywhere. Re-pointing a label at a different
+directory does the same, for a different reason: the documents under that label really are other
+documents.
+
+**A changed LABEL is not one of these cases any more.** Renaming a label in the configuration —
+including the label-free ↔ labeled move between discovery / a positional `PATH` and `--root` on a
+single-root corpus — is migrated in place by the next pass, graph rows and all, with nothing
+re-extracted and nothing left ungrounded. See
+[configuration.md § Renaming a label](configuration.md#renaming-a-label).
 
 Fix it non-destructively with `kb graph doctor --relink` — it matches each affected node's
 document at its current key by filename + section and re-points the grounding, backing up
