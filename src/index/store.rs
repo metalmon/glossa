@@ -6554,7 +6554,15 @@ blueterm x
     /// The graph is the half a re-extraction would have rebuilt for free, and a rename does not
     /// re-extract — so the rewrite has to reach it. Structural nodes are keyed `<doc key>#<ord>`
     /// and their provenance carries the bare key; both move.
+    ///
+    /// Gated on `graph`, like every other test that asserts about graph rows. Without the feature
+    /// `graph::store` is the dependency-free STUB, whose `all_nodes()` is empty and whose
+    /// `rename_key_prefix` answers 0 — so an ungated version of this test does not fail to compile,
+    /// it fails at runtime claiming the structural pass produced nothing. A silent empty answer is
+    /// the shape to watch for: the compiler cannot catch a missing gate when the twin has the same
+    /// surface.
     #[test]
+    #[cfg(feature = "graph")]
     fn renaming_a_label_moves_the_graph_rows_with_the_documents() {
         use crate::root::Root;
         let corpus = tempfile::tempdir().unwrap();
