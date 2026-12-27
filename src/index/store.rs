@@ -2542,6 +2542,10 @@ pub fn scan_delta_at(
     pass_order_probe::record("delta");
     let mut d = Delta::default();
     let mut stat_failed: Vec<String> = Vec::new();
+    // Labels now pointing somewhere other than where this manifest's signatures were taken. Their
+    // recorded mtime+size describe another directory, so "unchanged" cannot be believed for them —
+    // see `Manifest::repointed_labels` for the copy-of-a-tree case that makes this concrete.
+    let repointed = manifest.repointed_labels(&root_identity(roots));
     for r in roots {
         let root_abs = abs_root(&r.path);
         let before = d.next.files.len();
@@ -2582,7 +2586,10 @@ pub fn scan_delta_at(
                     return Ok(());
                 }
             };
-            if manifest.changed(&key, sig) {
+            // A re-pointed label's signatures are not evidence of anything about THIS directory,
+            // so every file under it is re-extracted. The manifest entries still stand for the
+            // removed-loop below: they are how a document of the old path is found and dropped.
+            if repointed.contains(&r.label) || manifest.changed(&key, sig) {
                 d.changed.push(key.clone());
             }
             d.next.files.insert(key.clone(), sig);
@@ -2591,7 +2598,12 @@ pub fn scan_delta_at(
         })
         .map(|filtered| d.filtered_by_type += filtered)?;
         let found_this_root = d.next.files.len() - before;
-        if had_prior && found_this_root == 0 {
+        // A RE-POINTED label is not a possibly-unmounted share. The guard below infers "the share
+        // went away" from "previously populated, now empty" — true for a root whose path did not
+        // move, and false for one a person just aimed at an empty directory on purpose. Holding
+        // there would keep serving the old directory's documents under a label that now names
+        // another place, with the warning blaming a mount that is fine.
+        if had_prior && found_this_root == 0 && !repointed.contains(&r.label) {
             // Suspicious: this root previously had files, the walk succeeded (no io error), but
             // found none. Treat as a possibly-unmounted share, NOT a corpus-side mass delete: carry
             // every previously-known file under this root's label forward into next.files at its
@@ -5870,6 +5882,120 @@ alpha
             out,
             PassOutcome::Fresh,
             "nothing on disk moved, so the gate answers before the scan — the unknown record is              not what decides here"
+        );
+    }
+
+    /// Two copies of a tree, one file edited, same size and same whole-second mtime. A signature
+    /// is mtime plus size, so after re-pointing the label the file reads as UNCHANGED and is never
+    /// re-extracted — the index keeps serving the first copy's text under a key that now names the
+    /// second. Distrusting a re-pointed label's signatures is what closes it.
+    #[test]
+    fn a_repointed_label_re_extracts_even_a_byte_identical_signature() {
+        use crate::root::Root;
+        use std::time::{Duration, SystemTime};
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+
+        // Same relative path, same LENGTH, different content.
+        std::fs::write(
+            first.path().join("d.md"),
+            "# D
+
+redterm xx
+",
+        )
+        .unwrap();
+        std::fs::write(
+            second.path().join("d.md"),
+            "# D
+
+blueterm x
+",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(first.path().join("d.md")).unwrap().len(),
+            std::fs::metadata(second.path().join("d.md")).unwrap().len(),
+            "the test needs equal sizes or it proves nothing"
+        );
+        // And the same whole-second mtime, which is the resolution a signature keeps.
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        filetime::set_file_mtime(
+            first.path().join("d.md"),
+            filetime::FileTime::from_system_time(t),
+        )
+        .unwrap();
+        filetime::set_file_mtime(
+            second.path().join("d.md"),
+            filetime::FileTime::from_system_time(t),
+        )
+        .unwrap();
+
+        let as_first = vec![Root {
+            label: "docs".into(),
+            path: first.path().into(),
+        }];
+        index_dir_at(&as_first, state.path(), false).unwrap();
+        let idx = DocIndex::open_or_create_at(&as_first, state.path()).unwrap();
+        assert!(!idx.search("redterm", 10).unwrap().is_empty());
+
+        let as_second = vec![Root {
+            label: "docs".into(),
+            path: second.path().into(),
+        }];
+        index_dir_at(&as_second, state.path(), false).unwrap();
+
+        let after = DocIndex::open_or_create_at(&as_second, state.path()).unwrap();
+        assert!(
+            !after.search("blueterm", 10).unwrap().is_empty(),
+            "the re-pointed directory's actual text must be indexed"
+        );
+        assert!(
+            after.search("redterm", 10).unwrap().is_empty(),
+            "and the previous directory's text must be gone — a matching mtime and size is not              evidence about a directory the signature was never taken in"
+        );
+    }
+
+    /// Re-pointing a populated label at an EMPTY directory must not be read as an unmounted share.
+    /// The empty-mount guard infers "the share went away" from "previously populated, now empty";
+    /// for a label a person deliberately aimed elsewhere that inference is wrong, and holding would
+    /// keep serving the old directory under a label that now names another place.
+    #[test]
+    fn repointing_a_label_at_an_empty_directory_is_not_an_unmounted_share() {
+        use crate::root::Root;
+        let full = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            full.path().join("f.md"),
+            "# F
+
+fullterm
+",
+        )
+        .unwrap();
+
+        let as_full = vec![Root {
+            label: "docs".into(),
+            path: full.path().into(),
+        }];
+        index_dir_at(&as_full, state.path(), false).unwrap();
+
+        let as_empty = vec![Root {
+            label: "docs".into(),
+            path: empty.path().into(),
+        }];
+        let stats = index_dir_at(&as_empty, state.path(), false).unwrap();
+        assert_eq!(
+            stats.empty_mount_holds, 0,
+            "a re-pointed label must not be held as a possibly-unmounted share"
+        );
+
+        let after = DocIndex::open_or_create_at(&as_empty, state.path()).unwrap();
+        assert!(
+            after.search("fullterm", 10).unwrap().is_empty(),
+            "the old directory's text is still served after the label was aimed at an empty one"
         );
     }
 

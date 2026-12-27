@@ -159,6 +159,34 @@ impl Manifest {
     pub fn changed(&self, path: &str, sig: FileSig) -> bool {
         self.files.get(path) != Some(&sig)
     }
+
+    /// Labels whose recorded path differs from the one configured now — their per-file signatures
+    /// describe a DIFFERENT directory and must not be trusted to mean "unchanged".
+    ///
+    /// Why this is not paranoia: a signature is mtime plus size. Re-point a label from one copy of
+    /// a tree to another — a restored backup, a second checkout, an rsync'd mirror — and a file at
+    /// the same relative path can carry the same size and the same whole-second mtime while holding
+    /// different bytes. It then reads as unchanged, is never re-extracted, and the index keeps
+    /// serving the OLD directory's text under a key that now names the new one.
+    ///
+    /// A label the record does not mention at all is NOT included. Unknown earns a full walk, which
+    /// is cheap and catches a dropped root; it does not earn distrusting every signature in the
+    /// corpus, which would re-extract everything once per deployment on upgrade to clean a
+    /// re-point that may never have happened.
+    pub fn repointed_labels(
+        &self,
+        current: &[(String, String)],
+    ) -> std::collections::HashSet<String> {
+        current
+            .iter()
+            .filter(|(label, path)| {
+                self.root_identity
+                    .iter()
+                    .any(|(l, p)| l == label && p != path)
+            })
+            .map(|(label, _)| label.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]
