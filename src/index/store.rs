@@ -4310,31 +4310,36 @@ pub fn index_dir_at_locked_with_progress(
     //   the `notebook` feature, and a build without it has an empty `next.notes` — so a sweep that
     //   trusted it would delete every note document the moment such a build served the state dir.
     //   `is_note` comes from the index's own `file_type` postings, not from the manifest.
-    if manifest_arrived_empty
-        && delta.complete_walk
-        && delta.empty_mount_roots.is_empty()
-        && delta.stat_failed.is_empty()
-    {
-        let mut orphans = 0usize;
-        for dc in idx.doc_chunks()? {
-            if dc.is_note || next.files.contains_key(&dc.key) {
-                continue;
-            }
+    if delta.complete_walk {
+        let (orphans, held) =
+            plan_orphan_sweep(&idx, roots, &delta, &next.files, manifest_arrived_empty)?;
+        for key in &orphans {
             writer.delete_term(tantivy::Term::from_field_text(
                 idx.fields.path,
-                dc.key.as_str(),
+                key.as_str(),
             ));
-            graph.delete_auto_by_source(&dc.key)?;
-            graph.delete_auto_by_target(&dc.key)?;
-            orphans += 1;
+            graph.delete_auto_by_source(key)?;
+            graph.delete_auto_by_target(key)?;
             stats.removed += 1;
         }
-        if orphans > 0 {
+        if !orphans.is_empty() {
             tracing::warn!(
-                orphans,
+                orphans = orphans.len(),
                 "the manifest named no documents while the index held some — it was lost or \
                  unreadable; dropped the documents this walk did not find on disk"
             );
+        }
+        // Held roots join the empty-mount list, which is what the dirsig hold-back and the
+        // `empty_mount_holds` counter already read — same meaning, prior population evidenced by the
+        // index instead of the manifest that went missing.
+        for label in held {
+            if !delta.empty_mount_roots.contains(&label) {
+                tracing::warn!(
+                    root = %label,
+                    "the manifest is lost and this root holds documents but listed nothing; holding it rather than dropping them"
+                );
+                delta.empty_mount_roots.push(label);
+            }
         }
     }
     // Cross-document REFERENCES: resolve collected link targets against indexed documents.
@@ -5386,6 +5391,97 @@ fn settled_dirsig(
 /// `resolve_dir_key`) to a flagged label is held back wholesale, in both `cur` and `stored` (a
 /// vanished root may be missing its keys from one map or the other), so the next freshen fully
 /// re-attempts the whole root rather than settling on the empty snapshot.
+/// Plan the orphan sweep for a pass whose manifest arrived EMPTY while the index held documents:
+/// which index keys this walk proved are gone, and which roots must be HELD instead of swept.
+///
+/// Returns `(keys to drop, labels to hold)`. Both faces call this rather than keeping a copy each —
+/// two copies of a deletion rule drift, and the first review of the copies found three ways they
+/// were wrong in parallel.
+///
+/// Three rules, and each exists because a whole-sweep gate could not express it:
+///
+/// 1. **What the WALK saw, not what the manifest ends up naming.** `next.files` is mutated after the
+///    delta: a read failure during the indexing loop removes the key. Deciding against it would have
+///    the sweep delete a document whose file is sitting on disk and merely failed to be read this
+///    pass. `delta.abs_paths` is every key the walk actually reached, and that is the witness.
+/// 2. **A root the walk found EMPTY is held, and prior population is read off the INDEX.** The
+///    empty-mount guard infers "the share went away" from "previously populated, now empty" — but it
+///    reads prior population from the manifest, and the manifest is the thing that was lost, so
+///    `had_prior` is false for every root and the guard cannot fire here at all. Gating the sweep on
+///    `delta.empty_mount_roots` was therefore a DEAD guard in exactly the situation the sweep runs.
+///    The index's own documents are the surviving evidence of prior population.
+/// 3. **A label no configured root claims is always swept.** Nothing can be unmounted about a root
+///    nobody configured, so holding there would keep a dropped root's documents for ever — and that
+///    is the very failure this sweep exists to fix.
+///
+/// Per-root rather than whole-sweep is what keeps it from being one-shot: a hold skips that root's
+/// keys and nothing else, so one blip no longer forfeits the only pass that could ever sweep (the
+/// next one rebuilds the manifest, and then `manifest_arrived_empty` is false for ever).
+fn plan_orphan_sweep(
+    idx: &DocIndex,
+    roots: &[crate::root::Root],
+    delta: &Delta,
+    walked_files: &BTreeMap<String, FileSig>,
+    manifest_arrived_empty: bool,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    // Labels this walk reached at least one file under. `abs_paths` is populated only by a walk that
+    // actually stat'd something, so a label absent here contributed nothing.
+    let walked_labels: std::collections::HashSet<String> = delta
+        .abs_paths
+        .keys()
+        .map(|k| split_doc_key(k, roots).0.to_string())
+        .collect();
+    let configured: std::collections::HashSet<&str> =
+        roots.iter().map(|r| r.label.as_str()).collect();
+    let mut drop_keys: Vec<String> = Vec::new();
+    let mut held: Vec<String> = Vec::new();
+    for dc in idx.doc_chunks()? {
+        if dc.is_note {
+            // A note's own key is its path under `.glossa/notes`, and `scan_delta_at` fills
+            // `next.notes` unconditionally — but only where the feature compiles it. A build without
+            // `notebook` has an empty notes map and no business deciding that every note the agent
+            // wrote has disappeared.
+            #[cfg(feature = "notebook")]
+            if !delta.next.notes.contains_key(&dc.key) {
+                drop_keys.push(dc.key);
+            }
+            continue;
+        }
+        if delta.abs_paths.contains_key(&dc.key) || walked_files.contains_key(&dc.key) {
+            continue;
+        }
+        let label = split_doc_key(&dc.key, roots).0.to_string();
+        if !configured.contains(label.as_str()) {
+            // Rule 3, and the one rule that holds whether or not the manifest arrived empty: a label
+            // nobody configured can never be refreshed and can never be unmounted. This is also how a
+            // root HELD under a lost manifest is eventually cleaned up — a held root contributes
+            // nothing to the rebuilt manifest, so the next pass no longer sees an empty one and the
+            // rules below stop running, leaving its documents tracked by nothing. Dropping the root
+            // from the configuration then has to be enough on its own.
+            drop_keys.push(dc.key);
+            continue;
+        }
+        if !manifest_arrived_empty {
+            // With a manifest in hand, `delta.removed` already named everything it knows is gone.
+            // Anything left is a key the manifest does not mention under a root it does mention,
+            // which this pass has no evidence about either way.
+            continue;
+        }
+        if !walked_labels.contains(&label) {
+            // Configured, holds documents, and this walk found nothing under it: the shape of a
+            // share that is mounted-but-empty or has just gone away. Hold the root, sweep nothing
+            // of it; `hold_back_empty_mount_roots` keeps its dirs unsettled so the next pass
+            // re-attempts the walk instead of settling on the empty snapshot.
+            if !held.contains(&label) {
+                held.push(label);
+            }
+            continue;
+        }
+        drop_keys.push(dc.key);
+    }
+    Ok((drop_keys, held))
+}
+
 fn hold_back_empty_mount_roots(
     roots: &[crate::root::Root],
     empty_mount_roots: &[String],
@@ -5686,31 +5782,36 @@ pub fn reindex_dirs_at_locked_with_progress(
     // back to the full walk, which is what makes `complete_walk` true here. This is the face a
     // SERVED host runs, so a sweep only `kb index` performed would leave a served corpus answering
     // from documents nothing tracks until somebody happened to run the CLI.
-    if manifest_arrived_empty
-        && delta.complete_walk
-        && delta.empty_mount_roots.is_empty()
-        && delta.stat_failed.is_empty()
-    {
-        let mut orphans = 0usize;
-        for dc in idx.doc_chunks()? {
-            if dc.is_note || next.files.contains_key(&dc.key) {
-                continue;
-            }
+    if delta.complete_walk {
+        let (orphans, held) =
+            plan_orphan_sweep(&idx, roots, &delta, &next.files, manifest_arrived_empty)?;
+        for key in &orphans {
             writer.delete_term(tantivy::Term::from_field_text(
                 idx.fields.path,
-                dc.key.as_str(),
+                key.as_str(),
             ));
-            graph.delete_auto_by_source(&dc.key)?;
-            graph.delete_auto_by_target(&dc.key)?;
-            orphans += 1;
+            graph.delete_auto_by_source(key)?;
+            graph.delete_auto_by_target(key)?;
             stats.removed += 1;
         }
-        if orphans > 0 {
+        if !orphans.is_empty() {
             tracing::warn!(
-                orphans,
+                orphans = orphans.len(),
                 "the manifest named no documents while the index held some — it was lost or \
                  unreadable; dropped the documents this walk did not find on disk"
             );
+        }
+        // Held roots join the empty-mount list, which is what the dirsig hold-back and the
+        // `empty_mount_holds` counter already read — same meaning, prior population evidenced by the
+        // index instead of the manifest that went missing.
+        for label in held {
+            if !delta.empty_mount_roots.contains(&label) {
+                tracing::warn!(
+                    root = %label,
+                    "the manifest is lost and this root holds documents but listed nothing; holding it rather than dropping them"
+                );
+                delta.empty_mount_roots.push(label);
+            }
         }
     }
 
@@ -7369,6 +7470,96 @@ dropterm beta
         }
         case(false);
         case(true);
+    }
+
+    /// A root that is still configured, still holds documents, and lists NOTHING must be HELD by the
+    /// sweep, not emptied by it — the shape of a share that went away.
+    ///
+    /// This is the hole the first version had, and it was invisible because the guard against it was
+    /// DEAD: the empty-mount hold reads prior population from the manifest, so with the manifest lost
+    /// `had_prior` is false for every root and `delta.empty_mount_roots` is always empty. Gating the
+    /// whole sweep on that list looked careful and protected nothing. Prior population now comes off
+    /// the index, which is the evidence that survives a lost manifest.
+    #[test]
+    fn a_root_that_lists_nothing_is_held_by_the_sweep_not_emptied_by_it() {
+        use crate::root::Root;
+        let live = tempfile::tempdir().unwrap();
+        let share = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(live.path().join("l.md"), "# L\n\nliveterm\n").unwrap();
+        fs::write(share.path().join("s.md"), "# S\n\nshareterm\n").unwrap();
+
+        let roots = vec![
+            Root {
+                label: "live".into(),
+                path: live.path().into(),
+            },
+            Root {
+                label: "share".into(),
+                path: share.path().into(),
+            },
+        ];
+        index_dir_at(&roots, state.path(), false).unwrap();
+
+        // The manifest goes, and the share comes back mounted but empty — readable, listing nothing.
+        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
+        fs::remove_file(share.path().join("s.md")).unwrap();
+
+        let stats = ensure_fresh_at(&roots, state.path()).unwrap();
+        let after = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
+        assert!(
+            !after.search("shareterm", 10).unwrap().is_empty(),
+            "a configured root that listed nothing must be held, not swept: {stats:?}"
+        );
+        assert!(
+            !after.search("liveterm", 10).unwrap().is_empty(),
+            "and the root that did list must be untouched: {stats:?}"
+        );
+        assert!(
+            stats.empty_mount_holds > 0,
+            "the hold must be reported, so an operator sees why nothing was dropped: {stats:?}"
+        );
+    }
+
+    /// A document the walk REACHED but could not read this pass must survive the sweep. The sweep
+    /// decides against what the walk saw (`delta.abs_paths`), not against the manifest it ends up
+    /// writing — the indexing loop removes a key from that on a read failure, so deciding against it
+    /// would delete a document whose file is sitting right there.
+    #[test]
+    #[cfg(feature = "graph")]
+    fn a_document_that_failed_to_read_this_pass_survives_the_sweep() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(corpus.path().join("a.md"), "# A\n\nfaultterm\n").unwrap();
+        fs::write(corpus.path().join("b.md"), "# B\n\notherterm\n").unwrap();
+        let roots = [Root {
+            label: "docs".into(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), false).unwrap();
+
+        fs::remove_file(state.path().join(".glossa").join("manifest.json")).unwrap();
+        // One file the walk will stat fine and then fail to READ, which is what empties its entry
+        // from the manifest this pass writes.
+        read_fault::arm_read(
+            &corpus.path().join("a.md"),
+            1,
+            std::io::ErrorKind::PermissionDenied,
+            None,
+        );
+        let stats = ensure_fresh_at(&roots, state.path()).unwrap();
+        read_fault::clear();
+
+        let after = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
+        assert!(
+            !after.search("faultterm", 10).unwrap().is_empty(),
+            "a document the walk saw but could not read was deleted by the sweep: {stats:?}"
+        );
+        assert!(
+            !after.search("otherterm", 10).unwrap().is_empty(),
+            "and its neighbour must be untouched: {stats:?}"
+        );
     }
 
     /// The sweep must not fire on a FIRST pass, which arrives looking exactly like a lost manifest —

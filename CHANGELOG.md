@@ -45,13 +45,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   empty removal set, every document already indexed stayed searchable referenced by nothing, and
   a root dropped in the same window kept serving its documents for ever. A pass that meets an
   empty manifest while the index holds documents now walks every root, rebuilds the manifest
-  from disk, and drops the documents the walk did not find. It is told apart from a genuine
-  first pass by the index's own document count, not by the other sidecar: the dirsig is a decent
-  proxy until both go together. Notes are never swept — their manifest half is behind the
-  `notebook` feature, so a build without it would otherwise delete every note the moment it
-  served the state dir — and nothing is swept while the pass held a root back or hit a transient
-  stat, since a held root's documents reach the new manifest but a transiently unreadable new
-  file does not.
+  from disk, and drops the documents the walk did not find. Told apart from a genuine first pass
+  by the index's own document count, not by the other sidecar: the dirsig is a decent proxy
+  until both go together. Deletion is the remedy, so the rules are per-document rather than
+  per-pass. A document the walk REACHED but could not read survives, because the decision is
+  made against what the walk saw and not against the manifest the pass ends up writing. A root
+  that is still configured, still holds documents and listed nothing is HELD, not emptied — the
+  shape of a share that went away, and prior population is read off the index because the
+  manifest that used to record it is the thing that was lost. Notes are swept only where the
+  `notebook` feature fills the note map; a build without it never decides that the agent's notes
+  have vanished. And a label no configured root claims is dropped on any complete walk, since
+  nothing about it can be unmounted and nothing will ever refresh it.
 
 - **A changed root set is part of the freshness gate.** The manifest now records the identity it
   was built from — `(label, absolute path)` per root — and the directory signature carries a
