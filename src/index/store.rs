@@ -1412,6 +1412,15 @@ pub(crate) fn strip_section_anchor(input: &str) -> String {
     }
 }
 
+/// The configured root labels, sorted — what a manifest records so a later pass can tell the set
+/// CHANGED. Sorted because the caller's order is not meaningful and an unsorted comparison would
+/// force a full walk on a re-ordering that changed nothing.
+fn sorted_root_labels(roots: &[crate::root::Root]) -> Vec<String> {
+    let mut v: Vec<String> = roots.iter().map(|r| r.label.clone()).collect();
+    v.sort();
+    v
+}
+
 /// Make sure a type whitelist governs this pass, writing the default one if nothing does yet.
 ///
 /// The walk has always honoured `.ignore`; nothing created it except `kb index`. So a host that
@@ -3865,6 +3874,7 @@ pub fn index_dir_at_locked_with_progress(
         eprintln!("index committed");
     }
     next.index_schema_version = INDEX_SCHEMA_VERSION;
+    next.root_labels = sorted_root_labels(roots);
     next.save(state_base)?;
     // Advance dirsig, holding back any dir whose file changed mid-pass so a full index can't poison
     // the dir-mtime gate either (mirrors reindex_dirs_locked).
@@ -4497,6 +4507,18 @@ fn scan_scoped_delta_at(
     if removed.iter().any(|k| resolve_dir_key(k, roots).is_none()) {
         return scan_delta_at(roots, state_base, manifest);
     }
+    // The dirsig diff is not a reliable witness that the root set changed: it can be missing or
+    // stale, and then a departed root yields NO `removed` key at all, the guard above never fires,
+    // and the carry-forward loop keeps every document of that root — the same incomplete
+    // revocation, reached by a different road. So ask the manifest, which records the set it was
+    // built from.
+    //
+    // An EMPTY record means "unknown" (a manifest written before the field existed) and must not
+    // force a walk, or every deployment reindexes itself once on upgrade for nothing. The first
+    // pass after the upgrade writes the real set.
+    if !manifest.root_labels.is_empty() && manifest.root_labels != sorted_root_labels(roots) {
+        return scan_delta_at(roots, state_base, manifest);
+    }
     let mut d = Delta::default();
     // Dir keys actually walked this pass (a subset of `changed`+`added` when `deadline` cuts the
     // loop short) — drives both the carry-forward decision below AND `d.deadline_held_dirs`. Task
@@ -5115,6 +5137,9 @@ pub fn reindex_dirs_at_locked_with_progress(
         } else {
             manifest.index_schema_version
         };
+    // Recorded on BOTH passes, or the differential one would keep resetting a field the full one
+    // had just set correctly.
+    next.root_labels = sorted_root_labels(roots);
     next.save(state_base)?;
     // Advance dirsig, but hold back any dir whose file changed under us (still being written): the
     // lock is held, so the on-disk dirsig is still the value we diffed against (`stored`).
@@ -5684,6 +5709,114 @@ alpha
         assert!(
             DiscoveryBudget::EnvDefault.deadline_from(now).is_some(),
             "the env default is a deadline, whatever the variable says"
+        );
+    }
+
+    /// The dirsig is not a reliable witness that the root set changed. With it DELETED, a dropped
+    /// root produces no `removed` key, so the first guard never fires — and the documents were
+    /// carried forward exactly as before. The manifest's recorded label set is what catches it.
+    #[test]
+    fn dropping_a_root_is_caught_even_with_the_dirsig_gone() {
+        use crate::root::Root;
+        let keep = tempfile::tempdir().unwrap();
+        let drop = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            keep.path().join("k.md"),
+            "# K
+
+keepterm
+",
+        )
+        .unwrap();
+        std::fs::write(
+            drop.path().join("d.md"),
+            "# D
+
+dropterm
+",
+        )
+        .unwrap();
+
+        let both = vec![
+            Root {
+                label: "keep".into(),
+                path: keep.path().into(),
+            },
+            Root {
+                label: "drop".into(),
+                path: drop.path().into(),
+            },
+        ];
+        index_dir_at(&both, state.path(), false).unwrap();
+        assert_eq!(
+            Manifest::load(state.path()).root_labels,
+            vec!["drop".to_string(), "keep".to_string()],
+            "the pass records the set it was built from, sorted"
+        );
+
+        // The witness the first guard relies on, removed.
+        std::fs::remove_file(state.path().join(".glossa").join("dirsig")).unwrap();
+
+        let only_keep = vec![both[0].clone()];
+        freshen_blocking_reporting_at(
+            &only_keep,
+            state.path(),
+            std::time::Duration::from_secs(10),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+
+        let after = DocIndex::open_or_create_at(&only_keep, state.path()).unwrap();
+        assert!(
+            after.search("dropterm", 10).unwrap().is_empty(),
+            "with no dirsig to diff, the manifest's label set must still force the full walk that              drops the departed root"
+        );
+        assert_eq!(
+            Manifest::load(state.path()).root_labels,
+            vec!["keep".to_string()],
+            "and the new set is recorded for the next pass"
+        );
+    }
+
+    /// An old manifest records no labels, and "unknown" must not be read as "changed" — otherwise
+    /// every deployment pays one full reindex on upgrade for nothing.
+    #[test]
+    fn an_unknown_label_set_does_not_force_a_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.md"),
+            "# A
+
+alpha
+",
+        )
+        .unwrap();
+        index_dir(dir.path(), false).unwrap();
+
+        // Simulate a manifest written before the field existed.
+        let mut m = Manifest::load(dir.path());
+        assert!(!m.root_labels.is_empty(), "the pass recorded something");
+        m.root_labels.clear();
+        m.save(dir.path()).unwrap();
+
+        // A pass over the SAME single root must not be turned into a full walk by the empty record.
+        let out = freshen_blocking_reporting_at(
+            &[crate::root::Root {
+                label: String::new(),
+                path: dir.path().into(),
+            }],
+            dir.path(),
+            std::time::Duration::from_secs(10),
+            DiscoveryBudget::Unbounded,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            PassOutcome::Fresh,
+            "nothing changed, so the pass must still short-circuit rather than re-walk"
         );
     }
 

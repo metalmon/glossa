@@ -37,6 +37,20 @@ pub struct Manifest {
     /// written before this field existed still load, with 0 meaning "unknown".
     #[serde(default)]
     pub written_at: u64,
+    /// The corpus root LABELS this manifest was built from, sorted.
+    ///
+    /// Exists so a pass can tell that the root set CHANGED, which the dirsig diff cannot be relied
+    /// on to show: the dirsig may be missing or stale, and then a departed root produces no
+    /// `removed` key at all and its documents are carried forward — searchable, for ever. A
+    /// manifest key alone cannot answer it either, because `split_doc_key` returns an empty label
+    /// both for a genuine bare-root key and for one whose label no longer resolves.
+    ///
+    /// `#[serde(default)]` so manifests written before this field existed still load, and an EMPTY
+    /// vector means "unknown", not "no roots" — it must not force a full walk, or every deployment
+    /// would reindex itself once on upgrade for nothing. The first pass after the upgrade records
+    /// the real set and the comparison is exact from then on.
+    #[serde(default)]
+    pub root_labels: Vec<String>,
 }
 
 impl Default for Manifest {
@@ -47,6 +61,7 @@ impl Default for Manifest {
             unresolved_links: Vec::new(),
             index_schema_version: default_index_schema_version(),
             written_at: 0,
+            root_labels: Vec::new(),
         }
     }
 }
