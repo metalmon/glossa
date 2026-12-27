@@ -6570,16 +6570,22 @@ blueterm x
             path: corpus.path().into(),
         }];
         index_dir_at(&before, state.path(), false).unwrap();
-        let grounded_before = crate::graph::store::GraphStore::open(state.path())
+        let nodes_before = crate::graph::store::GraphStore::open(state.path())
             .unwrap()
             .all_nodes()
-            .unwrap()
-            .into_iter()
+            .unwrap();
+        let grounded_before = nodes_before
+            .iter()
             .filter(|n| n.prov.source_path.starts_with("docs/"))
             .count();
         assert!(
             grounded_before > 0,
-            "the test needs the structural pass to have produced nodes"
+            "the test needs the structural pass to have produced nodes; the graph holds {}: {:?}",
+            nodes_before.len(),
+            nodes_before
+                .iter()
+                .map(|n| (n.id.as_str(), n.prov.source_path.as_str()))
+                .collect::<Vec<_>>()
         );
 
         let after_roots = vec![Root {

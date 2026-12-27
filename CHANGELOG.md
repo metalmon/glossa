@@ -15,16 +15,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   index itself — the two indexed-only fields are fed the identical string the stored `body`
   carries, so the postings rebuilt from it are the ones indexing produced. The pass then reports
   every document as `unchanged`, and nothing becomes `ungrounded`: the reasoning layer's
-  grounding moves with its documents, so `kb graph doctor --relink` has nothing to do.
-  Extraction is roughly 90 % of a reindex, so the rename pays about a tenth of what rebuilding
-  would — on a 503-document corpus, seconds against 41. Deliberately narrow: pointing an
-  existing label at a DIFFERENT directory is not a rename (those documents really are other
-  documents), and neither is the label-free ↔ labeled re-addressing between discovery / a
-  positional `PATH` and `--root` — a bare key has no prefix at all, so an interrupted migration
-  could not tell a key it had already moved from one it had not, while every other rename is
-  restartable exactly because its old prefix stops matching. A label with a `..` component, a
-  leading separator or a backslash is now rejected where labels are born: a label is joined onto
-  real directories, and the rename moves the notes mirror named after it.
+  grounding moves with its documents, so `kb graph doctor --relink` has nothing to do. The cost
+  has NOT been measured end to end: the reasoning is that extraction is the bulk of a reindex
+  and a rename skips all of it, which on a 503-document corpus whose reindex takes 41 s should
+  leave seconds — an estimate, and the first real rename on a large corpus is what will say.
+  Deliberately narrow: pointing an existing label at a DIFFERENT directory is not a rename
+  (those documents really are other documents), and neither is the label-free ↔ labeled
+  re-addressing between discovery / a positional `PATH` and `--root` — a bare key has no prefix
+  at all, so an interrupted migration could not tell a key it had already moved from one it had
+  not, while every other rename is restartable exactly because its old prefix stops matching. A
+  label with a `..` component, a leading separator or a backslash is now rejected where labels
+  are born: a label is joined onto real directories, and the rename moves the notes mirror named
+  after it.
 
 - **The corpus root set can be replaced while the service runs.** `Freshness::set_roots` swaps
   the set an embedded host serves without restarting it; the next pass reconciles the change.
