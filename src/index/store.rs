@@ -1473,12 +1473,18 @@ fn advance_root_identity(
 /// Keyed `r:`, which [`diff_corpus_dirs`] filters out (it takes `c:` only), so the entry changes the
 /// equality test and nothing else: it never appears as a changed, added or removed directory.
 fn root_identity_sig(roots: &[crate::root::Root]) -> DirSig {
+    root_identity_sig_of(&root_identity(roots))
+}
+
+/// [`root_identity_sig`] over an identity already computed — the form the save path needs, because
+/// what it must persist is the identity it RECORDED (frozen labels and all), not the configured one.
+fn root_identity_sig_of(identity: &[(String, String)]) -> DirSig {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    root_identity(roots).hash(&mut h);
+    identity.hash(&mut h);
     DirSig {
         mtime_nanos: h.finish() as u128,
-        files: roots.len() as u64,
+        files: identity.len() as u64,
     }
 }
 
@@ -2656,6 +2662,14 @@ pub fn scan_delta_at(
                         if let Some(&old) = manifest.files.get(&key) {
                             d.next.files.insert(key.clone(), old);
                             d.abs_paths.insert(key.clone(), path.to_path_buf());
+                            // Retaining an OLD signature under a re-pointed label means this pass
+                            // did not finish re-reading that directory, so its identity must not
+                            // advance — otherwise the retained signature becomes authoritative for
+                            // a path it was never taken in, and the next pass has nothing left to
+                            // be suspicious about.
+                            if repointed.contains(&r.label) {
+                                d.identity_frozen.push(r.label.clone());
+                            }
                         }
                         stat_failed.push(key);
                     }
@@ -4029,7 +4043,14 @@ pub fn index_dir_at_locked_with_progress(
         &mut unsettled,
     );
     stats.unsettled_holds = unsettled.len();
-    write_dirsig(state_base, &settled_dirsig(cur, &stored, &unsettled));
+    // The `r:` entry must carry the identity we RECORDED, not the one configured: a frozen label
+    // keeps its old pair in the manifest, and a dirsig claiming the new one would let the freshness
+    // gate match on the next pass and skip the scan that would notice the freeze. Two records of
+    // one fact, advanced by two rules, is how the previous round's fix was bypassed — so they
+    // advance by one rule now.
+    let mut settled = settled_dirsig(cur, &stored, &unsettled);
+    settled.insert("r:".to_string(), root_identity_sig_of(&next.root_identity));
+    write_dirsig(state_base, &settled);
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     stats.unfiltered_roots = delta.unfiltered_roots;
     stats.filtered_by_type = delta.filtered_by_type;
@@ -5311,7 +5332,14 @@ pub fn reindex_dirs_at_locked_with_progress(
         &mut unsettled,
     );
     stats.unsettled_holds = unsettled.len();
-    write_dirsig(state_base, &settled_dirsig(cur, &stored, &unsettled));
+    // The `r:` entry must carry the identity we RECORDED, not the one configured: a frozen label
+    // keeps its old pair in the manifest, and a dirsig claiming the new one would let the freshness
+    // gate match on the next pass and skip the scan that would notice the freeze. Two records of
+    // one fact, advanced by two rules, is how the previous round's fix was bypassed — so they
+    // advance by one rule now.
+    let mut settled = settled_dirsig(cur, &stored, &unsettled);
+    settled.insert("r:".to_string(), root_identity_sig_of(&next.root_identity));
+    write_dirsig(state_base, &settled);
     stats.empty_mount_holds = delta.empty_mount_roots.len();
     stats.unfiltered_roots = delta.unfiltered_roots;
     stats.filtered_by_type = delta.filtered_by_type;
