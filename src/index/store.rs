@@ -6608,7 +6608,14 @@ blueterm x
 
     /// A note lives in a mirror directory named after its document, so the whole subtree moves with
     /// the label. Nothing re-reads a note either — the agent wrote it, and a rename is not an edit.
+    ///
+    /// Gated on `notebook`, because the manifest's note map is: `scan_notes_delta` is the only thing
+    /// that fills it and it carries that feature, so without it the test's own precondition — a note
+    /// recorded under the old label — cannot be reached. The directory move itself is NOT gated, and
+    /// must not be: a state dir written by a notebook build can be served by one without the feature,
+    /// and its notes still have to follow their label.
     #[test]
+    #[cfg(feature = "notebook")]
     fn renaming_a_label_moves_the_notes_mirror() {
         use crate::root::Root;
         let corpus = tempfile::tempdir().unwrap();
