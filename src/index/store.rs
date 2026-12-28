@@ -263,18 +263,26 @@ pub fn doc_key(label: &str, root_abs: &Path, abs: &Path) -> String {
 /// `root.join`). Otherwise the key's `label/` prefix picks the matching root; an unresolvable label
 /// (a root removed between runs) falls back to the primary root, never a corpus write path.
 pub fn doc_file_in(roots: &[crate::root::Root], key: &str) -> PathBuf {
+    // A doc key always separates with `/` — that is the stored form, chosen so keys survive JSON
+    // and MCP arguments — while a root's path carries whatever the host uses. Joining the two
+    // verbatim produces `C:\Users\bucher\Claude/Projects/x.md`, which every API accepts and every
+    // person reading a log or an error stumbles over. Native on the way out, so one path shape
+    // reaches the operator.
+    //
+    // Pure display, functionally: Windows takes either separator, and on Unix this is identity.
+    let native = |rel: &str| rel.replace('/', std::path::MAIN_SEPARATOR_STR);
     if roots.len() == 1 && roots[0].label.is_empty() {
-        return roots[0].path.join(key);
+        return roots[0].path.join(native(key));
     }
     if let Some((label, rel)) = key.split_once('/') {
         if let Some(r) = roots.iter().find(|r| r.label == label) {
-            return r.path.join(rel);
+            return r.path.join(native(rel));
         }
     }
     roots
         .first()
-        .map(|r| r.path.join(key))
-        .unwrap_or_else(|| PathBuf::from(key))
+        .map(|r| r.path.join(native(key)))
+        .unwrap_or_else(|| PathBuf::from(native(key)))
 }
 
 impl DocIndex {
