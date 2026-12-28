@@ -54,10 +54,27 @@ fn is_hidden_entry(e: &ignore::DirEntry) -> bool {
 /// files exist, or a directory settles while its files are missing. Three hand-copied closures had
 /// already drifted once by the time the hidden rule was added — it would have been three edits, and
 /// two of them easy to forget.
-pub(crate) fn skip_entry(e: &ignore::DirEntry) -> bool {
+pub(crate) fn skip_entry(e: &ignore::DirEntry, skip_hidden: bool) -> bool {
     e.file_name() == ".glossa"
         || is_junk_file(e.file_name())
-        || (e.depth() > 0 && is_hidden_entry(e))
+        || (skip_hidden && e.depth() > 0 && is_hidden_entry(e))
+}
+
+/// Whether a walk rooted at `root` is walking USER CONTENT, which is what the hidden rule is about.
+///
+/// A walk rooted INSIDE `.glossa` is walking glossa's own state — the notes mirror, specifically —
+/// and a rule about which of the user's folders are documents has no business there. It is not a
+/// nicety: a note's mirror directory is its document's KEY, so a root labelled `.config` keeps its
+/// notes at `.glossa/notes/.config/...`, and a hidden rule applied to that walk makes the mirror
+/// invisible. Invisible reads as DELETED — `scan_notes_delta` diffs the walk against the manifest —
+/// so the agent's own notes would be dropped from the index by a rule written about `AppData`.
+///
+/// Decided from the root rather than from `respect_ignore`, which was the tempting proxy and is a
+/// false one: two corpus walks in this file's own tests pass `false` for it.
+pub(crate) fn walks_user_content(root: &Path) -> bool {
+    !root
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new(".glossa"))
 }
 
 /// Well-known OS/editor junk that must never be indexed as corpus content: Windows thumbnail
@@ -211,12 +228,13 @@ pub fn walk_files(
     // `Send + Sync + 'static` because the crate also drives parallel walks.
     let filtered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let filtered_in = std::sync::Arc::clone(&filtered);
+    let skip_hidden = walks_user_content(root);
     wb.filter_entry(move |e| {
         // Hidden is not content, and DEPTH 0 IS EXEMPT: a root the operator named is a root they
         // consented to, even when it is `.config`, `.voltd` or a share folder an administrator
         // marked hidden. Same answer `follow_links(false)` gives — content that genuinely lives in
         // such a place is added as its own ROOT, which is explicit and appears in the startup log.
-        if skip_entry(e) {
+        if skip_entry(e, skip_hidden) {
             return false;
         }
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);

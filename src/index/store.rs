@@ -2791,8 +2791,9 @@ fn collect_dir_mtimes(
     // the same reason and was missing: `scan_dir_delta_into` rejects exactly these two, and a file
     // in the fold that the delta never inspects moves a signature no pass will ever explain.
     let st = state.cloned();
+    let skip_hidden = crate::walk::walks_user_content(base);
     wb.filter_entry(move |e| {
-        !crate::walk::skip_entry(e)
+        !crate::walk::skip_entry(e, skip_hidden)
             && !crate::walk::state_ignored(
                 st.as_ref(),
                 e.path(),
@@ -5019,8 +5020,12 @@ fn scan_dir_delta_into(
     // `filter_entry` demands `Send + Sync + 'static` and so cannot borrow `d`.
     let filtered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let filtered_in = std::sync::Arc::clone(&filtered);
+    // The CORPUS root, not `dir_abs`: the question is whose tree this is, and a subdirectory of a
+    // corpus is still the corpus. The scoped rescan never runs over the notes tree anyway — notes
+    // are diffed whole by `scan_notes_delta` — so this is always `true` today and says why.
+    let skip_hidden = crate::walk::walks_user_content(root_abs);
     wb.filter_entry(move |e| {
-        if crate::walk::skip_entry(e) {
+        if crate::walk::skip_entry(e, skip_hidden) {
             return false;
         }
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -6909,6 +6914,58 @@ blueterm x
                 .count(),
             grounded_before,
             "every grounded node followed its document"
+        );
+    }
+
+    /// The hidden rule must not reach glossa's OWN tree. A note's mirror directory is its document's
+    /// KEY, so a root labelled `.config` keeps its notes at `.glossa/notes/.config/...` — and a
+    /// hidden rule applied to the notes walk makes that mirror invisible. Invisible reads as DELETED,
+    /// because `scan_notes_delta` diffs the walk against the manifest, so a rule written about
+    /// `AppData` would drop the agent's own notes.
+    ///
+    /// A dotted label is legal: `label_is_path_safe` rejects separators and `..`, not a leading dot.
+    #[test]
+    #[cfg(feature = "notebook")]
+    fn the_hidden_rule_does_not_reach_the_notes_mirror_of_a_dotted_label() {
+        use crate::root::Root;
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        fs::write(corpus.path().join("a.md"), "# A\n\ndottedterm\n").unwrap();
+        let roots = [Root {
+            label: ".config".into(),
+            path: corpus.path().into(),
+        }];
+        index_dir_at(&roots, state.path(), false).unwrap();
+
+        let mirror = state
+            .path()
+            .join(".glossa")
+            .join("notes")
+            .join(".config")
+            .join("a.md");
+        fs::create_dir_all(&mirror).unwrap();
+        fs::write(mirror.join("n.md"), "a note under a dotted label\n").unwrap();
+        index_dir_at(&roots, state.path(), false).unwrap();
+        assert!(
+            Manifest::load(state.path())
+                .notes
+                .keys()
+                .any(|k| k.starts_with(".config/")),
+            "the test needs the note recorded first"
+        );
+
+        // The pass that would have dropped it: the notes walk runs again and must still SEE it.
+        let stats = index_dir_at(&roots, state.path(), false).unwrap();
+        assert!(
+            Manifest::load(state.path())
+                .notes
+                .keys()
+                .any(|k| k.starts_with(".config/")),
+            "the notes mirror of a dotted label was read as deleted: {stats:?}"
+        );
+        assert!(
+            mirror.join("n.md").is_file(),
+            "and the note file itself must still be there"
         );
     }
 

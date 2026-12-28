@@ -260,8 +260,8 @@ impl Freshness {
     /// full walk to do it — correct for a folder taken out of a settings screen, and not what a
     /// caller who means "stop watching but keep the documents" wants. Until that pass, a served
     /// reader still answers from the old set.
-    pub fn set_roots(&self, roots: Vec<Root>) {
-        self.freshener.set_roots(roots);
+    pub fn set_roots(&self, roots: Vec<Root>) -> anyhow::Result<()> {
+        self.freshener.set_roots(roots)
     }
 
     /// Share an [`EventFlag`] with a filesystem watcher, so an edit pulls the next pass in.

@@ -707,21 +707,30 @@ impl Worker {
     /// A pass already in flight keeps the set it started with — it loaded a snapshot — and the next
     /// one uses the new set. See the field's documentation for what removing a root means: its
     /// documents leave the index on the next pass.
-    pub fn set_roots(&self, roots: Vec<Root>) {
-        // A label no part of this crate can read back would index documents under keys that
-        // resolve to no root. The CLI refuses such a root where it is parsed and the command does
-        // not run; the closest honest analogue here, with no `Result` to return, is that the SWAP
-        // does not happen and the previous set keeps being served. Dropping just the bad root was
-        // the alternative and is worse: the next pass would read its documents as a departed label
-        // and delete them, so a typo would cost a folder.
+    pub fn set_roots(&self, roots: Vec<Root>) -> anyhow::Result<()> {
+        // A label no part of this crate can read back would index documents under keys that resolve
+        // to no root, so the swap is refused and the PREVIOUS set keeps being served. Dropping just
+        // the bad root was the alternative and is worse: the next pass would read its documents as a
+        // departed label and delete them, so a typo would cost a folder.
+        //
+        // The refusal is returned rather than only logged, and that is not decoration. A host that
+        // calls this to REVOKE a root — access withdrawn, a share unshared — would otherwise be told
+        // nothing and would believe the removal took effect while the old set kept answering
+        // queries. Fail-open on a revocation is the one outcome this must not have.
         let unusable = crate::root::unusable_labels(&roots);
         if !unusable.is_empty() {
-            for (label, why) in &unusable {
-                tracing::error!(label = %label, reason = %why, "refusing the root set: this label {why}; the previous set is still being served. `glossa::root::unusable_labels` checks a set before you hand it over");
-            }
-            return;
+            let named: Vec<String> = unusable
+                .iter()
+                .map(|(label, why)| format!("'{label}' {why}"))
+                .collect();
+            anyhow::bail!(
+                "refusing the root set and still serving the previous one: {}. Check a set with \
+                 `glossa::root::unusable_labels` before handing it over",
+                named.join("; ")
+            );
         }
         self.roots.store(Arc::new(roots));
+        Ok(())
     }
 
     pub fn on_committed(&self, hook: CommitHook) {
@@ -1319,7 +1328,7 @@ mod tests {
 
         let mut both = single_root(dir.path());
         both.extend(single_root(other.path()));
-        w.set_roots(both);
+        w.set_roots(both).unwrap();
 
         let seen = w.roots.load();
         assert_eq!(

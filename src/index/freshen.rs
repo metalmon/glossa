@@ -239,24 +239,33 @@ impl Freshener {
     /// A pass already in flight keeps the set it started with. Removing a root removes its
     /// documents on the NEXT pass, which takes a full walk to do it — see the worker's `roots`
     /// field for the mechanism and for what a served reader answers in the meantime.
-    pub fn set_roots(&self, roots: Vec<Root>) {
-        // A label no part of this crate can read back would index documents under keys that
-        // resolve to no root. The CLI refuses such a root where it is parsed and the command does
-        // not run; the closest honest analogue here, with no `Result` to return, is that the SWAP
-        // does not happen and the previous set keeps being served. Dropping just the bad root was
-        // the alternative and is worse: the next pass would read its documents as a departed label
-        // and delete them, so a typo would cost a folder.
+    pub fn set_roots(&self, roots: Vec<Root>) -> anyhow::Result<()> {
+        // A label no part of this crate can read back would index documents under keys that resolve
+        // to no root, so the swap is refused and the PREVIOUS set keeps being served. Dropping just
+        // the bad root was the alternative and is worse: the next pass would read its documents as a
+        // departed label and delete them, so a typo would cost a folder.
+        //
+        // The refusal is returned rather than only logged, and that is not decoration. A host that
+        // calls this to REVOKE a root — access withdrawn, a share unshared — would otherwise be told
+        // nothing and would believe the removal took effect while the old set kept answering
+        // queries. Fail-open on a revocation is the one outcome this must not have.
         let unusable = crate::root::unusable_labels(&roots);
         if !unusable.is_empty() {
-            for (label, why) in &unusable {
-                tracing::error!(label = %label, reason = %why, "refusing the root set: this label {why}; the previous set is still being served. `glossa::root::unusable_labels` checks a set before you hand it over");
-            }
-            return;
+            let named: Vec<String> = unusable
+                .iter()
+                .map(|(label, why)| format!("'{label}' {why}"))
+                .collect();
+            anyhow::bail!(
+                "refusing the root set and still serving the previous one: {}. Check a set with \
+                 `glossa::root::unusable_labels` before handing it over",
+                named.join("; ")
+            );
         }
         if let Some(w) = &self.worker {
-            w.set_roots(roots.clone());
+            w.set_roots(roots.clone())?;
         }
         self.roots.store(Arc::new(roots));
+        Ok(())
     }
 
     /// [`with_progress`](Self::with_progress) against a borrow — same reason as
@@ -797,6 +806,42 @@ beta
             1,
             "an unchanged corpus must not reopen the index"
         );
+    }
+
+    /// A refused root set must be OBSERVABLE, not only logged. A host calls `set_roots` to revoke a
+    /// root as well as to add one — access withdrawn, a share unshared — and a silent refusal would
+    /// tell it nothing while the old set kept answering queries. Fail-open on a revocation is the one
+    /// outcome this must not have, so the refusal is a `Result` and the previous set is still live.
+    #[test]
+    fn a_refused_root_set_is_returned_as_an_error_and_the_previous_set_still_serves() {
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let good = vec![Root {
+            label: "docs".into(),
+            path: corpus.path().to_path_buf(),
+        }];
+        let f = Freshener::new(good.clone(), state.path());
+
+        let err = f
+            .set_roots(vec![Root {
+                label: "team/docs".into(),
+                path: corpus.path().to_path_buf(),
+            }])
+            .expect_err("a label nothing can resolve must be refused, not accepted");
+        assert!(err.to_string().contains("team/docs"), "{err}");
+        assert_eq!(
+            f.roots.load().as_ref(),
+            &good,
+            "the previous set must still be the one being served"
+        );
+
+        // And a usable set still applies, so the refusal is not a latch.
+        let next = vec![Root {
+            label: "guides".into(),
+            path: corpus.path().to_path_buf(),
+        }];
+        f.set_roots(next.clone()).unwrap();
+        assert_eq!(f.roots.load().as_ref(), &next);
     }
 
     /// The discovery budget must actually REACH the scan, and spending it must not cost the work.

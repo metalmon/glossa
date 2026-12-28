@@ -248,6 +248,7 @@ pub fn label_is_path_safe(label: &str) -> bool {
 /// from configuration or a UI must not be able to corrupt a corpus silently.
 pub fn unusable_labels(roots: &[Root]) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for r in roots {
         if r.label.contains(':') {
             out.push((
@@ -258,6 +259,19 @@ pub fn unusable_labels(roots: &[Root]) -> Vec<(String, &'static str)> {
             out.push((
                 r.label.clone(),
                 "is not a single path segment ('/', '\\' or '..')",
+            ));
+        } else if !seen.insert(r.label.as_str()) {
+            // Two roots under one label write the SAME keys, so one root's document silently
+            // replaces the other's and whichever walked last wins. `configuration.md` has always
+            // said each root needs a distinct label; nothing enforced it.
+            out.push((r.label.clone(), "is used by more than one root"));
+        } else if r.label.is_empty() && roots.len() > 1 {
+            // The empty label means "keys with no prefix", which is unambiguous only while it is the
+            // ONLY root: beside a labelled sibling, `split_doc_key` cannot tell a bare key from one
+            // whose label no longer resolves, and it treats the two identically.
+            out.push((
+                r.label.clone(),
+                "is empty, which only one root may be: bare keys are ambiguous beside labelled ones",
             ));
         }
     }
@@ -1073,6 +1087,35 @@ mod tests {
         assert!(e.to_string().contains(':'), "{e}");
         // A colon in the PATH is ordinary on Windows and must still parse.
         assert!(parse_root_arg("ok=C:/x").is_ok());
+    }
+
+    /// `unusable_labels` judges the SET, not each label alone. Two roots under one label write the
+    /// same keys, so one root's document replaces the other's and whichever walked last wins; and the
+    /// empty label means "no prefix", which `split_doc_key` cannot tell from a label that no longer
+    /// resolves once a labelled sibling exists. `configuration.md` promised both rules and nothing
+    /// enforced either.
+    #[test]
+    fn unusable_labels_judges_the_whole_set() {
+        let r = |label: &str, path: &str| Root {
+            label: label.to_string(),
+            path: PathBuf::from(path),
+        };
+        assert!(unusable_labels(&[r("docs", "/a"), r("specs", "/b")]).is_empty());
+        assert!(
+            unusable_labels(&[r("", "/a")]).is_empty(),
+            "one bare root is fine"
+        );
+
+        let dup = unusable_labels(&[r("docs", "/a"), r("docs", "/b")]);
+        assert_eq!(dup.len(), 1, "{dup:?}");
+        assert!(dup[0].1.contains("more than one root"), "{dup:?}");
+
+        let bare_beside_labelled = unusable_labels(&[r("", "/a"), r("docs", "/b")]);
+        assert_eq!(bare_beside_labelled.len(), 1, "{bare_beside_labelled:?}");
+        assert!(
+            bare_beside_labelled[0].1.contains("only one root may be"),
+            "{bare_beside_labelled:?}"
+        );
     }
 
     /// A label is the first segment of every document key its root owns, and keys are JOINED onto
