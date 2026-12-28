@@ -58,15 +58,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   real parse failure on a file that does read back, so no corpus pays for this twice.
 
 - **A pass no longer keeps an absolute path per file in memory.** The delta carried a
-  `BTreeMap<doc key, PathBuf>` of every file the walk reached, which measured as the dominant
-  per-file cost of a pass — 76 MB peak at 2,000 files against 94 MB at 8,000, about 3 KB per
-  file, most of it the path stored a second time next to the key. It is a set of keys now, and
-  the path is rebuilt where it is needed by `doc_file_in`, which resolves a key's label against
-  the roots and is the reconstruction every `read` already goes through — so there is one of
-  them in the crate rather than two that can disagree. The distinction the set still carries is
-  load-bearing: a key the walk REACHED is not the same as a key in the manifest, since a
-  carried-forward entry (an empty-mount hold, a transient stat with a prior signature) is in the
-  manifest without the walk having seen the file.
+  `BTreeMap<doc key, PathBuf>` of every file the walk reached; it is a set of keys now, and the
+  path is rebuilt where it is needed by `doc_file_in`, which resolves a key's label against the
+  roots and is the reconstruction every `read` already goes through — so there is one of them in
+  the crate rather than two that can disagree. **It saves no measurable memory at the sizes
+  tested**, and the honest record is worth more than the claim it replaces: run back to back
+  over the same trees, the two binaries peak at 31 MB against 32 MB on 2,000 files and 46 MB
+  against 45 MB on 8,000. The 76/94 MB reading that prompted the change was one sample of each
+  taken while the machine was busy, and it did not survive a controlled repeat. The distinction
+  the set carries is the part that earns its place: a key the walk REACHED is not a key in the
+  manifest, since a carried-forward entry (an empty-mount hold, a transient stat with a prior
+  signature) is in the manifest without the walk having seen the file.
 
 - **The walk no longer descends into hidden directories, and no ignore file can make it.** A
   corpus whitelist needs `!*/` so the walk can descend at all, and the `ignore` crate consults

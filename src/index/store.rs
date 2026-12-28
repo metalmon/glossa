@@ -2536,12 +2536,17 @@ pub struct Delta {
     pub next: Manifest,
     /// Every corpus doc key the walk REACHED this scan, changed or not.
     ///
-    /// A set, not a map to the absolute path it was walked at. It held the full `PathBuf` per file,
-    /// which measured as the dominant per-file cost of a pass: 76 MB peak at 2,000 files against
-    /// 94 MB at 8,000 — about 3 KB per file, and in a tree of long paths most of that was the path
-    /// stored a second time. The path is now rebuilt on demand by `doc_file_in`, which is the
-    /// reconstruction EVERY read already goes through, so there is one of them in this crate rather
-    /// than two that can disagree.
+    /// A set, not a map to the absolute path it was walked at. The path is rebuilt where it is
+    /// needed by `doc_file_in`, which is the reconstruction EVERY read already goes through, so
+    /// there is one of them in this crate rather than two that can disagree.
+    ///
+    /// It was changed to save memory and it does NOT, at the sizes measured. A/B on one machine,
+    /// the two binaries run back to back over the same trees: 31 MB against 32 MB at 2,000 files,
+    /// 46 MB against 45 MB at 8,000 — noise. An earlier reading of 76/94 MB, which is what
+    /// prompted the change, was a single sample of each taken while the machine was doing other
+    /// heavy work, and it did not survive a controlled repeat. Kept for the reconstruction being
+    /// in one place rather than two; if a tree of long paths ever makes the saving visible, that
+    /// will be a new measurement rather than this one.
     ///
     /// "Reached" is not the same as being in `next.files`, and the difference is load-bearing: a
     /// carried-forward entry (an empty-mount hold, a transient stat with a prior signature) is in
