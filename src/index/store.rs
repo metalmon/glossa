@@ -2534,11 +2534,20 @@ pub struct Delta {
     /// Notebook notes in the saved manifest that are gone from disk.
     pub notes_removed: Vec<String>,
     pub next: Manifest,
-    /// Every corpus doc key seen this scan (both changed and unchanged), mapped to the absolute
-    /// path it was walked at. Populated by `scan_delta_at` so a multi-root indexing pass never
-    /// needs to re-derive a key's root: with >1 root, `some_root.join(key)` alone is wrong (the
-    /// key may carry a DIFFERENT root's label), so the walk records the pairing once, here.
-    pub abs_paths: BTreeMap<String, PathBuf>,
+    /// Every corpus doc key the walk REACHED this scan, changed or not.
+    ///
+    /// A set, not a map to the absolute path it was walked at. It held the full `PathBuf` per file,
+    /// which measured as the dominant per-file cost of a pass: 76 MB peak at 2,000 files against
+    /// 94 MB at 8,000 — about 3 KB per file, and in a tree of long paths most of that was the path
+    /// stored a second time. The path is now rebuilt on demand by `doc_file_in`, which is the
+    /// reconstruction EVERY read already goes through, so there is one of them in this crate rather
+    /// than two that can disagree.
+    ///
+    /// "Reached" is not the same as being in `next.files`, and the difference is load-bearing: a
+    /// carried-forward entry (an empty-mount hold, a transient stat with a prior signature) is in
+    /// the manifest without the walk having seen the file, and the orphan sweep must be able to tell
+    /// those apart from documents the walk proved are gone.
+    pub walked: std::collections::BTreeSet<String>,
     /// Doc keys whose `file_sig` stat failed TRANSIENTLY this scan (per `is_transient`) — the file
     /// is still present in `next.files` (carried forward from the OLD manifest sig, not dropped as
     /// a delete). Callers (`index_dir_at_locked`/`reindex_dirs_at_locked`) map each key's parent dir
@@ -3028,7 +3037,7 @@ pub fn scan_delta_at(
                     if is_transient(&e) {
                         if let Some(&old) = manifest.files.get(&key) {
                             d.next.files.insert(key.clone(), old);
-                            d.abs_paths.insert(key.clone(), path.to_path_buf());
+                            d.walked.insert(key.clone());
                             // Retaining an OLD signature under a re-pointed label means this pass
                             // did not finish re-reading that directory, so its identity must not
                             // advance — otherwise the retained signature becomes authoritative for
@@ -3050,7 +3059,7 @@ pub fn scan_delta_at(
                 d.changed.push(key.clone());
             }
             d.next.files.insert(key.clone(), sig);
-            d.abs_paths.insert(key, path.to_path_buf());
+            d.walked.insert(key);
             Ok(())
         })
         .map(|filtered| d.filtered_by_type += filtered)?;
@@ -4259,9 +4268,12 @@ pub fn index_dir_at_locked_with_progress(
         let Some(&sig) = next.files.get(doc_key_str) else {
             continue;
         };
-        let Some(abs) = delta.abs_paths.get(doc_key_str) else {
+        if !delta.walked.contains(doc_key_str) {
             continue;
-        };
+        }
+        // Rebuilt rather than remembered — `doc_file_in` resolves the key's label against the roots,
+        // which is what every `read` does with the same key.
+        let abs = &doc_file_in(&idx.roots, doc_key_str);
         if !quiet {
             eprintln!("  + {doc_key_str}");
         }
@@ -4509,7 +4521,7 @@ pub fn index_dir_at_locked_with_progress(
         return Ok(stats);
     };
     let stored = read_dirsig(state_base).unwrap_or_default();
-    let mut unsettled = unsettled_dirs_at(&idx.roots, &indexed, &delta.abs_paths);
+    let mut unsettled = unsettled_dirs_at(&idx.roots, &indexed, &delta.walked);
     unsettled.extend(unsettled_extra); // transient read + transient stat dirs hold back their dirsig
     hold_back_empty_mount_roots(
         &idx.roots,
@@ -5054,12 +5066,12 @@ fn scan_dir_delta_into(
                     d.changed.push(key.clone());
                 }
                 d.next.files.insert(key.clone(), sig);
-                d.abs_paths.insert(key, path.to_path_buf());
+                d.walked.insert(key);
             }
             Err(e) if is_transient(&e) => {
                 if let Some(&old) = manifest.files.get(&key) {
                     d.next.files.insert(key.clone(), old);
-                    d.abs_paths.insert(key.clone(), path.to_path_buf());
+                    d.walked.insert(key.clone());
                 }
                 d.stat_failed.push(key);
             }
@@ -5383,17 +5395,23 @@ fn scan_scoped_delta_at(
     Ok(d)
 }
 
-/// Multi-root form of `unsettled_dirs`: each indexed key's abs path comes from the scan's
-/// `abs_paths` map (a single `root.join(key)` is wrong once >1 root is in play, since the key may
-/// carry a DIFFERENT root's label) rather than being re-derived from a single root.
+/// Multi-root form of `unsettled_dirs`: each indexed key's path is resolved through `doc_file_in`,
+/// which matches the key's LABEL against the roots — a single `root.join(key)` is wrong once >1 root
+/// is in play, since the key may carry a different root's label.
+///
+/// `walked` gates it: a key the walk never reached has no file to re-stat, and treating a missing
+/// entry as "vanished" would hold back the dirs of every carried-forward document.
 fn unsettled_dirs_at(
     roots: &[crate::root::Root],
     indexed: &[(String, FileSig)],
-    abs_paths: &BTreeMap<String, PathBuf>,
+    walked: &std::collections::BTreeSet<String>,
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     for (key, indexed_sig) in indexed {
-        let cur = abs_paths.get(key).and_then(|p| file_sig(p).ok());
+        let cur = walked
+            .contains(key)
+            .then(|| doc_file_in(roots, key))
+            .and_then(|p| file_sig(&p).ok());
         match cur {
             Some(c) if &c == indexed_sig => {} // settled: on disk matches what we indexed
             _ => {
@@ -5454,7 +5472,7 @@ fn settled_dirsig(
 /// - **Decide against what the WALK saw, not what the pass ends up writing.** `next.files` is
 ///   mutated after the delta: a read failure during the indexing loop removes the key. Deciding
 ///   against it deletes a document whose file is sitting on disk and merely failed to be read.
-///   `delta.abs_paths` is every key the walk actually reached.
+///   `delta.walked` is every key the walk actually reached.
 /// - **A transient `stat` is not evidence of absence.** With no manifest entry to fall back on — the
 ///   lost-manifest case, which is the case this runs in — such a key reaches NEITHER witness above,
 ///   only `delta.stat_failed`. The file is there and the index has its document.
@@ -5483,11 +5501,11 @@ fn plan_orphan_sweep(
     delta: &Delta,
     walked_files: &BTreeMap<String, FileSig>,
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
-    // Labels this walk reached at least one file under. `abs_paths` is populated only by a walk that
+    // Labels this walk reached at least one file under. `walked` is populated only by a walk that
     // actually stat'd something, so a label absent here contributed nothing.
     let walked_labels: std::collections::HashSet<String> = delta
-        .abs_paths
-        .keys()
+        .walked
+        .iter()
         .map(|k| split_doc_key(k, roots).0.to_string())
         .collect();
     let configured: std::collections::HashSet<&str> =
@@ -5527,7 +5545,7 @@ fn plan_orphan_sweep(
         }
         if blipped.contains(dc.key.as_str())
             || being_removed.contains(dc.key.as_str())
-            || delta.abs_paths.contains_key(&dc.key)
+            || delta.walked.contains(&dc.key)
             || walked_files.contains_key(&dc.key)
         {
             continue;
@@ -5783,9 +5801,12 @@ pub fn reindex_dirs_at_locked_with_progress(
         let Some(&sig) = next.files.get(doc_key_str) else {
             continue;
         };
-        let Some(abs) = delta.abs_paths.get(doc_key_str) else {
+        if !delta.walked.contains(doc_key_str) {
             continue;
-        };
+        }
+        // Rebuilt rather than remembered — `doc_file_in` resolves the key's label against the roots,
+        // which is what every `read` does with the same key.
+        let abs = &doc_file_in(&idx.roots, doc_key_str);
         docs_done += 1;
         crate::index::progress::report(
             progress,
@@ -5988,7 +6009,7 @@ pub fn reindex_dirs_at_locked_with_progress(
     // It also removes the `unwrap_or_default()` that used to sit here, where a failed read became
     // an EMPTY map and wiped the dirsig -- a full re-walk of every directory on the next pass.
     let cur = cur_map;
-    let mut unsettled = unsettled_dirs_at(&idx.roots, &indexed, &delta.abs_paths);
+    let mut unsettled = unsettled_dirs_at(&idx.roots, &indexed, &delta.walked);
     unsettled.extend(unsettled_extra); // spec R-B3: reverted-sig / transient-stat dirs must re-scan
                                        // Also hold back a dir whose file we just indexed was written within the last few seconds: it
                                        // may still be mid-copy. A finalize write landing AFTER this pass does NOT re-bump the dir mtime,
