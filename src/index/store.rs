@@ -4295,7 +4295,7 @@ pub fn index_dir_at_locked_with_progress(
                 indexed.push((doc_key_str.clone(), sig));
                 stats.added += 1;
             }
-            Err(e) if is_transient(&e) => {
+            Err(e) if is_transient(&e) || reads_empty_despite_size(abs) => {
                 // Transient even after exhausting retries: do NOT persist the new sig. Revert to
                 // the OLD sig if the file was in the prior manifest (preserves the prior doc +
                 // guarantees a "changed" verdict next pass); if it's brand-new, remove it entirely
@@ -4312,7 +4312,12 @@ pub fn index_dir_at_locked_with_progress(
                 unsettled_extra.insert(parent_dir_key_at(doc_key_str, &idx.roots));
                 stats.transient_failures += 1;
                 eprintln!("retry exhausted {doc_key_str}: {e}");
-                tracing::warn!(path = %doc_key_str, error = %e, "transient read failure; will retry next pass");
+                let why = if is_transient(&e) {
+                    "transient read failure"
+                } else {
+                    "read returned no bytes though the file has a size — not a document defect"
+                };
+                tracing::warn!(path = %doc_key_str, error = %e, "{why}; will retry next pass");
             }
             Err(e) => {
                 // Permanent (bad CFB/PDF, InvalidData, PermissionDenied, NotFound): a single
@@ -5395,6 +5400,42 @@ fn scan_scoped_delta_at(
     Ok(d)
 }
 
+/// Whether `abs` reads as EMPTY while `stat` says it has a size — two observations of one file that
+/// contradict each other.
+///
+/// A contradiction must never be recorded as a fact about the document, and that is exactly what
+/// used to happen. Every extractor fails on an empty read, each at its own first structural element:
+/// `.doc` reports "not a compound file: 0 bytes", `.docx` "Could not find EOCD" (the end-of-archive
+/// record lives at the END, so a short read loses it), `.pdf` "Catalog missing /Pages entry", and a
+/// `.docx` that parses to nothing yields "no chunks". None of those errors carries an `io::Error`,
+/// so `is_transient` reads them as PERMANENT, the file's current signature is written to the
+/// manifest, and every later pass compares signatures, finds it unchanged, and never opens the file
+/// again.
+///
+/// Which is for ever, not until the condition clears. The shapes that produce an empty read —
+/// a cloud placeholder not yet hydrated (OneDrive Files On-Demand, DFS, an archive tier), a
+/// scanner or DLP filter holding the file open, a share that answered short — do not change mtime
+/// or size when they resolve, because the size was reported truthfully all along. Seen in
+/// production: four formats failing together across one share, and the documents never appeared.
+///
+/// Cheap by construction: one `metadata` and one 1-byte read, and only on a file that has ALREADY
+/// failed to extract. A genuinely empty file (size 0) is NOT this — it is a real, permanent, empty
+/// document, and it stays permanent.
+fn reads_empty_despite_size(abs: &Path) -> bool {
+    use std::io::Read;
+    let Ok(md) = std::fs::metadata(abs) else {
+        return false;
+    };
+    if md.len() == 0 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(abs) else {
+        return false;
+    };
+    let mut probe = [0u8; 1];
+    matches!(f.read(&mut probe), Ok(0))
+}
+
 /// Multi-root form of `unsettled_dirs`: each indexed key's path is resolved through `doc_file_in`,
 /// which matches the key's LABEL against the roots — a single `root.join(key)` is wrong once >1 root
 /// is in play, since the key may carry a different root's label.
@@ -5826,7 +5867,7 @@ pub fn reindex_dirs_at_locked_with_progress(
                 indexed.push((doc_key_str.clone(), sig));
                 stats.added += 1;
             }
-            Err(e) if is_transient(&e) => {
+            Err(e) if is_transient(&e) || reads_empty_despite_size(abs) => {
                 // Same revert rule as index_dir_at_locked (Task 5): next.files was ALREADY
                 // prefilled with the new sig by scan_delta_at, so on transient we must revert/
                 // remove it or the removed-loop and the next pass's diff both mis-read this file.
@@ -5840,7 +5881,12 @@ pub fn reindex_dirs_at_locked_with_progress(
                 }
                 unsettled_extra.insert(parent_dir_key_at(doc_key_str, &idx.roots));
                 stats.transient_failures += 1;
-                tracing::warn!(path = %doc_key_str, error = %e, "transient read failure on freshen; will retry");
+                let why = if is_transient(&e) {
+                    "transient read failure on freshen"
+                } else {
+                    "read returned no bytes though the file has a size — not a document defect"
+                };
+                tracing::warn!(path = %doc_key_str, error = %e, "{why}; will retry");
             }
             Err(e) => {
                 // Permanent (bad CFB/PDF, InvalidData, PermissionDenied, NotFound): the current sig
@@ -7688,6 +7734,36 @@ dropterm beta
         );
         let idx = DocIndex::open_or_create_at(&roots, state.path()).unwrap();
         assert!(!idx.search("firstterm", 10).unwrap().is_empty());
+    }
+
+    /// The contradiction is "reads empty WHILE claiming a size", and both halves matter.
+    ///
+    /// These are the negative cases, and they carry the regression risk: if a genuinely empty
+    /// document counted, every empty file in a corpus would be re-read on every pass for ever, and
+    /// the permanent-skip rule that exists to stop exactly that would be gone. The positive case —
+    /// `stat` reporting a size while a read yields nothing — is a cloud placeholder, a filter
+    /// holding the file, or a share answering short, and none of those can be fabricated portably
+    /// in a unit test; it is pinned by the doc comment and by the production log that prompted it.
+    #[test]
+    fn an_empty_read_is_a_contradiction_only_when_the_file_claims_a_size() {
+        let d = tempfile::tempdir().unwrap();
+        let readable = d.path().join("a.md");
+        fs::write(&readable, b"# A\n\nhello\n").unwrap();
+        let genuinely_empty = d.path().join("b.md");
+        fs::write(&genuinely_empty, b"").unwrap();
+
+        assert!(
+            !reads_empty_despite_size(&readable),
+            "a file that reads back is not a contradiction"
+        );
+        assert!(
+            !reads_empty_despite_size(&genuinely_empty),
+            "a truly empty file is empty, not lying — it must stay a permanent skip"
+        );
+        assert!(
+            !reads_empty_despite_size(&d.path().join("missing.md")),
+            "a path that does not exist is NotFound, which `is_transient` already judges"
+        );
     }
 
     /// A LOST manifest beside a live dirsig is not a first pass, and the difference decides whether

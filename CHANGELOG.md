@@ -41,6 +41,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A document whose bytes do not arrive is retried, not written off for ever.** Every extractor
+  fails on an empty read, each at its own first structural element — `.doc` reports "not a
+  compound file: 0 bytes", `.docx` "Could not find EOCD", `.pdf` "Catalog missing /Pages entry",
+  a `.docx` that parses to nothing yields "no chunks" — and none of those errors carries an
+  `io::Error`, so they were all classified PERMANENT. The file's current signature was then
+  written to the manifest, and every later pass compared signatures, found it unchanged, and
+  never opened the file again. For ever, not until the condition cleared: the shapes that
+  produce an empty read (a cloud placeholder not yet hydrated, a scanner or DLP filter holding
+  the file, a share that answered short) do not change mtime or size when they resolve, because
+  the size was reported truthfully all along. Seen in production as four formats failing
+  together across one share, with the documents simply absent. A read that yields nothing while
+  `stat` reports a size is now treated as a read failure and retried on the next pass — it is a
+  contradiction between two observations of one file, and a contradiction must not be recorded
+  as a fact about the document. A genuinely empty file is still a permanent skip, and so is a
+  real parse failure on a file that does read back, so no corpus pays for this twice.
+
 - **A pass no longer keeps an absolute path per file in memory.** The delta carried a
   `BTreeMap<doc key, PathBuf>` of every file the walk reached, which measured as the dominant
   per-file cost of a pass — 76 MB peak at 2,000 files against 94 MB at 8,000, about 3 KB per
