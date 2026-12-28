@@ -217,6 +217,39 @@ pub fn sniff(name: &str, bytes: &[u8]) -> Sniffed {
 
 /// Extract one file's chunks into `sink`. Whole-file binary/doc formats (md/office/pdf) are read
 /// fully; csv/tsv/html and any other readable file stream from the path (constant memory).
+/// A read that returned NOTHING while `stat` reported a size — two observations of one file that
+/// contradict each other.
+///
+/// A type rather than a message, for the same reason as `RebuildDeclined`: the pass has to act on
+/// it, and matching on error text is a contract nobody can see. `index_dir_at_locked` and the
+/// freshness pass both treat it as a TRANSIENT read failure — the signature is not persisted and
+/// the next pass retries — because the conditions that produce it (a cloud placeholder not yet
+/// hydrated, a scanner or DLP filter holding the file, a share answering short) clear on their own
+/// WITHOUT changing mtime or size. Recorded as a permanent skip, such a document never appears.
+///
+/// Raised where the contradiction is OBSERVED, which also removes a race: probing the file again
+/// later, from the pass, asks a question whose answer may have changed in the seconds since — a
+/// placeholder that finished hydrating would then read fine and be written off as permanent.
+#[derive(Debug)]
+pub struct EmptyRead {
+    pub path: std::path::PathBuf,
+    pub stat_len: u64,
+}
+
+impl std::fmt::Display for EmptyRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} read back empty while its size is {} bytes — the bytes did not arrive, so this is \
+             a read failure rather than a broken document",
+            self.path.display(),
+            self.stat_len
+        )
+    }
+}
+
+impl std::error::Error for EmptyRead {}
+
 pub fn extract_file(path: &Path, sink: &mut dyn FnMut(Chunk)) -> anyhow::Result<()> {
     let ext = path
         .extension()
@@ -235,20 +268,33 @@ pub fn extract_file(path: &Path, sink: &mut dyn FnMut(Chunk)) -> anyhow::Result<
             } else {
                 Vec::new()
             };
-            // Zero bytes is not a document defect for a parser to diagnose. Every extractor fails
-            // on it at its own first structural element — `.doc` reports "not a compound file: 0
-            // bytes", `.docx` "Could not find EOCD", `.pdf` "Catalog missing /Pages entry" — so a
-            // log full of empty files reads as a log full of CORRUPT files, which is a different
-            // problem with a different remedy. Reported in production, where a noticeable share of
-            // one customer's lines were this.
+            // Zero bytes read: two different situations that a parser cannot tell apart, and that
+            // must not share an outcome. Every extractor fails on an empty read at its own first
+            // structural element — `.doc` reports "not a compound file: 0 bytes", `.docx` "Could
+            // not find EOCD", `.pdf` "Catalog missing /Pages entry" — so a log full of EMPTY files
+            // reads as a log full of CORRUPT files. Reported in production, where a noticeable
+            // share of one customer's lines were this.
             //
-            // Saying it plainly also makes the log self-diagnosing, which matters more than the
-            // tidiness: the pass decides transient-vs-permanent by asking whether `stat` AGREES
-            // that the file is empty (`reads_empty_despite_size`). A genuinely empty file is an
-            // empty document and stays a permanent skip; a file whose size says otherwise is a read
-            // that failed and is retried. Those two used to be one indistinguishable parse error.
+            // `stat` is what separates them, and the separation decides whether a document's old
+            // text stays searchable:
+            //
+            // - SIZE 0 — the file really is empty. Produce no chunks, exactly as the extractors did
+            //   before this check existed: the caller deletes the document's old term and writes
+            //   nothing back, so a file truncated to zero stops answering queries. Erroring here
+            //   instead would make the pass record a permanent skip and KEEP the stale text for
+            //   ever, which is the regression this comment exists to prevent a second time.
+            // - SIZE > 0 — the read contradicts the stat. That is a read failure, not a document,
+            //   and `EmptyRead` says so as a TYPE so the pass can hold the old content and retry.
             if ex.needs_bytes() && bytes.is_empty() {
-                anyhow::bail!("{} is empty: 0 bytes read", path.display());
+                let stat_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if stat_len > 0 {
+                    return Err(anyhow::Error::new(EmptyRead {
+                        path: path.to_path_buf(),
+                        stat_len,
+                    }));
+                }
+                tracing::info!(path = %path.display(), "file is empty; it indexes with no text");
+                return Ok(());
             }
             // Does the body say RTF while the extension says something else? Checked once, for
             // both ways the owning reader can decline the file.
