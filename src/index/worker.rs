@@ -1326,8 +1326,19 @@ mod tests {
         let w = Worker::spawn(single_root(dir.path()), dir.path().to_path_buf());
         assert_eq!(w.roots.load().len(), 1, "built with one root");
 
-        let mut both = single_root(dir.path());
-        both.extend(single_root(other.path()));
+        // Two roots need two LABELS: `single_root` makes an unlabeled one, and two unlabeled roots
+        // write the same bare keys, so whichever walked last wins. `unusable_labels` refuses that
+        // set now, and refusing it is the point — this test only ever needed the swap to be visible.
+        let both = vec![
+            Root {
+                label: "first".into(),
+                path: dir.path().to_path_buf(),
+            },
+            Root {
+                label: "second".into(),
+                path: other.path().to_path_buf(),
+            },
+        ];
         w.set_roots(both).unwrap();
 
         let seen = w.roots.load();

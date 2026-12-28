@@ -32,17 +32,26 @@ pub fn extractors() -> Vec<Box<dyn Extractor>> {
 /// `metadata()` here is the cached directory-read metadata, not a fresh stat: Windows returns the
 /// attributes with the listing, so the attribute test costs nothing per entry.
 fn is_hidden_entry(e: &ignore::DirEntry) -> bool {
-    if e.file_name().to_string_lossy().starts_with('.') {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        if let Ok(md) = e.metadata() {
-            return md.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
-        }
-    }
+    e.file_name().to_string_lossy().starts_with('.') || has_hidden_attribute(e)
+}
+
+/// The Windows HIDDEN attribute, and `false` everywhere else.
+///
+/// Two definitions of one helper rather than a `#[cfg]` block inside the caller, because the caller
+/// then reads the same on both platforms. The block form compiled to `if dotted { return true }
+/// false` on Linux — `clippy::needless_bool`, which fires on the arm I never lint locally and so
+/// reached CI.
+#[cfg(windows)]
+fn has_hidden_attribute(e: &ignore::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    e.metadata()
+        .map(|md| md.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn has_hidden_attribute(_e: &ignore::DirEntry) -> bool {
     false
 }
 
