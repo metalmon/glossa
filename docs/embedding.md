@@ -8,14 +8,14 @@ Everything here is from the crate as it ships. Where a name is given, it is the 
 
 ```toml
 [dependencies]
-glossa = { git = "https://github.com/metalmon/glossa", tag = "v0.5.14", default-features = false }
+glossa = { git = "https://github.com/metalmon/glossa", tag = "v0.5.15", default-features = false }
 
 # NOT OPTIONAL — see below. Copy this verbatim; the rev must match the tag you took above.
 [patch.crates-io]
 pdf_oxide = { git = "https://github.com/metalmon/pdf_oxide-patched", rev = "83156619902d559dd6fd7e388176ab214ee3322a" }
 ```
 
-**A git dependency, not a version.** `glossa` is not published to crates.io — the crate holding that name there is somebody else's — so there is no `version = "0.5"` to ask for. Pin something that cannot move: a branch makes `--locked` builds irreproducible, which is the property the offline delivery rests on. A `tag` is fine; `rev = "<the commit the tag names>"` is stricter and is what one host chose, since what the build needs is the commit and a tag is a movable label pointing at it — we have in fact moved one. Note that `git rev-parse v0.5.14` prints the SHA of the annotated tag OBJECT, not of the commit; `git rev-list -1 v0.5.14` prints the commit, and that is the value to put in `rev`.
+**A git dependency, not a version.** `glossa` is not published to crates.io — the crate holding that name there is somebody else's — so there is no `version = "0.5"` to ask for. Pin something that cannot move: a branch makes `--locked` builds irreproducible, which is the property the offline delivery rests on. A `tag` is fine; `rev = "<the commit the tag names>"` is stricter and is what one host chose, since what the build needs is the commit and a tag is a movable label pointing at it — we have in fact moved one. Note that `git rev-parse v0.5.15` prints the SHA of the annotated tag OBJECT, not of the commit; `git rev-list -1 v0.5.15` prints the commit, and that is the value to put in `rev`.
 
 **`[patch.crates-io]` is the part that bites, and it is the one thing this page cannot do for you.** Cargo applies a `[patch]` section **only from the top-level workspace** that declares it — never from a dependency's manifest. glossa's own manifest carries one, and it does nothing for your build. So without the block above you silently get upstream `pdf_oxide 0.3.78` instead of the patched fork, and lose all three patches. What that costs, each measured on real documents rather than imagined:
 
@@ -218,6 +218,59 @@ served. The refusal is an `Err` whose message names the roots; `glossa::root::un
 what it is built from and you can call it yourself to say which folder, to a person, before you
 start. Nobody connects "that folder is offline" to "the whole corpus will not be re-extracted" on
 their own.
+
+## The corpus set can change under a running host
+
+A root is `glossa::root::Root { label, path }`, and the label is not cosmetic: it is the first
+segment of every document key that root owns (`label/relpath`), so it travels into the index, the
+graph, the notes mirror and every hit a host renders. Three things follow, and the first is a
+BREAKING change in 0.5.15.
+
+**A label must be ONE path segment.** No `/`, no `\`, no `..`, no leading separator — rejected where
+a root is parsed (`root::parse_root_arg`) and where one is validated, so a host that was passing
+`Root { label: "team/docs".into(), .. }` will now get an `Err` it did not get before. This is not
+new strictness for its own sake: `split_doc_key` splits a key at the FIRST separator and compares
+that one segment against the configured labels, so a nested label resolved to no root at all. The
+empty-mount guard stopped seeing such a root as populated, and the sweep below read its documents as
+belonging to a label nobody configured. It was never supported — only unrefused, which is worse.
+Check your label strings once; nothing else about them changed.
+
+**Renaming a label costs no reindex.** Change `label` while `path` stays the same, and the next pass
+MIGRATES instead of rebuilding: document keys, graph rows, the notes mirror, the directory signature
+and the manifest are all rewritten from the old prefix to the new one, and not one file is re-read.
+The documents come back out of the index itself, which is sound because the two indexed-only fields
+are fed the identical string the stored `body` carries. The pass then reports every document as
+`unchanged`, and nothing becomes `ungrounded` — the reasoning layer's grounding moves with its
+documents, so `graph doctor --relink` has nothing to do. Interrupting it is safe: a key that has
+already moved no longer carries the old prefix, so a re-run finishes exactly the remainder.
+
+What is NOT a rename, and is still reconciled as what it is: pointing an existing label at a
+DIFFERENT directory (those documents really are other documents — the new path is indexed and the
+old one's documents are dropped); adding a second label to a path that keeps its first; swapping two
+labels or splitting one path across two; and the label-free ↔ labeled re-addressing, because a bare
+key has no prefix at all and an interrupted migration could not tell a key it had already moved from
+one it had not.
+
+**The set itself can be replaced while the service runs.** `Freshness::set_roots(&self, roots)`
+swaps the set an embedded host serves without rebuilding the service around it; the next pass
+reconciles the change. Removing a root removes its documents on that pass rather than on the call,
+and until the pass runs a served reader answers from the set it was opened with. A caller who means
+"stop watching but keep the documents" wants something this does not offer.
+
+### Deleting `.glossa/manifest.json` is not a reset
+
+Worth saying plainly, because it looks like one. `Manifest::load` answers a deleted or unparsable
+manifest with an empty default, whose schema version is below the current one — so such a pass reads
+as a schema migration and used to remove the index directory and re-extract everything that happened
+to be mounted. As of 0.5.15 the guards that refuse that no longer ask the lost manifest whether a
+root was populated; they ask the index. A pass that meets an empty manifest while the index holds
+documents, with a root unreachable or listing nothing, is REFUSED with the root named — the same
+`Err` shape as above. With every root healthy it still rebuilds, which is what you asked for.
+
+On the freshness face there is no rebuild (a background pass must not re-extract a corpus
+unattended), so a lost manifest there is recovered by walking every root and dropping the documents
+the walk did not find. A host that has been treating a manifest delete as "make it reindex" should
+use `index_dir*(.., force = true)` instead, which says so.
 
 ## What the library does not give you
 
