@@ -286,7 +286,14 @@ pub fn extract_file(path: &Path, sink: &mut dyn FnMut(Chunk)) -> anyhow::Result<
             // - SIZE > 0 — the read contradicts the stat. That is a read failure, not a document,
             //   and `EmptyRead` says so as a TYPE so the pass can hold the old content and retry.
             if ex.needs_bytes() && bytes.is_empty() {
-                let stat_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                // Propagated, never defaulted. Of the two outcomes below only ONE deletes anything:
+                // `Ok(())` writes no chunks, so the caller drops the document's old term and its
+                // text stops answering queries. Taking that road on a stat we could not perform
+                // would let a share hiccup erase a document — unknown recorded as "it is empty".
+                // With `?` the io::Error reaches `is_transient`, and either road it takes from
+                // there keeps the previously indexed content: retry, or a permanent skip that
+                // re-extracts nothing.
+                let stat_len = std::fs::metadata(path)?.len();
                 if stat_len > 0 {
                     return Err(anyhow::Error::new(EmptyRead {
                         path: path.to_path_buf(),
