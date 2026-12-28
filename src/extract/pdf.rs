@@ -127,7 +127,20 @@ impl Extractor for PdfExtractor {
             .and_then(|s| s.to_str())
             .unwrap_or("document")
             .to_string();
+        // Both channels on purpose. The `eprintln!` is the operator's line in a terminal; the
+        // tracing event is the only way an EMBEDDED host learns of it, and until now there was none
+        // — a host that captures the subscriber saw nothing at all here, while the only other
+        // evidence was `pdf_oxide`'s own error, which carries no path and so cannot be acted on.
+        // Reported by one such host, which had silenced that logger and was then blind to the file.
+        //
+        // Reached only by an UNPARSEABLE pdf (open failure, zero pages, a caught panic). A scan-only
+        // pdf that parses keeps one empty chunk per page and never arrives here, so a corpus of
+        // scans does not warn once per file.
         eprintln!("  · no text layer, indexed by filename: {}", path.display());
+        tracing::warn!(
+            path = %path.display(),
+            "pdf could not be parsed; indexed by FILENAME only, so its text is not searchable"
+        );
         Ok(vec![Chunk::labelled(
             path.to_path_buf(),
             "pdf".into(),

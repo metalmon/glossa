@@ -235,6 +235,21 @@ pub fn extract_file(path: &Path, sink: &mut dyn FnMut(Chunk)) -> anyhow::Result<
             } else {
                 Vec::new()
             };
+            // Zero bytes is not a document defect for a parser to diagnose. Every extractor fails
+            // on it at its own first structural element — `.doc` reports "not a compound file: 0
+            // bytes", `.docx` "Could not find EOCD", `.pdf` "Catalog missing /Pages entry" — so a
+            // log full of empty files reads as a log full of CORRUPT files, which is a different
+            // problem with a different remedy. Reported in production, where a noticeable share of
+            // one customer's lines were this.
+            //
+            // Saying it plainly also makes the log self-diagnosing, which matters more than the
+            // tidiness: the pass decides transient-vs-permanent by asking whether `stat` AGREES
+            // that the file is empty (`reads_empty_despite_size`). A genuinely empty file is an
+            // empty document and stays a permanent skip; a file whose size says otherwise is a read
+            // that failed and is retried. Those two used to be one indistinguishable parse error.
+            if ex.needs_bytes() && bytes.is_empty() {
+                anyhow::bail!("{} is empty: 0 bytes read", path.display());
+            }
             // Does the body say RTF while the extension says something else? Checked once, for
             // both ways the owning reader can decline the file.
             let rtf_body = ext != "rtf" && rtf::looks_like_rtf(&bytes);
