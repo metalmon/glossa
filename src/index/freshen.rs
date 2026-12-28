@@ -190,6 +190,14 @@ pub struct Freshener {
 
 impl Freshener {
     pub fn new(roots: Vec<Root>, state_base: &Path) -> Self {
+        // Construction cannot refuse and must not "recover": dropping the bad root would leave an
+        // EMPTY set when it is the only one, and a pass over an empty set reads every document as a
+        // departed label and deletes it. So this is loud and nothing else — the host has
+        // `glossa::root::unusable_labels` to refuse its own input with its own error, which is the
+        // only place a real refusal can live.
+        for (label, why) in crate::root::unusable_labels(&roots) {
+            tracing::error!(label = %label, reason = %why, "corpus root label {why}: its documents will be keyed under a label nothing can resolve. Check with `glossa::root::unusable_labels` before constructing");
+        }
         Self {
             roots: Arc::new(arc_swap::ArcSwap::from_pointee(roots)),
             state_base: state_base.to_path_buf(),
@@ -232,6 +240,19 @@ impl Freshener {
     /// documents on the NEXT pass, which takes a full walk to do it — see the worker's `roots`
     /// field for the mechanism and for what a served reader answers in the meantime.
     pub fn set_roots(&self, roots: Vec<Root>) {
+        // A label no part of this crate can read back would index documents under keys that
+        // resolve to no root. The CLI refuses such a root where it is parsed and the command does
+        // not run; the closest honest analogue here, with no `Result` to return, is that the SWAP
+        // does not happen and the previous set keeps being served. Dropping just the bad root was
+        // the alternative and is worse: the next pass would read its documents as a departed label
+        // and delete them, so a typo would cost a folder.
+        let unusable = crate::root::unusable_labels(&roots);
+        if !unusable.is_empty() {
+            for (label, why) in &unusable {
+                tracing::error!(label = %label, reason = %why, "refusing the root set: this label {why}; the previous set is still being served. `glossa::root::unusable_labels` checks a set before you hand it over");
+            }
+            return;
+        }
         if let Some(w) = &self.worker {
             w.set_roots(roots.clone());
         }

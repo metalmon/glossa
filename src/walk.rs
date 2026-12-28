@@ -18,6 +18,48 @@ pub fn extractors() -> Vec<Box<dyn Extractor>> {
     ]
 }
 
+/// Whether a walked entry is HIDDEN: a leading-dot name on any platform, or the Windows
+/// `FILE_ATTRIBUTE_HIDDEN`.
+///
+/// This lives in OUR filter rather than in the `ignore` crate's own `hidden` option, and that is the
+/// whole point. `configure_ignore` does enable it, but the crate consults it only when no ignore
+/// rule matched (`ignore-0.4.31/src/dir.rs`, `matched_dir_entry`) — and a `!*/` line, which every
+/// whitelist in this idiom needs so the walk can descend, matches every directory as `Whitelist`.
+/// So any corpus carrying its own `.ignore` with that line silently re-admits `AppData`, `.cargo`
+/// and `.rustup`, and no file can express otherwise. Measured on one Windows profile over the 33
+/// whitelisted extensions: 279,675 files with hidden trees, 22,410 without.
+///
+/// `metadata()` here is the cached directory-read metadata, not a fresh stat: Windows returns the
+/// attributes with the listing, so the attribute test costs nothing per entry.
+fn is_hidden_entry(e: &ignore::DirEntry) -> bool {
+    if e.file_name().to_string_lossy().starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if let Ok(md) = e.metadata() {
+            return md.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
+        }
+    }
+    false
+}
+
+/// The entry skips EVERY walk in this tree must apply identically: glossa's own state directory, OS
+/// and editor junk, and hidden entries.
+///
+/// One function rather than a copy per walk, for the reason `configure_ignore` already gives: the
+/// full-corpus walk, the dirsig collector and the scoped per-directory rescan must agree about which
+/// files exist, or a directory settles while its files are missing. Three hand-copied closures had
+/// already drifted once by the time the hidden rule was added — it would have been three edits, and
+/// two of them easy to forget.
+pub(crate) fn skip_entry(e: &ignore::DirEntry) -> bool {
+    e.file_name() == ".glossa"
+        || is_junk_file(e.file_name())
+        || (e.depth() > 0 && is_hidden_entry(e))
+}
+
 /// Well-known OS/editor junk that must never be indexed as corpus content: Windows thumbnail
 /// caches and folder settings, macOS metadata, and MS Office temp/lock files. Matched by name
 /// (case-insensitive) so they are dropped in any directory, keeping the corpus signature clean.
@@ -170,7 +212,11 @@ pub fn walk_files(
     let filtered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let filtered_in = std::sync::Arc::clone(&filtered);
     wb.filter_entry(move |e| {
-        if e.file_name() == ".glossa" || is_junk_file(e.file_name()) {
+        // Hidden is not content, and DEPTH 0 IS EXEMPT: a root the operator named is a root they
+        // consented to, even when it is `.config`, `.voltd` or a share folder an administrator
+        // marked hidden. Same answer `follow_links(false)` gives — content that genuinely lives in
+        // such a place is added as its own ROOT, which is explicit and appears in the startup log.
+        if skip_entry(e) {
             return false;
         }
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -463,6 +509,45 @@ mod state_ignore_tests {
 
     /// Finding from review: precedence between the two files is NOT symmetric. A corpus-level
     /// ignore beats this whitelist (the walker's standard filters run first), but a corpus-level
+    /// A corpus with its OWN `.ignore` cannot re-admit hidden directories, and that is the whole
+    /// reason the rule is in `skip_entry` rather than in the seeded whitelist.
+    ///
+    /// `!*/` is not optional in this idiom — without it a `*` rule stops the walk at the root — and
+    /// the `ignore` crate consults its `hidden` option only when no rule matched, so that one line
+    /// turns every directory into a `Whitelist` match and hidden is never tested. Before this rule
+    /// a corpus `.ignore` therefore walked `AppData`, `.cargo` and `.rustup` while LOOKING like it
+    /// had opted into nothing of the sort. On one Windows profile that was 279,675 whitelisted files
+    /// against 22,410.
+    #[test]
+    fn a_corpus_whitelist_cannot_re_admit_a_hidden_directory() {
+        let corpus = tempfile::tempdir().unwrap();
+        // The idiom, written by hand the way a user would: ignore everything, keep directories so
+        // the walk descends, re-include one type.
+        std::fs::write(corpus.path().join(".ignore"), b"*\n!*/\n!*.md\n").unwrap();
+        for d in ["visible", ".dotdir"] {
+            std::fs::create_dir_all(corpus.path().join(d)).unwrap();
+            std::fs::write(corpus.path().join(d).join("a.md"), b"# x\n").unwrap();
+        }
+
+        let mut seen: Vec<String> = Vec::new();
+        walk_files(corpus.path(), None, true, None, &mut |p| {
+            seen.push(
+                p.strip_prefix(corpus.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            Ok(())
+        })
+        .unwrap();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec!["visible/a.md".to_string()],
+            "a corpus `.ignore` with `!*/` re-admitted a hidden directory"
+        );
+    }
+
     /// `!rule` survived the walker only to be dropped by our own `filter_entry`. The shape that
     /// bit: a multi-root corpus where a fresh root seeds the SHARED whitelist and a second root
     /// with its own `.ignore` gets governed by a file written for its neighbour.

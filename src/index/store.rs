@@ -2792,8 +2792,7 @@ fn collect_dir_mtimes(
     // in the fold that the delta never inspects moves a signature no pass will ever explain.
     let st = state.cloned();
     wb.filter_entry(move |e| {
-        e.file_name() != ".glossa"
-            && !crate::walk::is_junk_file(e.file_name())
+        !crate::walk::skip_entry(e)
             && !crate::walk::state_ignored(
                 st.as_ref(),
                 e.path(),
@@ -5021,7 +5020,7 @@ fn scan_dir_delta_into(
     let filtered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let filtered_in = std::sync::Arc::clone(&filtered);
     wb.filter_entry(move |e| {
-        if e.file_name() == ".glossa" || crate::walk::is_junk_file(e.file_name()) {
+        if crate::walk::skip_entry(e) {
             return false;
         }
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);

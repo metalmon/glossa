@@ -226,13 +226,42 @@ fn ensure_label_is_unambiguous(label: &str) -> anyhow::Result<()> {
 /// Backslashes are rejected rather than interpreted: on Windows they separate components and on
 /// Linux they are an ordinary character, so a label carrying one means two different trees depending
 /// on where the corpus is served from.
-pub(crate) fn label_is_path_safe(label: &str) -> bool {
+pub fn label_is_path_safe(label: &str) -> bool {
     use std::path::Component;
     !label.contains('\\')
         && !label.contains('/')
         && Path::new(label)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// The labels in `roots` that no part of this crate can read back, as `(label, reason)`.
+///
+/// `parse_root_arg` refuses these where a root is born, and that covered the CLI and nothing else: a
+/// host that builds `Root { label, path }` as a literal never passes through it, so the rule arrived
+/// for an embedded host not as a refusal but as a corpus indexed under keys that resolve to no root
+/// — the exact failure the rule exists to prevent. Reported by one such host.
+///
+/// Public so a host can refuse its own input with its own error before handing anything over, which
+/// is better than any recovery glossa can perform on its behalf. The acceptance points
+/// (`Freshener::new`, `Worker::spawn`, both `set_roots`) also check, because a `Vec<Root>` arriving
+/// from configuration or a UI must not be able to corrupt a corpus silently.
+pub fn unusable_labels(roots: &[Root]) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for r in roots {
+        if r.label.contains(':') {
+            out.push((
+                r.label.clone(),
+                "contains ':', the separator the per-directory map uses",
+            ));
+        } else if !label_is_path_safe(&r.label) {
+            out.push((
+                r.label.clone(),
+                "is not a single path segment ('/', '\\' or '..')",
+            ));
+        }
+    }
+    out
 }
 
 /// Parse one `--root` / `GLOSSA_ROOTS` token. `label=path` → explicit label (trimmed); bare `path`

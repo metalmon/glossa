@@ -457,6 +457,14 @@ impl Worker {
 
     /// A real worker thread, for a host that outlives one command.
     pub fn spawn(roots: Vec<Root>, state_base: PathBuf) -> Worker {
+        // Construction cannot refuse and must not "recover": dropping the bad root would leave an
+        // EMPTY set when it is the only one, and a pass over an empty set reads every document as a
+        // departed label and deletes it. So this is loud and nothing else — the host has
+        // `glossa::root::unusable_labels` to refuse its own input with its own error, which is the
+        // only place a real refusal can live.
+        for (label, why) in crate::root::unusable_labels(&roots) {
+            tracing::error!(label = %label, reason = %why, "corpus root label {why}: its documents will be keyed under a label nothing can resolve. Check with `glossa::root::unusable_labels` before constructing");
+        }
         let roots = Arc::new(arc_swap::ArcSwap::from_pointee(roots));
         let shared = Arc::new(Shared {
             q: Mutex::new(Queue::default()),
@@ -700,6 +708,19 @@ impl Worker {
     /// one uses the new set. See the field's documentation for what removing a root means: its
     /// documents leave the index on the next pass.
     pub fn set_roots(&self, roots: Vec<Root>) {
+        // A label no part of this crate can read back would index documents under keys that
+        // resolve to no root. The CLI refuses such a root where it is parsed and the command does
+        // not run; the closest honest analogue here, with no `Result` to return, is that the SWAP
+        // does not happen and the previous set keeps being served. Dropping just the bad root was
+        // the alternative and is worse: the next pass would read its documents as a departed label
+        // and delete them, so a typo would cost a folder.
+        let unusable = crate::root::unusable_labels(&roots);
+        if !unusable.is_empty() {
+            for (label, why) in &unusable {
+                tracing::error!(label = %label, reason = %why, "refusing the root set: this label {why}; the previous set is still being served. `glossa::root::unusable_labels` checks a set before you hand it over");
+            }
+            return;
+        }
         self.roots.store(Arc::new(roots));
     }
 
@@ -935,10 +956,19 @@ impl Worker {
                 let f = move || flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
                 self.run_pass(budget, Some(&f))
             }
-            Job::Rebuild { force } => crate::index::store::index_dir_at_locked(
+            // The sink reaches this job too, and it is the one that needs it most: a rebuild is the
+            // longest work the queue carries, so a host that lit its progress bar on the queue
+            // watched it go dark for exactly the pass where somebody is waiting. Reported by an
+            // embedded host that had wired the bar to `index_dir_at_locked_with_progress` and then
+            // found one job of three ignoring it.
+            Job::Rebuild { force } => crate::index::store::index_dir_at_locked_with_progress(
                 &self.roots.load(),
                 &self.state_base,
                 force,
+                self.progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref(),
             )
             .map(Done::Passed),
             #[cfg(test)]

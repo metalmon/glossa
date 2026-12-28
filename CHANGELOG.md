@@ -41,6 +41,37 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The walk no longer descends into hidden directories, and no ignore file can make it.** A
+  corpus whitelist needs `!*/` so the walk can descend at all, and the `ignore` crate consults
+  its own `hidden` option only when no rule matched — so that one line turned every directory
+  into a whitelist match and `AppData`, `.cargo` and `.rustup` were walked by a corpus that
+  looked like it had opted into nothing of the sort. Indexing a Windows home directory walked
+  218,755 directories and spent 153 s on the directory scan alone. The rule now lives in the
+  walk itself, shared by all three walks through one predicate so they cannot drift, with the
+  ROOT exempt: a root the operator named is consented to even when it is `.config` or a share
+  folder an administrator marked hidden, and content that genuinely lives in such a place is
+  added as its own root. Measured on one Windows profile over the whitelisted types: 279,675
+  files with hidden trees, 22,410 without. The seeded whitelist drops its now-decorative `.git/`
+  and `.venv/` lines and gains the share and volume artifacts a Samba or NAS export serves with
+  the attribute stripped — including `#recycle`, whose `#` had to be escaped or the line would
+  have been a comment.
+
+- **A root label is checked where the LIBRARY accepts roots, not only where the CLI parses
+  one.** `parse_root_arg` refused an unusable label and covered the CLI alone, so a host that
+  builds `Root { label, path }` as a literal met the new one-path-segment rule not as a refusal
+  but as a corpus indexed under keys that resolve to no root — the failure the rule exists to
+  prevent. Reported by an embedded host. `set_roots` now refuses the swap and keeps serving the
+  previous set, which is the closest thing to "the command does not run" that a function
+  returning `()` can do; dropping just the bad root was the alternative and is worse, since the
+  next pass would read its documents as a departed label and delete them. Construction only
+  logs, loudly: with one root it cannot drop anything without leaving an empty set, and a pass
+  over an empty set deletes every document. `glossa::root::unusable_labels` and
+  `label_is_path_safe` are public so a host can refuse its own input with its own error.
+
+- **A rebuild queued through the index worker reports its progress.** `Job::Rebuild` called the
+  sink-less form, so the longest work the queue carries went dark for a host that had wired its
+  progress bar to the queue — reported by one that had. The other two jobs already reported.
+
 - **A lost manifest no longer lets a rebuild destroy an unreachable root's documents.** A
   deleted or unparsable `manifest.json` reads as a SCHEMA MIGRATION — `Manifest::load` answers
   both with a default whose version is 1 against a current 9 — and a migration removes the index

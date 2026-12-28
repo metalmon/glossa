@@ -7,8 +7,14 @@
 //! *whitelists* the types we actually extract, using the gitignore idiom "ignore everything, then
 //! re-include": `*` drops all files, `!*/` keeps directories so the walk still descends, and each
 //! `!*.ext` re-includes a supported type. The whole policy lives in this one editable file — add
-//! `!*.myext` to include a non-standard type, delete a line to exclude one. glossa's walk already
-//! honours `.ignore` (ripgrep's `ignore` crate), so no walk-side code is needed.
+//! `!*.myext` to include a non-standard type, delete a line to exclude one. glossa's walk honours
+//! `.ignore` through ripgrep's `ignore` crate, so the TYPE policy needs no walk-side code.
+//!
+//! WHERE the walk goes is a different question and this file cannot answer it. See
+//! `walk::is_hidden_entry`: the `!*/` line every whitelist in this idiom needs makes each directory
+//! a `Whitelist` match, and the crate consults its own `hidden` option only when nothing matched, so
+//! no ignore file can keep the walk out of `AppData` or `.cargo`. That rule lives in
+//! `walk::skip_entry` instead, which is ours and un-bypassable.
 
 use std::path::{Path, PathBuf};
 
@@ -21,6 +27,12 @@ use std::path::{Path, PathBuf};
 ///   never descends — nothing inside is stat-ed, extracted or indexed. This is where the cost is:
 ///   measured on a development tree, the whitelist matched 249,889 files, of which ~218,000 were
 ///   build output; excluding the folders left 32,140.
+///
+///   It lists only folders that are NOT hidden. Hidden and dot directories are skipped by
+///   `walk::skip_entry`, in code, because no ignore file can express it (see this module's header);
+///   lines for `.git/` or `.venv/` here would be decoration. The exceptions are share and volume
+///   artifacts, which a Samba or NAS export often serves with the hidden attribute stripped — those
+///   are named because the attribute cannot be relied on.
 /// - only what an extractor can PARSE is re-included. A type with no extractor falls through to
 ///   `extract::text::stream_text`, which labels every chunk `String::new()`, so each becomes a
 ///   graph node with no name that `resolve`/`find_by_label` can never match. Measured on a real
@@ -50,25 +62,36 @@ pub const DEFAULT_IGNORE: &str = "\
 *
 !*/
 
-# Folders that are never content: dependency trees, build output, caches, system folders. The walk
-# does not descend into them. Delete a line if your corpus has a real folder by that name.
+# Folders that are never content: dependency trees and build output. The walk does not descend into
+# them. Delete a line if your corpus has a real folder by that name.
+#
+# Hidden and dot folders (`.git`, `.venv`, `.cache`, `AppData`, ...) are NOT listed here -- glossa
+# skips them in the walk itself, which an ignore file cannot do.
 node_modules/
 vendor/
 vendored/
-.git/
-.cache/
 target/
 dist/
 build/
 out/
 obj/
 coverage/
-.next/
-.nuxt/
-.venv/
 __pycache__/
+venv/
+env/
+Pods/
+DerivedData/
+
+# Share and volume artifacts. Usually hidden, but a Samba/NAS export often serves them with the
+# attribute stripped, so the walk rule cannot be relied on for these.
 $RECYCLE.BIN/
+RECYCLER/
 System Volume Information/
+\\#recycle/
+@Recycle/
+@Recently-Snapshot/
+~snapshot/
+lost+found/
 
 # documents
 !*.pdf
@@ -152,6 +175,36 @@ pub fn seed_if_absent(root: &Path, state_base: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#recycle` is a real NAS trash folder and `#` starts a COMMENT in the gitignore idiom, so
+    /// the line has to be written `\\#recycle/` — and a line that silently became a comment would
+    /// look exactly like a line that works. Asserted through the walk for the same reason as the
+    /// test below: the property is the exclusion, not the presence of text in the file.
+    #[test]
+    fn the_seeded_whitelist_escapes_the_hash_in_a_nas_trash_folder() {
+        let corpus = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        for d in ["#recycle", "keep"] {
+            std::fs::create_dir_all(corpus.path().join(d)).unwrap();
+            std::fs::write(corpus.path().join(d).join("a.md"), b"# x\n").unwrap();
+        }
+        seed_if_absent(corpus.path(), state.path()).expect("seeds when nothing exists");
+
+        let m = crate::walk::state_ignore(corpus.path(), state.path());
+        let mut seen: Vec<String> = Vec::new();
+        crate::walk::walk_files(corpus.path(), None, true, m.as_ref(), &mut |p| {
+            seen.push(
+                p.strip_prefix(corpus.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            Ok(())
+        })
+        .unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["keep/a.md".to_string()]);
+    }
 
     /// The whitelist says WHICH TYPES to index; it said nothing about WHERE, and `!*/` told the
     /// walk to descend into every directory. On a tree that carries build output that is most of
