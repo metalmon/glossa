@@ -16,6 +16,38 @@ use tracing_subscriber::{filter::EnvFilter, prelude::*, reload, Registry};
 /// drives ours.
 pub static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 
+/// Every log line's timestamp: RFC 3339 in LOCAL time, carrying its offset, to milliseconds —
+/// `2026-12-28T16:12:57.672+03:00`.
+///
+/// The default is UTC, and UTC is correct for correlating machines — but the person reading a log is
+/// usually reading their OWN machine's, and every line then costs them a subtraction against the
+/// clock on the wall. Keeping the offset is what lets both be true: it matches the wall clock AND
+/// says exactly which instant it is, so nothing is lost for whoever correlates it later.
+/// Milliseconds because nobody reads the microseconds the default prints.
+///
+/// A const, shared with the test that pins the shape, so the two cannot drift.
+const TS_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] = time::macros::format_description!(
+    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]\
+     [offset_hour sign:mandatory]:[offset_minute]"
+);
+
+/// The timer [`install`] gives the subscriber: [`TS_FORMAT`] against the local offset.
+///
+/// The offset is read ONCE, here, and that is not an optimisation. `time` refuses to determine the
+/// local offset in a multi-threaded process — a sound refusal, since another thread can change the
+/// environment underneath it — so a timer that asked per event would start returning nothing the
+/// moment the server spawned its first worker, and a timestamp that silently disappears is worse
+/// than one in the wrong zone. `install` runs before any thread of ours exists.
+///
+/// If the offset cannot be read at all, UTC. The line still carries an offset, now `+00:00`, so a
+/// reader can see that it happened without being told.
+fn local_timer() -> tracing_subscriber::fmt::time::OffsetTime<
+    &'static [time::format_description::BorrowedFormatItem<'static>],
+> {
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    tracing_subscriber::fmt::time::OffsetTime::new(offset, TS_FORMAT)
+}
+
 /// Build and install the global subscriber with a reloadable EnvFilter layer. Best-effort: a second
 /// install (tests) is ignored. `json` selects the JSON fmt layer (GLOSSA_LOG_FORMAT=json).
 pub fn install(json: bool, default_filter: EnvFilter) {
@@ -23,7 +55,9 @@ pub fn install(json: bool, default_filter: EnvFilter) {
     let _ = RELOAD_HANDLE.set(handle);
     // NOT `std::io::stderr`: a log line written while a progress bar is live tears it. This writer
     // routes through the bar's `suspend` when one is published — see `cli_fmt::BarAwareStderr`.
-    let fmt = tracing_subscriber::fmt::layer().with_writer(crate::cli_fmt::BarAwareStderr);
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_writer(crate::cli_fmt::BarAwareStderr)
+        .with_timer(local_timer());
     let subscriber = Registry::default().with(filter_layer);
     // json vs human: both wrap the SAME reload filter layer over Registry, so RELOAD_HANDLE's type
     // (`Handle<EnvFilter, Registry>`) is identical in both arms.
@@ -78,6 +112,33 @@ pub fn spawn_poll(path: std::path::PathBuf, cancel: tokio_util::sync::Cancellati
 
 #[cfg(test)]
 mod tests {
+    /// The shape of every log line's timestamp, computed on a known instant rather than eyeballed
+    /// on a live one — a format description is a string, and the only thing that proves it says
+    /// what it means is formatting something whose answer is known in advance.
+    ///
+    /// Asserted against the SAME const the subscriber uses, so the two cannot drift.
+    #[test]
+    fn the_log_timestamp_is_rfc_3339_local_with_milliseconds() {
+        let t = time::OffsetDateTime::from_unix_timestamp(1_798_463_577)
+            .unwrap()
+            .replace_nanosecond(672_530_000)
+            .unwrap();
+        let moscow = t.to_offset(time::UtcOffset::from_hms(3, 0, 0).unwrap());
+        assert_eq!(
+            moscow.format(super::TS_FORMAT).unwrap(),
+            "2026-12-28T16:12:57.672+03:00",
+            "local wall-clock time, and the offset that says which instant it is"
+        );
+        // The fallback when the offset cannot be read is UTC, and it is visibly UTC rather than
+        // looking like a local time in the wrong zone.
+        assert_eq!(
+            t.to_offset(time::UtcOffset::UTC)
+                .format(super::TS_FORMAT)
+                .unwrap(),
+            "2026-12-28T13:12:57.672+00:00"
+        );
+    }
+
     #[test]
     fn apply_from_file_parses_valid_and_rejects_garbage() {
         // Serialize on the crate-wide global-state lock: `install`/`reload` mutate the process-global

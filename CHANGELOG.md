@@ -41,6 +41,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Log timestamps are local time with their offset.** `2026-12-28T16:12:57.672+03:00` rather
+  than `2026-12-28T13:12:57.672530Z`. Still RFC 3339, so nothing is lost for whoever correlates
+  logs across machines — the offset says exactly which instant it is — but the person reading
+  their OWN machine's log no longer subtracts three hours on every line. Milliseconds, because
+  nobody read the microseconds. The offset is read ONCE at startup: `time` refuses to determine
+  it in a multi-threaded process, so a timer that asked per event would start printing nothing
+  the moment the server spawned a worker, and a timestamp that silently disappears is worse than
+  one in the wrong zone. If it cannot be read at all the line says `+00:00`, which is visibly
+  UTC rather than a local time in the wrong zone.
+
 - **A document whose bytes do not arrive is retried, not written off for ever.** Every extractor
   fails on an empty read, each at its own first structural element — `.doc` reports "not a
   compound file: 0 bytes", `.docx` "Could not find EOCD", `.pdf` "Catalog missing /Pages entry",

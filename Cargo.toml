@@ -62,7 +62,11 @@ tower = { version = "0.5", features = ["util", "limit", "load-shed"], optional =
 # feature we don't need (gRPC, not used here) -- only pull in the axum integration.
 tower_governor = { version = "0.8", default-features = false, features = ["axum"], optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "tracing-log", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "tracing-log", "json", "local-time"] }
+# Log timestamps in local time with their offset (RFC 3339). `local-offset` is what lets the
+# offset be read at startup; `logreload` reads it ONCE there, because determining it per event
+# is refused in a multi-threaded process.
+time = { version = "0.3", default-features = false, features = ["formatting", "local-offset", "macros"] }
 tokio-util = { version = "0.7", optional = true }
 chardetng = "1.0"
 encoding_rs = "0.8"
