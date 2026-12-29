@@ -104,10 +104,17 @@ pub const RERANK_REVISION: &str = "aa7d003322b1372533e754d6e24ee85daafffa4f";
 
 /// The revision to use for `repo` when the caller named no `--revision`. Only repos we do not
 /// publish are pinned; our own default to the branch, as they always have.
+///
+/// The id is normalized the SAME way [`hf_resolve_url`] normalizes it. Comparing the raw string
+/// would let a spelling that still resolves to the pinned repo — a trailing slash, different case —
+/// miss the pin and silently fall back to the floating branch, which is the one outcome pinning
+/// exists to prevent. Matching a spelling too eagerly is harmless by comparison: the worst case is
+/// pinning a request that was going to the same place anyway.
 pub fn default_revision(repo: &str) -> &'static str {
-    match repo {
-        RERANK_REPO => RERANK_REVISION,
-        _ => "main",
+    if repo.trim_matches('/').eq_ignore_ascii_case(RERANK_REPO) {
+        RERANK_REVISION
+    } else {
+        "main"
     }
 }
 
@@ -371,6 +378,29 @@ mod variant_tests {
         // Anything we did not pin keeps the previous behaviour exactly.
         assert_eq!(default_revision("metalmon80/rubert-nli-threeway-onnx"), "main");
         assert_eq!(default_revision("someone/else"), "main");
+    }
+
+    #[test]
+    fn a_spelling_that_still_resolves_to_the_pinned_repo_keeps_the_pin() {
+        // `hf_resolve_url` trims slashes, so these all fetch from the pinned repo. If the lookup
+        // compared the raw string they would quietly fall back to the floating branch instead —
+        // a pin that any caller can bypass with a trailing slash is not a pin.
+        for spelling in [
+            "sshalimov04/ru-reranker-edge-150m/",
+            "/sshalimov04/ru-reranker-edge-150m",
+            "SShalimov04/RU-Reranker-Edge-150M",
+        ] {
+            assert_eq!(
+                default_revision(spelling),
+                RERANK_REVISION,
+                "{spelling} must still be pinned"
+            );
+            // And it really is the same URL, which is what makes the two agree.
+            assert_eq!(
+                hf_resolve_url(spelling, RERANK_REVISION, "config.json").to_ascii_lowercase(),
+                hf_resolve_url(RERANK_REPO, RERANK_REVISION, "config.json").to_ascii_lowercase()
+            );
+        }
     }
 
     #[test]
