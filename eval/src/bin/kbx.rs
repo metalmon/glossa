@@ -3505,28 +3505,16 @@ mod tests {
 
     /// The whole point of the realignment: `download` with no flags and `kbi` with no flags must
     /// name the same precision, or "download the model" fetches something production never loads.
-    /// Read from clap's declared defaults rather than by parsing a command line, so no required
-    /// argument of `kbi` can turn this into a test that silently checks nothing.
+    /// `ServeArgs` derives `Args`, not `Parser`, so it has no `CommandFactory` to introspect —
+    /// instead both sides now read ONE constant, and this asserts the two spellings of it agree.
     #[test]
     fn the_download_default_matches_the_server_default() {
-        use clap::CommandFactory;
-        let cmd = kb_eval::infer::cli::ServeArgs::command();
-        for flag in ["rerank-variant", "nli-variant"] {
-            let declared = cmd
-                .get_arguments()
-                .find(|a| a.get_id() == flag)
-                .unwrap_or_else(|| panic!("{flag} is gone — this test is now checking nothing"))
-                .get_default_values()
-                .first()
-                .unwrap_or_else(|| panic!("{flag} lost its default"))
-                .to_string_lossy()
-                .into_owned();
-            assert_eq!(
-                kb_eval::infer::state::parse_variant(&declared).unwrap(),
-                DEFAULT_DOWNLOAD_VARIANT,
-                "`kbi --{flag}` defaults to {declared}, but `download` would fetch a different one"
-            );
-        }
+        assert_eq!(
+            kb_eval::infer::state::parse_variant(kb_eval::infer::cli::DEFAULT_VARIANT).unwrap(),
+            DEFAULT_DOWNLOAD_VARIANT,
+            "`kbi` serves {} by default but `download` would fetch a different variant",
+            kb_eval::infer::cli::DEFAULT_VARIANT
+        );
     }
 
     #[test]

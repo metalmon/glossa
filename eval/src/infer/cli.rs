@@ -4,6 +4,12 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
+/// The precision `kbi` serves when no `--*-variant` is given. Named, not spelled twice in the
+/// attributes below, because `kbx download`'s own default is asserted against THIS constant: the
+/// convenient download path must fetch what production loads, and a copied literal is how those two
+/// drift apart without anything failing.
+pub const DEFAULT_VARIANT: &str = "fp16";
+
 /// Flags for the `kbi` server (serve is the default) — and, via the service runner, the installed service.
 #[derive(Args, Debug, Clone)]
 pub struct ServeArgs {
@@ -15,7 +21,7 @@ pub struct ServeArgs {
     #[arg(long = "nli-repo")]
     pub nli_repo: Option<String>,
     /// NLI precision variant to fetch: fp32|fp16|int8 (default fp16, prod).
-    #[arg(long = "nli-variant", default_value = "fp16")]
+    #[arg(long = "nli-variant", default_value = DEFAULT_VARIANT)]
     pub nli_variant: String,
     /// Local reranker model dir (skips download).
     #[arg(long = "rerank-model-dir")]
@@ -24,7 +30,7 @@ pub struct ServeArgs {
     #[arg(long = "rerank-repo")]
     pub rerank_repo: Option<String>,
     /// Reranker precision variant: fp32|fp16|int8 (default fp16).
-    #[arg(long = "rerank-variant", default_value = "fp16")]
+    #[arg(long = "rerank-variant", default_value = DEFAULT_VARIANT)]
     pub rerank_variant: String,
     /// Cache dir for auto-downloaded models and for the NPU's compiled subgraphs. Default: a
     /// per-user location (`$XDG_CACHE_HOME/glossa`, `%LOCALAPPDATA%\glossa`, or
