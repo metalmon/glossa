@@ -1,6 +1,6 @@
-//! In-process XLM-RoBERTa cross-encoder reranker on the burn backend. Mirrors [`super::InProcessBurnNli`]:
-//! it loads the tokenizer + safetensors weights (with the XLM-R -> burn key remap) and builds the
-//! [`RobertaRerankerModel`] from the model's `config.json`; `rerank()` delegates the
+//! In-process ModernBERT cross-encoder reranker on the burn backend. Mirrors [`super::InProcessBurnNli`]:
+//! it loads the tokenizer + safetensors weights (with the ModernBERT -> burn key remap) and builds
+//! the [`ModernBertRerankerModel`] from the model's `config.json`; `rerank()` delegates the
 //! tokenization/truncation/batching to the shared [`crate::harness::rerank`], and this engine only
 //! supplies the raw cross-encoder forward via [`RerankForward`], so ORT and burn cannot diverge in
 //! anything but the forward itself.
@@ -14,7 +14,7 @@ use burn::tensor::TensorData;
 use burn_store::{ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore};
 use tokenizers::{Tokenizer, TruncationParams, TruncationStrategy};
 
-use super::reranker_model::{RobertaRerankerConfig, RobertaRerankerModel};
+use super::reranker_model::{ModernBertRerankerConfig, ModernBertRerankerModel};
 use super::{resolve_weights_file, BurnBackend, Dev};
 use crate::harness::{self, RerankForward, DEFAULT_MAX_SEQ_LEN};
 
@@ -30,14 +30,14 @@ fn cfg_usize(v: &serde_json::Value, key: &str) -> Result<usize> {
 /// Mirrors the ORT engine's `RerankInner`/`RERANK_CACHE`. Without it a burn build reloaded the
 /// weights from disk on EVERY query, because `resolve_reranker` runs inside `retrieve()`.
 struct BurnRerankInner {
-    model: RobertaRerankerModel<BurnBackend>,
+    model: ModernBertRerankerModel<BurnBackend>,
     device: Dev,
     tokenizer: Tokenizer,
     max_seq_len: usize,
     batch_budget_tokens: usize,
 }
 
-/// In-process reranker backed by the hand-written burn XLM-RoBERTa cross-encoder. A cheap handle
+/// In-process reranker backed by the hand-written burn ModernBERT cross-encoder. A cheap handle
 /// onto a [`BurnRerankInner`] shared with every other handle for the same model dir.
 pub struct InProcessBurnReranker {
     inner: Arc<BurnRerankInner>,
@@ -95,10 +95,12 @@ impl InProcessBurnReranker {
             .map_err(|e| anyhow!("reading config ({}): {e}", config_path.display()))?;
         let hf: serde_json::Value = serde_json::from_slice(&config_bytes)
             .map_err(|e| anyhow!("parsing config ({}): {e}", config_path.display()))?;
-        let layer_norm_eps = hf
-            .get("layer_norm_eps")
+        // `norm_eps`, not BERT's `layer_norm_eps`: ModernBERT's config has no such key, so reading
+        // the old name here failed the load outright rather than silently using a wrong epsilon.
+        let norm_eps = hf
+            .get("norm_eps")
             .and_then(|x| x.as_f64())
-            .ok_or_else(|| anyhow!("config.json missing/invalid `layer_norm_eps`"))?;
+            .ok_or_else(|| anyhow!("config.json missing/invalid `norm_eps`"))?;
         // The reranker is a single-logit relevance head; take num_labels from id2label, default 1.
         let num_labels = hf
             .get("id2label")
@@ -106,34 +108,71 @@ impl InProcessBurnReranker {
             .map(|m| m.len())
             .unwrap_or(1)
             .max(1);
-        let cfg = RobertaRerankerConfig::new(
+        // Which layers see only a window is READ, not computed from `global_attn_every_n_layers`:
+        // the published config states it per layer, and a checkpoint whose pattern does not follow
+        // the stride would otherwise load cleanly and score as a different model.
+        let layer_types = hf
+            .get("layer_types")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| anyhow!("config.json missing/invalid `layer_types` (expected array)"))?;
+        let mut is_sliding = Vec::with_capacity(layer_types.len());
+        for (i, t) in layer_types.iter().enumerate() {
+            match t.as_str() {
+                Some("sliding_attention") => is_sliding.push(true),
+                Some("full_attention") => is_sliding.push(false),
+                other => {
+                    anyhow::bail!("config.json layer_types[{i}] = {other:?}, expected \"full_attention\" or \"sliding_attention\"")
+                }
+            }
+        }
+        let declared_layers = cfg_usize(&hf, "num_hidden_layers")?;
+        if is_sliding.len() != declared_layers {
+            anyhow::bail!(
+                "config.json layer_types has {} entries but num_hidden_layers is {declared_layers}",
+                is_sliding.len()
+            );
+        }
+        // One rope base per attention type. `rope_parameters` is the current spelling; the flat
+        // `global_rope_theta`/`local_rope_theta` keys are the older one and both appear in the
+        // published config, so prefer the nested form and fall back rather than require either.
+        let theta = |kind: &str, flat: &str| -> Result<f64> {
+            hf.get("rope_parameters")
+                .and_then(|r| r.get(kind))
+                .and_then(|r| r.get("rope_theta"))
+                .and_then(|x| x.as_f64())
+                .or_else(|| hf.get(flat).and_then(|x| x.as_f64()))
+                .ok_or_else(|| anyhow!("config.json has no rope theta for {kind} (`{flat}`)"))
+        };
+        let cfg = ModernBertRerankerConfig::new(
             cfg_usize(&hf, "vocab_size")?,
             cfg_usize(&hf, "hidden_size")?,
-            cfg_usize(&hf, "num_hidden_layers")?,
             cfg_usize(&hf, "num_attention_heads")?,
             cfg_usize(&hf, "intermediate_size")?,
-            cfg_usize(&hf, "max_position_embeddings")?,
-            cfg_usize(&hf, "pad_token_id")?,
-            layer_norm_eps,
+            norm_eps,
             num_labels,
+            cfg_usize(&hf, "local_attention")?,
+            theta("full_attention", "global_rope_theta")?,
+            theta("sliding_attention", "local_rope_theta")?,
+            is_sliding,
         );
 
         let device = Dev::default();
         let mut model = cfg.init::<BurnBackend>(&device);
 
         let weights = resolve_weights_file(model_dir)?;
-        // XLM-R safetensors names -> burn module tree:
-        //   `roberta.` prefix stripped (embeddings/encoder sit at the model root; `classifier.*`
-        //   is already un-prefixed), `.self.` -> `.self_attention.`, `LayerNorm` -> `layer_norm`.
+        // ModernBERT safetensors names already match the burn module tree (`model.layers.N.attn.*`,
+        // `head.*`, `classifier.*` are the field paths), so the remap is only the case fold on the
+        // fused projections: `Wqkv`/`Wo`/`Wi` -> snake case. `Wo` is deliberately matched without
+        // a parent, because both `attn.Wo` and `mlp.Wo` need it.
         let mut store = SafetensorsStore::from_file(
             weights
                 .to_str()
                 .ok_or_else(|| anyhow!("non-utf8 weights path"))?,
         )
         .with_from_adapter(PyTorchToBurnAdapter)
-        .with_key_remapping(r"^roberta\.", "")
-        .with_key_remapping(r"\.self\.", ".self_attention.")
-        .with_key_remapping("LayerNorm", "layer_norm")
+        .with_key_remapping(r"\.Wqkv\.", ".wqkv.")
+        .with_key_remapping(r"\.Wo\.", ".wo.")
+        .with_key_remapping(r"\.Wi\.", ".wi.")
         .allow_partial(true);
         let result = model
             .load_from(&mut store)
@@ -215,9 +254,9 @@ impl RerankForward for InProcessBurnReranker {
 mod tests {
     use super::*;
 
-    /// The staged weights dir the other burn tests are gated on. CI now stages it (the burn job
-    /// fetches the published `-burn` safetensors), so these RUN there; the gate stays for a local
-    /// `cargo test` with no 1.4 GB model on disk.
+    /// The staged weights dir the other burn tests are gated on. CI stages it (the burn job
+    /// fetches the published safetensors), so these RUN there; the gate stays for a local
+    /// `cargo test` with no model on disk.
     fn staged_model_dir() -> Option<PathBuf> {
         std::env::var("RERANK_SAFETENSORS_DIR")
             .ok()
@@ -253,10 +292,14 @@ mod tests {
         assert!(Arc::ptr_eq(&a.inner, &b.inner));
     }
 
-    /// Golden-parity + ordering (env-gated on `RERANK_SAFETENSORS_DIR`, which CI now sets; without the
-    /// staged 1.4 GB model it skips). Loads the real bge-reranker-v2-m3 en-ru weights, runs the burn
-    /// forward on the fixed generic pair, and checks both the relevance order and the absolute
-    /// logits against the verified torch/ONNX export.
+    /// Golden-parity + ordering (env-gated on `RERANK_SAFETENSORS_DIR`, which CI sets; without the
+    /// staged model it skips). Loads the real `ru-reranker-edge-150m` weights, runs the burn forward
+    /// on the fixed generic pair, and checks both the relevance order and the absolute logits.
+    ///
+    /// This is the ONLY test that distinguishes "the ModernBERT forward loads" from "the ModernBERT
+    /// forward is the same function as the reference". The shape tests in `reranker_model` cannot:
+    /// a wrong rope base, an off-by-one window or a swapped GLU half all keep every shape and
+    /// produce plausible numbers.
     #[test]
     fn burn_reranker_matches_golden_and_orders() {
         let Ok(dir) = std::env::var("RERANK_SAFETENSORS_DIR") else {
@@ -275,15 +318,18 @@ mod tests {
             .unwrap();
         assert_eq!(s.len(), 2);
         assert!(s[0] > s[1], "relevant {} > irrelevant {}", s[0], s[1]);
-        // Golden reference from the verified torch/ONNX export (parity 7.6e-6):
+        // Golden reference measured on this model's own fp32 ONNX export, CUDA EP, on exactly this
+        // pair; the fp16 export agrees to 2e-3 and padding does not move it. The tolerance is far
+        // tighter than the logit gap (9.06) on purpose: any structural divergence lands outside it,
+        // while f32 backend drift (~1e-5 on the NLI model, CPU and Vulkan alike) stays well inside.
         assert!(
-            (s[0] - 8.7818).abs() < 0.2,
-            "relevant {} vs golden 8.7818",
+            (s[0] - 1.9431).abs() < 0.05,
+            "relevant {} vs golden 1.9431",
             s[0]
         );
         assert!(
-            (s[1] - (-11.0175)).abs() < 0.2,
-            "irrelevant {} vs golden -11.0175",
+            (s[1] - (-7.1182)).abs() < 0.05,
+            "irrelevant {} vs golden -7.1182",
             s[1]
         );
     }

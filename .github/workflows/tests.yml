@@ -144,21 +144,28 @@ jobs:
           ls -l "$RUNNER_TEMP/burn-nli"
 
       # Same reasoning for the RERANKER half, which the `vulkan` row ships too: its golden-parity
-      # test (`burn_reranker_matches_golden_and_orders`) is gated on `RERANK_SAFETENSORS_DIR` and had
-      # never been given one, so the key remap (XLM-R -> burn tree) and the published weights were
-      # proven by nothing. The loader rejects a partial load, but "loads" and "scores correctly" are
-      # different claims and only this test makes the second one. 1.4 GB, fetched per run — the
-      # alternative is shipping a row whose scoring nobody has checked.
+      # test (`burn_reranker_matches_golden_and_orders`) is gated on `RERANK_SAFETENSORS_DIR`, and
+      # without a staged dir the key remap and the published weights are proven by nothing. The
+      # loader rejects a partial load, but "loads" and "scores correctly" are different claims and
+      # only this test makes the second one — which matters more for ModernBERT than it did for the
+      # XLM-R model it replaced: a wrong rope base or an off-by-one attention window loads cleanly
+      # and scores plausibly. 352 MB, fetched per run — the alternative is shipping a row whose
+      # scoring nobody has checked.
       - name: fetch burn reranker weights (parity fixtures)
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/burn-rerank"
-          base=https://huggingface.co/metalmon80/bge-reranker-v2-m3-en-ru-burn/resolve/main
+          # The SAME pinned commit the code resolves (`download::RERANK_REVISION`): a fixture that
+          # tracked the branch would one day verify a different model than production downloads,
+          # and the parity assertions would start failing for a reason nobody could reproduce.
+          repo=sshalimov04/ru-reranker-edge-150m
+          rev=aa7d003322b1372533e754d6e24ee85daafffa4f
+          base="https://huggingface.co/$repo/resolve/$rev"
           curl -fsSL "$base/model.safetensors" -o "$RUNNER_TEMP/burn-rerank/model.safetensors"
           curl -fsSL "$base/tokenizer.json" -o "$RUNNER_TEMP/burn-rerank/tokenizer.json"
           # `config.json` too, unlike the NLI dir above: the reranker reads its layer count, hidden
-          # size and `layer_norm_eps` from it (the NLI engine has those baked in), so without it the
-          # load fails before any parity is measured.
+          # size, `norm_eps`, `layer_types` and rope bases from it (the NLI engine has those baked
+          # in), so without it the load fails before any parity is measured.
           curl -fsSL "$base/config.json" -o "$RUNNER_TEMP/burn-rerank/config.json"
           ls -l "$RUNNER_TEMP/burn-rerank"
 

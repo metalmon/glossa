@@ -770,16 +770,14 @@ const NLI_DEFAULT_REPO: &str = "metalmon80/rubert-nli-threeway-onnx";
 /// because `kbi`'s `resolve_model_dir` needs the same id and the same pinned revision.
 const RERANK_DEFAULT_REPO: &str = kb_eval::download::RERANK_REPO;
 /// The same two models as safetensors, for the burn/wgpu engine — which reads `.safetensors` and
-/// cannot read ONNX at all. The weights are the upstream ones unchanged (`cointegrated/...` and
-/// `qilowoq/...`), re-published so a deployment pins ONE account.
+/// cannot read ONNX at all. The NLI weights are the upstream ones unchanged (`cointegrated/...`),
+/// re-published so a deployment pins ONE account.
 ///
-/// The reranker row still points at the OLD model on purpose: `burn_engine/reranker_model.rs` is a
-/// hand-written XLM-RoBERTa forward, and the replacement is ModernBERT — a different architecture
-/// it cannot load. Repointing this before that forward is rewritten would hand an operator a model
-/// dir that loads on no engine. It moves in the same change as the forward, together with the CI
-/// parity fixtures in `tests.yml`.
+/// The reranker needs no separate repo: its upstream publishes `model.safetensors` at the root
+/// beside the ONNX exports, which is exactly the file set `burn_files` asks for. Pointing both at
+/// one id is deliberate, and the test below asserts it so a future split is a visible edit.
 const NLI_BURN_REPO: &str = "metalmon80/rubert-nli-threeway-burn";
-const RERANK_BURN_REPO: &str = "metalmon80/bge-reranker-v2-m3-en-ru-burn";
+const RERANK_BURN_REPO: &str = RERANK_DEFAULT_REPO;
 
 /// Resolve the precision variant from the `download` flags. `--fp16`/`--int8` are mutually
 /// exclusive; a variant flag cannot combine with an explicit `--file` list. `None` ⇒ no variant
@@ -3486,7 +3484,12 @@ mod tests {
             burn_files(),
             vec!["model.safetensors", "tokenizer.json", "config.json"]
         );
-        assert!(NLI_BURN_REPO.ends_with("-burn") && RERANK_BURN_REPO.ends_with("-burn"));
+        // The NLI burn weights re-publish an ONNX-only upstream, so that one keeps a distinct
+        // `-burn` id. The reranker's upstream ships safetensors beside its ONNX, so burn and ONNX
+        // share one id there — asserted rather than suffix-checked, so splitting them later is a
+        // deliberate edit and not a silent one.
+        assert!(NLI_BURN_REPO.ends_with("-burn"));
+        assert_eq!(RERANK_BURN_REPO, RERANK_DEFAULT_REPO);
     }
 
     #[test]

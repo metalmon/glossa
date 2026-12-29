@@ -1,168 +1,349 @@
-//! Hand-written XLM-RoBERTa cross-encoder reranker forward in burn (bge-reranker-v2-m3, en-ru).
+//! Hand-written ModernBERT cross-encoder reranker forward in burn (`ru-reranker-edge-150m`).
 //!
-//! The transformer BLOCK (self-attention, FFN, LayerNorm, encoder stack) is byte-for-byte identical
-//! between BERT and XLM-RoBERTa, so this module REUSES the `Bert*` structs from [`super::model`]
-//! verbatim — see [`BertEncoder`]/[`BertLayer`]. RoBERTa differs only in three places, and this file
-//! carries exactly those:
-//!   1. position ids: `create_position_ids_from_input_ids` (`pad + cumsum(mask) * mask`), NOT
-//!      `arange(0..s)`. Non-pad tokens get incremental positions from `pad_token_id + 1`; pad tokens
-//!      collapse to `pad_token_id`. For XLM-R `pad_token_id == 1`.
-//!   2. `layer_norm_eps == 1e-5` (XLM-R), NOT BERT's `1e-12`; read from config.
-//!   3. token-type table has ONE row (`type_vocab == 1`); the segment tensor is all-zero.
+//! Unlike the NLI model this shares NOTHING with [`super::model`]'s `Bert*` blocks, and that is the
+//! whole point of the file: ModernBERT is not a BERT variant with different constants. It is
+//! pre-norm where BERT is post-norm, it has no learned position table (rotary, applied per layer
+//! with one of TWO base frequencies), its FFN is a GLU pair rather than a single projection, it
+//! carries no bias on any projection or norm, and two thirds of its layers see only a sliding
+//! window. Reusing `BertLayer` here would have produced a model that loads and scores plausibly
+//! while being a different function.
 //!
-//! The classification head is RoBERTa's `dense -> tanh -> out_proj` over the `<s>` (token-0) hidden
-//! state — there is NO BERT-style pooler — and the output is `[batch, num_labels]` (num_labels == 1).
+//! Everything below is pinned to the published `config.json`, not to constants:
+//!   - `layer_types` names each layer `full_attention` or `sliding_attention` — read, not derived
+//!     from `global_attn_every_n_layers`, so a checkpoint with an irregular pattern still loads;
+//!   - `rope_parameters` gives a theta per attention type (160000 global / 10000 local);
+//!   - `local_attention` is the FULL window (256), so a token attends +/- half of it;
+//!   - `skip_first_prenorm` is why layer 0 has no `attn_norm` tensor at all — the embedding norm
+//!     has already normalized its input. The field is `Option`, so the absent tensor is absent by
+//!     construction rather than tolerated by `allow_partial`.
+//!
+//! Naming mirrors the HF tensor names (`model.layers.N.attn.Wqkv.weight`) so the key remap in
+//! [`super::reranker`] is only the `Wqkv`/`Wo`/`Wi` case fold.
 
-// For burn's `#[derive(Config)]` on `RobertaRerankerConfig`, not for anything written here: with
-// every field positional, the derive emits a `Self { vocab_size: vocab_size, … }` constructor, and
-// clippy ≥ 1.99 lints inside macro expansions and reports it against the field declarations. An
-// `#[allow]` on the struct does not reach it — the generated `impl` is a sibling item — so the
-// allow has to sit at module level. The NLI config in `model.rs` escapes only because its fields
-// carry `#[config(default = …)]` and get a builder instead of that constructor.
+// See `super::model`'s note: burn's `#[derive(Config)]` emits `Self { field: field, .. }` for
+// positional fields and clippy lints inside the expansion, against the declarations.
 #![allow(clippy::redundant_field_names)]
 
-use burn::nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig};
+use burn::module::Param;
+use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::prelude::*;
-use burn::tensor::activation::tanh;
+use burn::tensor::activation::{gelu, softmax};
+use burn::tensor::TensorData;
 
-use super::model::{
-    BertAttention, BertEncoder, BertIntermediate, BertLayer, BertOutput, BertSelfAttention,
-    BertSelfOutput,
-};
+/// Masked-out positions get this additive penalty, the same value [`super::model`] uses for padding
+/// (and which measured 1e-6 parity against ORT there). Large enough to zero a softmax weight in f32,
+/// small enough not to produce a NaN when a row is entirely masked.
+const MASK_FILL: f32 = -1.0e4;
 
-/// Config for the XLM-RoBERTa reranker. All fields are positional (no derive defaults) so the load
-/// task (Task 4) fills them straight from the model's `config.json`. Real dims for
-/// bge-reranker-v2-m3 en-ru: vocab 61696, hidden 1024, 24 layers, 16 heads, intermediate 4096,
-/// max_pos 8194, pad_token_id 1, ln_eps 1e-5, num_labels 1.
+/// Config for the ModernBERT reranker. Positional, like the model it replaced, so the loader fills
+/// it straight from `config.json`. Real dims for `ru-reranker-edge-150m`: vocab 50368, hidden 768,
+/// 22 layers, 12 heads, intermediate 1152 (so `Wi` emits 2304), window 256, thetas 160000/10000,
+/// norm_eps 1e-5, 1 label.
 #[derive(Config, Debug)]
-pub struct RobertaRerankerConfig {
+pub struct ModernBertRerankerConfig {
     pub vocab_size: usize,
     pub hidden: usize,
-    pub layers: usize,
     pub heads: usize,
     pub intermediate: usize,
-    pub max_pos: usize,
-    pub pad_token_id: usize,
-    pub ln_eps: f64,
+    pub norm_eps: f64,
     pub num_labels: usize,
+    /// FULL sliding window from `local_attention`; a token attends `local_window / 2` either side.
+    pub local_window: usize,
+    pub global_rope_theta: f64,
+    pub local_rope_theta: f64,
+    /// One entry per layer, `true` where `layer_types` said `sliding_attention`. A `Vec<bool>`
+    /// rather than an enum because `#[derive(Config)]` serializes every field and this crate does
+    /// not carry serde's derive — the layer builder is the only reader, and it is two lines away.
+    pub is_sliding: Vec<bool>,
 }
 
-/// RoBERTa input embeddings: word + position + (single-row) token-type, then LayerNorm. The only
-/// behavioural difference from [`super::model::BertEmbeddings`] is the position-id derivation.
+/// LayerNorm with a scale and NO shift. ModernBERT sets `norm_bias: false`, so the checkpoint has
+/// one tensor per norm; burn's own `LayerNorm` carries a `beta` that would then be reported missing
+/// and fail the load. The variance is the population one (divide by N, not N-1), which is what
+/// LayerNorm means everywhere and what the reference implementation computes.
 #[derive(Module, Debug)]
-pub struct RobertaEmbeddings<B: Backend> {
-    pub word_embeddings: Embedding<B>,
-    pub position_embeddings: Embedding<B>,
-    pub token_type_embeddings: Embedding<B>,
-    pub layer_norm: LayerNorm<B>,
-    pad_token_id: i64,
+pub struct Norm<B: Backend> {
+    pub weight: Param<Tensor<B, 1>>,
+    eps: f64,
 }
 
-impl<B: Backend> RobertaEmbeddings<B> {
-    fn forward(&self, ids: Tensor<B, 2, Int>, mask: Tensor<B, 2, Int>) -> Tensor<B, 3> {
-        let [b, s] = ids.dims();
-        let device = ids.device();
-        // RoBERTa `create_position_ids_from_input_ids`: incremental positions over non-pad tokens,
-        // offset by pad_token_id. `position_ids = pad_token_id + cumsum(mask, dim=1) * mask`.
-        // (mask is 1 for real tokens, 0 for pad; cumsum runs along the sequence axis.)
-        let maskf = mask.float();
-        let incremental = maskf.clone().cumsum(1) * maskf;
-        let pos_ids = (incremental + self.pad_token_id as f64).int();
-        // token_type table has a single row (type_vocab == 1): the whole segment tensor is 0.
-        let types = Tensor::<B, 2, Int>::zeros([b, s], &device);
-        let e = self.word_embeddings.forward(ids)
-            + self.position_embeddings.forward(pos_ids)
-            + self.token_type_embeddings.forward(types);
-        self.layer_norm.forward(e)
+impl<B: Backend> Norm<B> {
+    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        let [_b, _s, hidden] = x.dims();
+        let mean = x.clone().mean_dim(2);
+        let centered = x - mean;
+        let var = (centered.clone() * centered.clone()).mean_dim(2);
+        let normed = centered / (var + self.eps).sqrt();
+        normed * self.weight.val().reshape([1, 1, hidden])
+    }
+
+    /// The pooled `[batch, hidden]` path through the same norm, for the prediction head.
+    fn forward2(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+        let [b, hidden] = x.dims();
+        self.forward(x.reshape([b, 1, hidden])).reshape([b, hidden])
     }
 }
 
-/// RoBERTa sequence-classification head: `out_proj(tanh(dense(cls)))` over the token-0 (`<s>`)
-/// hidden state. Replaces the BERT pooler + linear classifier with a single two-layer head.
+/// Self-attention with a fused QKV projection, rotary position embeddings, and either global or
+/// windowed scope. `window`/`theta` are plain fields: burn treats a non-module field as a constant,
+/// exactly as `BertSelfAttention::heads` already does.
 #[derive(Module, Debug)]
-pub struct RobertaClassificationHead<B: Backend> {
+pub struct ModernBertAttention<B: Backend> {
+    pub wqkv: Linear<B>,
+    pub wo: Linear<B>,
+    heads: usize,
+}
+
+impl<B: Backend> ModernBertAttention<B> {
+    fn forward(
+        &self,
+        h: Tensor<B, 3>,
+        add_mask: Tensor<B, 4>,
+        cos: Tensor<B, 4>,
+        sin: Tensor<B, 4>,
+    ) -> Tensor<B, 3> {
+        let [b, s, hidden] = h.dims();
+        let hd = hidden / self.heads;
+        let qkv = self.wqkv.forward(h);
+        // `Wqkv` emits `[b, s, 3 * hidden]` which the reference reads as `(3, heads, head_dim)` —
+        // so q, k and v are contiguous thirds, in that order.
+        let split = |from: usize| {
+            qkv.clone()
+                .slice([0..b, 0..s, from * hidden..(from + 1) * hidden])
+                .reshape([b, s, self.heads, hd])
+                .swap_dims(1, 2)
+        };
+        let (q, k, v) = (split(0), split(1), split(2));
+        let q = rope(q, cos.clone(), sin.clone());
+        let k = rope(k, cos, sin);
+        let scores = q.matmul(k.swap_dims(2, 3)) / (hd as f64).sqrt() + add_mask;
+        let ctx = softmax(scores, 3).matmul(v); // [b, heads, s, hd]
+        self.wo
+            .forward(ctx.swap_dims(1, 2).reshape([b, s, hidden]))
+    }
+}
+
+/// Rotate the second half of each head onto the first, negated: `cat(-x2, x1)`. The non-interleaved
+/// (NeoX) convention, which `rotary_emb_interleaved: false` selects.
+fn rotate_half<B: Backend>(x: Tensor<B, 4>) -> Tensor<B, 4> {
+    let [b, h, s, hd] = x.dims();
+    let half = hd / 2;
+    let x1 = x.clone().slice([0..b, 0..h, 0..s, 0..half]);
+    let x2 = x.slice([0..b, 0..h, 0..s, half..hd]);
+    Tensor::cat(vec![x2.neg(), x1], 3)
+}
+
+fn rope<B: Backend>(x: Tensor<B, 4>, cos: Tensor<B, 4>, sin: Tensor<B, 4>) -> Tensor<B, 4> {
+    x.clone() * cos + rotate_half(x) * sin
+}
+
+/// `cos`/`sin` tables for one base frequency, shaped `[1, 1, seq, head_dim]` to broadcast over
+/// batch and heads. Built on the host in f64 and cast once: `seq * head_dim` is a few thousand
+/// values, and computing them in the graph would cost more than it saves.
+fn rope_tables<B: Backend>(
+    seq: usize,
+    head_dim: usize,
+    theta: f64,
+    device: &B::Device,
+) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    let half = head_dim / 2;
+    let mut cos = Vec::with_capacity(seq * head_dim);
+    let mut sin = Vec::with_capacity(seq * head_dim);
+    for p in 0..seq {
+        // The frequency block is concatenated with itself, matching `cat([freqs, freqs])`, which is
+        // what makes the `rotate_half` pairing line up with element j and element j + half.
+        for _ in 0..2 {
+            for j in 0..half {
+                let f = p as f64 / theta.powf(2.0 * j as f64 / head_dim as f64);
+                cos.push(f.cos() as f32);
+                sin.push(f.sin() as f32);
+            }
+        }
+    }
+    let shape = [1, 1, seq, head_dim];
+    (
+        Tensor::from_data(TensorData::new(cos, shape), device),
+        Tensor::from_data(TensorData::new(sin, shape), device),
+    )
+}
+
+/// Additive mask that keeps only `|i - j| <= local_window / 2`. Added to the padding mask, so a
+/// sliding layer sees both constraints and a global layer sees only padding.
+fn window_mask<B: Backend>(seq: usize, local_window: usize, device: &B::Device) -> Tensor<B, 4> {
+    let reach = (local_window / 2) as i64;
+    let mut v = vec![0f32; seq * seq];
+    for i in 0..seq {
+        for j in 0..seq {
+            if (i as i64 - j as i64).abs() > reach {
+                v[i * seq + j] = MASK_FILL;
+            }
+        }
+    }
+    Tensor::from_data(TensorData::new(v, [1, 1, seq, seq]), device)
+}
+
+/// The GLU feed-forward: `Wi` emits twice the intermediate width, which splits into a value and a
+/// gate; the activation applies to the value only (`mlp_layer: "glu"`, `hidden_activation: "gelu"`).
+#[derive(Module, Debug)]
+pub struct ModernBertMlp<B: Backend> {
+    pub wi: Linear<B>,
+    pub wo: Linear<B>,
+}
+
+impl<B: Backend> ModernBertMlp<B> {
+    fn forward(&self, h: Tensor<B, 3>) -> Tensor<B, 3> {
+        let [b, s, _] = h.dims();
+        let both = self.wi.forward(h);
+        let width = both.dims()[2] / 2;
+        let value = both.clone().slice([0..b, 0..s, 0..width]);
+        let gate = both.slice([0..b, 0..s, width..2 * width]);
+        self.wo.forward(gelu(value) * gate)
+    }
+}
+
+/// One pre-norm block. `attn_norm` is `None` only for layer 0 (`skip_first_prenorm`).
+#[derive(Module, Debug)]
+pub struct ModernBertLayer<B: Backend> {
+    pub attn_norm: Option<Norm<B>>,
+    pub attn: ModernBertAttention<B>,
+    pub mlp_norm: Norm<B>,
+    pub mlp: ModernBertMlp<B>,
+    /// Which mask/rope pair this layer takes. Not a tensor: a constant of the architecture.
+    sliding: bool,
+}
+
+impl<B: Backend> ModernBertLayer<B> {
+    fn forward(
+        &self,
+        h: Tensor<B, 3>,
+        add_mask: Tensor<B, 4>,
+        cos: Tensor<B, 4>,
+        sin: Tensor<B, 4>,
+    ) -> Tensor<B, 3> {
+        let normed = match &self.attn_norm {
+            Some(n) => n.forward(h.clone()),
+            None => h.clone(),
+        };
+        let h = h + self.attn.forward(normed, add_mask, cos, sin);
+        let normed = self.mlp_norm.forward(h.clone());
+        h + self.mlp.forward(normed)
+    }
+}
+
+/// Token embeddings, normalized. There is no position table (`embedding_layer: "sans_pos"`) and no
+/// token-type table at all.
+#[derive(Module, Debug)]
+pub struct ModernBertEmbeddings<B: Backend> {
+    pub tok_embeddings: Embedding<B>,
+    pub norm: Norm<B>,
+}
+
+#[derive(Module, Debug)]
+pub struct ModernBertEncoder<B: Backend> {
+    pub embeddings: ModernBertEmbeddings<B>,
+    pub layers: Vec<ModernBertLayer<B>>,
+    pub final_norm: Norm<B>,
+}
+
+/// `dense -> gelu -> norm` over the pooled state, then the single-logit classifier. The dense has
+/// no bias (`classifier_bias: false`); the classifier does — that flag governs the head, and the
+/// published weights carry `classifier.bias`, as plain `nn.Linear` defaults do.
+#[derive(Module, Debug)]
+pub struct ModernBertHead<B: Backend> {
     pub dense: Linear<B>,
-    pub out_proj: Linear<B>,
+    pub norm: Norm<B>,
 }
 
-impl<B: Backend> RobertaClassificationHead<B> {
-    fn forward(&self, cls: Tensor<B, 2>) -> Tensor<B, 2> {
-        self.out_proj.forward(tanh(self.dense.forward(cls)))
-    }
-}
-
-/// The full reranker: RoBERTa embeddings -> reused BERT encoder stack -> RoBERTa head. Produces raw
-/// relevance logits `[batch, num_labels]` (num_labels == 1).
 #[derive(Module, Debug)]
-pub struct RobertaRerankerModel<B: Backend> {
-    pub embeddings: RobertaEmbeddings<B>,
-    pub encoder: BertEncoder<B>,
-    pub classifier: RobertaClassificationHead<B>,
+pub struct ModernBertRerankerModel<B: Backend> {
+    pub model: ModernBertEncoder<B>,
+    pub head: ModernBertHead<B>,
+    pub classifier: Linear<B>,
+    /// Cached architecture constants, so `forward` needs no config handle.
+    heads: usize,
+    local_window: usize,
+    global_rope_theta: f64,
+    local_rope_theta: f64,
 }
 
-impl RobertaRerankerConfig {
-    pub fn init<B: Backend>(&self, device: &B::Device) -> RobertaRerankerModel<B> {
-        let ln = || {
-            LayerNormConfig::new(self.hidden)
-                .with_epsilon(self.ln_eps)
-                .init(device)
+impl ModernBertRerankerConfig {
+    pub fn init<B: Backend>(&self, device: &B::Device) -> ModernBertRerankerModel<B> {
+        let norm = || Norm {
+            weight: Param::from_tensor(Tensor::<B, 1>::ones([self.hidden], device)),
+            eps: self.norm_eps,
         };
-        let lin = |i: usize, o: usize| LinearConfig::new(i, o).init::<B>(device);
-        // Reused encoder block — mirrors `BertNliConfig::init`'s layer builder verbatim.
-        let layer = || BertLayer {
-            attention: BertAttention {
-                self_attention: BertSelfAttention {
-                    query: lin(self.hidden, self.hidden),
-                    key: lin(self.hidden, self.hidden),
-                    value: lin(self.hidden, self.hidden),
-                    heads: self.heads,
-                },
-                output: BertSelfOutput {
-                    dense: lin(self.hidden, self.hidden),
-                    layer_norm: ln(),
-                },
+        // Every projection in the body is bias-free (`attn_qkv_bias`, `attn_out_bias`, `mlp_in_bias`,
+        // `mlp_out_bias`, `classifier_bias` are all false); only the classifier keeps one.
+        let lin = |i: usize, o: usize| LinearConfig::new(i, o).with_bias(false).init::<B>(device);
+        let layer = |idx: usize| ModernBertLayer {
+            attn_norm: (idx > 0).then(|| norm()),
+            attn: ModernBertAttention {
+                wqkv: lin(self.hidden, 3 * self.hidden),
+                wo: lin(self.hidden, self.hidden),
+                heads: self.heads,
             },
-            intermediate: BertIntermediate {
-                dense: lin(self.hidden, self.intermediate),
+            mlp_norm: norm(),
+            mlp: ModernBertMlp {
+                wi: lin(self.hidden, 2 * self.intermediate),
+                wo: lin(self.intermediate, self.hidden),
             },
-            output: BertOutput {
-                dense: lin(self.intermediate, self.hidden),
-                layer_norm: ln(),
-            },
+            sliding: self.is_sliding.get(idx).copied().unwrap_or(false),
         };
-        RobertaRerankerModel {
-            embeddings: RobertaEmbeddings {
-                word_embeddings: EmbeddingConfig::new(self.vocab_size, self.hidden).init(device),
-                position_embeddings: EmbeddingConfig::new(self.max_pos, self.hidden).init(device),
-                // Single-row token-type table (type_vocab == 1).
-                token_type_embeddings: EmbeddingConfig::new(1, self.hidden).init(device),
-                layer_norm: ln(),
-                pad_token_id: self.pad_token_id as i64,
+        ModernBertRerankerModel {
+            model: ModernBertEncoder {
+                embeddings: ModernBertEmbeddings {
+                    tok_embeddings: EmbeddingConfig::new(self.vocab_size, self.hidden).init(device),
+                    norm: norm(),
+                },
+                layers: (0..self.is_sliding.len()).map(layer).collect(),
+                final_norm: norm(),
             },
-            encoder: BertEncoder {
-                layer: (0..self.layers).map(|_| layer()).collect(),
-            },
-            classifier: RobertaClassificationHead {
+            head: ModernBertHead {
                 dense: lin(self.hidden, self.hidden),
-                out_proj: lin(self.hidden, self.num_labels),
+                norm: norm(),
             },
+            classifier: LinearConfig::new(self.hidden, self.num_labels).init::<B>(device),
+            heads: self.heads,
+            local_window: self.local_window,
+            global_rope_theta: self.global_rope_theta,
+            local_rope_theta: self.local_rope_theta,
         }
     }
 }
 
-impl<B: Backend> RobertaRerankerModel<B> {
-    /// Raw relevance logits `[batch, num_labels]`. The token-type segment is all-zero internally.
+impl<B: Backend> ModernBertRerankerModel<B> {
+    /// Raw relevance logits `[batch, num_labels]` (num_labels == 1), higher is more relevant.
     pub fn forward(&self, ids: Tensor<B, 2, Int>, mask: Tensor<B, 2, Int>) -> Tensor<B, 2> {
         let [b, s] = ids.dims();
-        // Additive attention mask: (1 - mask) * -1e4 -> [b,1,1,s] (identical to `BertNliModel`).
-        let add_mask = (mask.clone().float().neg() + 1.0).reshape([b, 1, 1, s]) * -1.0e4;
-        let mut h = self.embeddings.forward(ids, mask);
-        for layer in &self.encoder.layer {
-            h = layer.forward(h, add_mask.clone());
+        let device = ids.device();
+        let hidden = self.head.dense.weight.dims()[0];
+        let hd = hidden / self.heads;
+
+        // Padding, as in the BERT path: 0 where a token is real, MASK_FILL where it is padding.
+        let pad_mask = (mask.float().neg() + 1.0).reshape([b, 1, 1, s]) * MASK_FILL as f64;
+        // Both rope bases and the window are built ONCE per forward, not per layer: there are only
+        // two distinct frequencies and one window, shared by 22 layers.
+        let (gcos, gsin) = rope_tables::<B>(s, hd, self.global_rope_theta, &device);
+        let (lcos, lsin) = rope_tables::<B>(s, hd, self.local_rope_theta, &device);
+        let sliding_mask = pad_mask.clone() + window_mask::<B>(s, self.local_window, &device);
+
+        let mut h = self.model.embeddings.norm.forward(
+            self.model.embeddings.tok_embeddings.forward(ids),
+        );
+        for layer in &self.model.layers {
+            let (m, cos, sin) = if layer.sliding {
+                (sliding_mask.clone(), lcos.clone(), lsin.clone())
+            } else {
+                (pad_mask.clone(), gcos.clone(), gsin.clone())
+            };
+            h = layer.forward(h, m, cos, sin);
         }
-        let hidden = h.dims()[2];
-        let cls = h.slice([0..b, 0..1]).reshape([b, hidden]); // token 0 (`<s>`)
-        self.classifier.forward(cls)
+        let h = self.model.final_norm.forward(h);
+
+        // `classifier_pooling: "cls"` — token 0, not a mean over the mask.
+        let cls = h.slice([0..b, 0..1]).reshape([b, hidden]);
+        let pooled = self.head.norm.forward2(gelu(self.head.dense.forward(cls)));
+        self.classifier.forward(pooled)
     }
 }
 
@@ -171,32 +352,143 @@ mod tests {
     use super::*;
     use burn::backend::NdArray;
 
+    type B = NdArray;
+
+    /// A tiny stand-in for the real 22-layer model: the shapes and the branch structure are what
+    /// these tests exercise, not the weights.
+    fn tiny() -> ModernBertRerankerConfig {
+        ModernBertRerankerConfig::new(
+            64,                        // vocab
+            32,                        // hidden
+            4,                         // heads
+            48,                        // intermediate
+            1e-5,                      // norm_eps
+            1,                         // labels
+            4,                         // local_window -> reach 2
+            160000.0,                  // global theta
+            10000.0,                   // local theta
+            vec![false, true, true],   // layer_types: full, sliding, sliding
+        )
+    }
+
+    fn ids_and_mask(dev: &<B as Backend>::Device) -> (Tensor<B, 2, Int>, Tensor<B, 2, Int>) {
+        (
+            Tensor::<B, 2, Int>::from_data(
+                TensorData::new(vec![5i64, 6, 7, 1, 5i64, 8, 1, 1], [2, 4]),
+                dev,
+            ),
+            Tensor::<B, 2, Int>::from_data(
+                TensorData::new(vec![1i64, 1, 1, 0, 1i64, 1, 0, 0], [2, 4]),
+                dev,
+            ),
+        )
+    }
+
     #[test]
     fn forward_shape_is_b_by_1() {
-        type B = NdArray;
         let dev = Default::default();
-        // tiny config so the test is fast (2 layers), not the real 24.
-        let cfg = RobertaRerankerConfig::new(
-            64,   // vocab
-            32,   // hidden
-            2,    // layers
-            4,    // heads
-            64,   // interm
-            40,   // max_pos
-            1,    // pad
-            1e-5, // ln_eps
-            1,    // labels
+        let m = tiny().init::<B>(&dev);
+        let (ids, mask) = ids_and_mask(&dev);
+        assert_eq!(m.forward(ids, mask).dims(), [2, 1]);
+    }
+
+    #[test]
+    fn layer_zero_alone_has_no_attn_norm() {
+        // `skip_first_prenorm`. If this flips, the loader starts demanding a tensor the checkpoint
+        // does not have (or silently applies a norm the reference does not), and the only symptom
+        // is wrong scores.
+        let m = tiny().init::<B>(&Default::default());
+        assert!(m.model.layers[0].attn_norm.is_none());
+        assert!(m.model.layers[1].attn_norm.is_some());
+        assert!(m.model.layers[2].attn_norm.is_some());
+    }
+
+    #[test]
+    fn layer_scope_comes_from_the_config_list() {
+        let m = tiny().init::<B>(&Default::default());
+        assert_eq!(
+            m.model.layers.iter().map(|l| l.sliding).collect::<Vec<_>>(),
+            vec![false, true, true]
         );
-        let m = cfg.init::<B>(&dev);
-        let ids = burn::tensor::Tensor::<B, 2, burn::tensor::Int>::from_data(
-            burn::tensor::TensorData::new(vec![5i64, 6, 7, 1, 5i64, 8, 1, 1], [2, 4]),
+    }
+
+    #[test]
+    fn the_window_mask_keeps_exactly_the_reach() {
+        // window 4 -> reach 2: |i-j| <= 2 open, beyond it closed. An off-by-one here is invisible
+        // in the output shape and changes every score.
+        let dev = Default::default();
+        let m = window_mask::<B>(6, 4, &dev).reshape([6, 6]);
+        let v = m.into_data().to_vec::<f32>().unwrap();
+        for i in 0..6usize {
+            for j in 0..6usize {
+                let open = (i as i64 - j as i64).abs() <= 2;
+                assert_eq!(
+                    v[i * 6 + j] == 0.0,
+                    open,
+                    "({i},{j}) should be {}",
+                    if open { "open" } else { "masked" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rope_is_identity_at_position_zero() {
+        // cos(0)=1, sin(0)=0, so position 0 must pass through untouched whatever the base is.
+        let dev = Default::default();
+        let (cos, sin) = rope_tables::<B>(1, 8, 160000.0, &dev);
+        let x = Tensor::<B, 4>::from_data(
+            TensorData::new((0..8).map(|i| i as f32 + 1.0).collect::<Vec<_>>(), [1, 1, 1, 8]),
             &dev,
         );
-        let mask = burn::tensor::Tensor::<B, 2, burn::tensor::Int>::from_data(
-            burn::tensor::TensorData::new(vec![1i64, 1, 1, 0, 1i64, 1, 0, 0], [2, 4]),
+        let out = rope(x.clone(), cos, sin).into_data().to_vec::<f32>().unwrap();
+        let want = x.into_data().to_vec::<f32>().unwrap();
+        for (a, b) in out.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn rope_preserves_the_norm_of_each_pair() {
+        // A rotation changes direction, never length: |(x_j, x_{j+half})| is invariant. This is the
+        // cheap invariant that catches a wrong table layout — pairing j with j+1 instead of
+        // j+half still produces plausible numbers but breaks it.
+        let dev = Default::default();
+        let (cos, sin) = rope_tables::<B>(5, 8, 10000.0, &dev);
+        let n = 5 * 8;
+        let x = Tensor::<B, 4>::from_data(
+            TensorData::new((0..n).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>(), [1, 1, 5, 8]),
             &dev,
         );
-        let out = m.forward(ids, mask);
-        assert_eq!(out.dims(), [2, 1]);
+        let before = x.clone().into_data().to_vec::<f32>().unwrap();
+        let after = rope(x, cos, sin).into_data().to_vec::<f32>().unwrap();
+        for p in 0..5usize {
+            for j in 0..4usize {
+                let (a1, a2) = (before[p * 8 + j], before[p * 8 + j + 4]);
+                let (b1, b2) = (after[p * 8 + j], after[p * 8 + j + 4]);
+                let (na, nb) = (a1 * a1 + a2 * a2, b1 * b1 + b2 * b2);
+                assert!((na - nb).abs() < 1e-4, "pos {p} pair {j}: {na} vs {nb}");
+            }
+        }
+    }
+
+    #[test]
+    fn padding_does_not_change_a_real_token_score() {
+        // The mask must actually exclude padding: scoring the same pair with two extra pad tokens
+        // has to give the same logit. A mask wired to the wrong axis passes every shape test and
+        // fails this one.
+        let dev = Default::default();
+        let m = tiny().init::<B>(&dev);
+        let short = m.forward(
+            Tensor::<B, 2, Int>::from_data(TensorData::new(vec![5i64, 6, 7], [1, 3]), &dev),
+            Tensor::<B, 2, Int>::from_data(TensorData::new(vec![1i64, 1, 1], [1, 3]), &dev),
+        );
+        let padded = m.forward(
+            Tensor::<B, 2, Int>::from_data(TensorData::new(vec![5i64, 6, 7, 1, 1], [1, 5]), &dev),
+            Tensor::<B, 2, Int>::from_data(TensorData::new(vec![1i64, 1, 1, 0, 0], [1, 5]), &dev),
+        );
+        let a = short.into_data().to_vec::<f32>().unwrap()[0];
+        let b = padded.into_data().to_vec::<f32>().unwrap()[0];
+        assert!((a - b).abs() < 1e-4, "unpadded {a} vs padded {b}");
     }
 }
