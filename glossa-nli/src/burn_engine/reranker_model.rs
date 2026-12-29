@@ -275,7 +275,10 @@ impl ModernBertRerankerConfig {
         // `mlp_out_bias`, `classifier_bias` are all false); only the classifier keeps one.
         let lin = |i: usize, o: usize| LinearConfig::new(i, o).with_bias(false).init::<B>(device);
         let layer = |idx: usize| ModernBertLayer {
-            attn_norm: (idx > 0).then(&norm),
+            // Plain `norm`, not `&norm` and not `|| norm()`: clippy rejects both wrappers, and the
+            // closure is `Copy` (it captures two shared references), so passing it here does not
+            // stop the later `mlp_norm: norm()` from using it.
+            attn_norm: (idx > 0).then(norm),
             attn: ModernBertAttention {
                 wqkv: lin(self.hidden, 3 * self.hidden),
                 wo: lin(self.hidden, self.hidden),
