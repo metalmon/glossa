@@ -37,7 +37,9 @@ pub fn resolve_model_dir(
     if !to.join("model.onnx").is_file() {
         // The bar hides itself when stderr is not a TTY, which is every service start, so a
         // foreground `kbi` shows download progress and a managed service stays quiet.
-        download_variant(repo, "main", &to, variant, false)?;
+        // Not "main": a repo we do not publish is pinned to a reviewed commit, so a service start
+        // cannot silently pick up weights someone changed upstream.
+        download_variant(repo, crate::download::default_revision(repo), &to, variant, false)?;
     }
     Ok(Some(to))
 }

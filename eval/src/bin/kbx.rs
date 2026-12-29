@@ -439,9 +439,10 @@ enum NliCmd {
         /// HuggingFace repo id. Omitted ⇒ the default NLI repo (`metalmon80/rubert-nli-threeway-onnx`).
         #[arg(long)]
         repo: Option<String>,
-        /// Git revision / branch / tag.
-        #[arg(long, default_value = "main")]
-        revision: String,
+        /// Git revision / branch / tag. Omitted ⇒ the repo's default: `main`, except for a repo
+        /// we do not publish, which is pinned to a reviewed commit (see `download::default_revision`).
+        #[arg(long)]
+        revision: Option<String>,
         /// Local directory to write into (created if absent).
         #[arg(long)]
         to: PathBuf,
@@ -668,9 +669,10 @@ enum RerankCmd {
         /// (`sshalimov04/ru-reranker-edge-150m`).
         #[arg(long)]
         repo: Option<String>,
-        /// Git revision / branch / tag.
-        #[arg(long, default_value = "main")]
-        revision: String,
+        /// Git revision / branch / tag. Omitted ⇒ the repo's default: `main`, except for a repo
+        /// we do not publish, which is pinned to a reviewed commit (see `download::default_revision`).
+        #[arg(long)]
+        revision: Option<String>,
         /// Local directory to write into (created if absent).
         #[arg(long)]
         to: PathBuf,
@@ -764,8 +766,9 @@ enum RerankCmd {
 const NLI_DEFAULT_REPO: &str = "metalmon80/rubert-nli-threeway-onnx";
 /// The reranker points at the upstream publisher rather than a re-published copy: its exports live
 /// under `onnx/` with the exporter's own names, which `Variant::onnx_candidates` resolves. Weights
-/// are ModernBERT (150M), distilled from the bge-reranker-v2-m3 this replaced.
-const RERANK_DEFAULT_REPO: &str = "sshalimov04/ru-reranker-edge-150m";
+/// are ModernBERT (150M), distilled from the bge-reranker-v2-m3 this replaced. Defined in the lib
+/// because `kbi`'s `resolve_model_dir` needs the same id and the same pinned revision.
+const RERANK_DEFAULT_REPO: &str = kb_eval::download::RERANK_REPO;
 /// The same two models as safetensors, for the burn/wgpu engine — which reads `.safetensors` and
 /// cannot read ONNX at all. The weights are the upstream ones unchanged (`cointegrated/...` and
 /// `qilowoq/...`), re-published so a deployment pins ONE account.
@@ -826,7 +829,7 @@ fn run_download(
     default_repo: &str,
     burn_repo: &str,
     repo: Option<String>,
-    revision: String,
+    revision: Option<String>,
     to: PathBuf,
     files: Vec<String>,
     fp16: bool,
@@ -854,6 +857,11 @@ fn run_download(
         (default_repo, files)
     };
     let repo = resolve_repo(repo, default_repo);
+    // Resolved from the FINAL repo id, so `--burn` (which swaps the repo) and an explicitly typed
+    // `--repo` both get the right revision, and a third-party repo we have no pin for stays on its
+    // branch exactly as before.
+    let revision =
+        revision.unwrap_or_else(|| kb_eval::download::default_revision(&repo).to_string());
     let variant = resolve_variant(fp16, int8, &files)?;
     let downloaded = if !files.is_empty() {
         kb_eval::download::download_files(&repo, &revision, &files, &to, no_progress)?

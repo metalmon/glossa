@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// `https://huggingface.co/<repo>/resolve/<revision>/<file>`. Leading/trailing slashes on `repo`
 /// and `file` are trimmed so callers can pass either `"org/repo"` or `"org/repo/"` and either
 /// `"file.bin"` or `"/file.bin"` without producing a doubled-slash URL. `revision` is used as
-/// given (callers default it to `"main"`, e.g. via the CLI's `--revision` default).
+/// given; callers resolve what to pass via [`default_revision`] when no `--revision` was named.
 pub fn hf_resolve_url(repo: &str, revision: &str, file: &str) -> String {
     let repo = repo.trim_matches('/');
     let file = file.trim_matches('/');
@@ -89,6 +89,26 @@ pub fn download_files_tolerant(
         out.push((dest, bytes));
     }
     Ok(out)
+}
+
+/// The default reranker model. Published by someone outside this project, so its revision is PINNED
+/// below rather than tracking a branch.
+pub const RERANK_REPO: &str = "sshalimov04/ru-reranker-edge-150m";
+
+/// The commit [`RERANK_REPO`] is pinned to. A HuggingFace revision is an immutable git commit, so
+/// pinning is what keeps an upstream we do not control from changing the weights that a default
+/// install downloads — this crate verifies no checksums (see [`download_files`]), and adding a
+/// digest dependency would not help while the revision itself still floats. Bump deliberately,
+/// after re-measuring: a reranker's scores are a behaviour change, not a dependency update.
+pub const RERANK_REVISION: &str = "aa7d003322b1372533e754d6e24ee85daafffa4f";
+
+/// The revision to use for `repo` when the caller named no `--revision`. Only repos we do not
+/// publish are pinned; our own default to the branch, as they always have.
+pub fn default_revision(repo: &str) -> &'static str {
+    match repo {
+        RERANK_REPO => RERANK_REVISION,
+        _ => "main",
+    }
 }
 
 /// The last path segment of a repo-relative file name (`onnx/model_fp16.onnx` -> `model_fp16.onnx`).
@@ -338,6 +358,19 @@ mod variant_tests {
         assert!(!variant_files_at("onnx/model_fp16.onnx", Variant::Fp16)
             .iter()
             .any(|f| f.ends_with(".data")));
+    }
+
+    #[test]
+    fn the_third_party_default_is_pinned_not_floating() {
+        // The whole point: our own repos may track a branch, but the reranker is published by
+        // someone outside this project, so a default install must not follow whatever they push.
+        assert_eq!(default_revision(RERANK_REPO), RERANK_REVISION);
+        assert_ne!(default_revision(RERANK_REPO), "main");
+        assert_eq!(RERANK_REVISION.len(), 40, "a pin must be a full commit sha");
+        assert!(RERANK_REVISION.chars().all(|c| c.is_ascii_hexdigit()));
+        // Anything we did not pin keeps the previous behaviour exactly.
+        assert_eq!(default_revision("metalmon80/rubert-nli-threeway-onnx"), "main");
+        assert_eq!(default_revision("someone/else"), "main");
     }
 
     #[test]
