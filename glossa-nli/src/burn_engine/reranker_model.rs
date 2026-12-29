@@ -275,7 +275,7 @@ impl ModernBertRerankerConfig {
         // `mlp_out_bias`, `classifier_bias` are all false); only the classifier keeps one.
         let lin = |i: usize, o: usize| LinearConfig::new(i, o).with_bias(false).init::<B>(device);
         let layer = |idx: usize| ModernBertLayer {
-            attn_norm: (idx > 0).then(|| norm()),
+            attn_norm: (idx > 0).then(&norm),
             attn: ModernBertAttention {
                 wqkv: lin(self.hidden, 3 * self.hidden),
                 wo: lin(self.hidden, self.hidden),
@@ -372,24 +372,24 @@ mod tests {
         )
     }
 
-    fn ids_and_mask(dev: &<B as Backend>::Device) -> (Tensor<B, 2, Int>, Tensor<B, 2, Int>) {
+    fn ids_and_mask() -> (Tensor<B, 2, Int>, Tensor<B, 2, Int>) {
+        let dev = Default::default();
         (
             Tensor::<B, 2, Int>::from_data(
                 TensorData::new(vec![5i64, 6, 7, 1, 5i64, 8, 1, 1], [2, 4]),
-                dev,
+                &dev,
             ),
             Tensor::<B, 2, Int>::from_data(
                 TensorData::new(vec![1i64, 1, 1, 0, 1i64, 1, 0, 0], [2, 4]),
-                dev,
+                &dev,
             ),
         )
     }
 
     #[test]
     fn forward_shape_is_b_by_1() {
-        let dev = Default::default();
-        let m = tiny().init::<B>(&dev);
-        let (ids, mask) = ids_and_mask(&dev);
+        let m = tiny().init::<B>(&Default::default());
+        let (ids, mask) = ids_and_mask();
         assert_eq!(m.forward(ids, mask).dims(), [2, 1]);
     }
 
