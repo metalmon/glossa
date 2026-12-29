@@ -178,7 +178,7 @@ mod tests {
             transport: Box::new(m),
             api_key: None,
             wire: wire::RerankWire::Jina,
-            model: Some("bge-reranker".into()),
+            model: Some("ru-reranker-edge-150m".into()),
             backend: "jina".into(),
         };
         let out = r.rerank("q", &["a", "b"]).unwrap();
@@ -186,7 +186,7 @@ mod tests {
         let sent: serde_json::Value =
             serde_json::from_str(seen.lock().unwrap().as_deref().unwrap()).unwrap();
         assert_eq!(sent["documents"], serde_json::json!(["a", "b"]));
-        assert_eq!(sent["model"], serde_json::json!("bge-reranker"));
+        assert_eq!(sent["model"], serde_json::json!("ru-reranker-edge-150m"));
     }
 
     #[test]

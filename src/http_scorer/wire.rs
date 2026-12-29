@@ -295,9 +295,9 @@ mod tests {
     #[test]
     fn jina_body_includes_model_when_set() {
         let jina =
-            build_rerank_body(RerankWire::Jina, "q", &["a"], Some("bge-reranker"), false).unwrap();
+            build_rerank_body(RerankWire::Jina, "q", &["a"], Some("ru-reranker-edge-150m"), false).unwrap();
         let v: serde_json::Value = serde_json::from_str(&jina).unwrap();
-        assert_eq!(v["model"], serde_json::json!("bge-reranker"));
+        assert_eq!(v["model"], serde_json::json!("ru-reranker-edge-150m"));
     }
 
     #[test]

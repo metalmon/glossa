@@ -273,7 +273,7 @@ mod tests {
             "C:/bin/kbi.exe".into(),
             &[
                 "--rerank-repo".into(),
-                "metalmon80/bge-reranker-v2-m3-en-ru-onnx".into(),
+                "sshalimov04/ru-reranker-edge-150m".into(),
                 "--bind".into(),
                 "127.0.0.1:8071".into(),
             ],
@@ -282,7 +282,7 @@ mod tests {
         assert!(!s.args.iter().any(|a| a == "serve"));
         assert!(s.args.starts_with(&[
             "--rerank-repo".to_string(),
-            "metalmon80/bge-reranker-v2-m3-en-ru-onnx".to_string()
+            "sshalimov04/ru-reranker-edge-150m".to_string()
         ]));
         // Not baked into the spec: added per-platform at install time (a systemd unit must not
         // carry a flag that turns off signal handling).

@@ -51,7 +51,12 @@ pub fn download_files_tolerant(
     let mut out = Vec::with_capacity(files.len());
     for file in files {
         let url = hf_resolve_url(repo, revision, file);
-        let dest = to_dir.join(file);
+        // Save under the BASENAME, not the repo-relative path: a repo may publish its exports in a
+        // subdirectory (upstream's reranker keeps them under `onnx/`), and `to_dir.join("onnx/x")`
+        // would fail at `File::create` because only `to_dir` itself is created. Flattening keeps
+        // the model dir flat, which is what every engine's `resolve_model_file` expects. For a repo
+        // whose files are already at the root this is byte-identical to the previous behaviour.
+        let dest = to_dir.join(basename(file));
 
         let resp = match ureq::get(&url).call() {
             Ok(r) => r,
@@ -86,6 +91,12 @@ pub fn download_files_tolerant(
     Ok(out)
 }
 
+/// The last path segment of a repo-relative file name (`onnx/model_fp16.onnx` -> `model_fp16.onnx`).
+/// Repo paths always use `/`, so this does not go through `std::path`.
+pub fn basename(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
+}
+
 /// A published ONNX precision variant. Each maps to a distinct HuggingFace filename; a downloaded
 /// dir is canonicalized so the loaded file is always `model.onnx` (see [`download_variant`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,31 +115,72 @@ impl Variant {
             Variant::Int8 => "model.int8.onnx",
         }
     }
+
+    /// Where this variant's graph may live, most-preferred first: our own flat convention, then the
+    /// layout the upstream exporter produces (`optimum`/`transformers.js` put every export under
+    /// `onnx/` and name the quantized one `model_quantized.onnx`). Trying both is what lets a repo
+    /// id point straight at a third-party model instead of requiring a re-published copy of it.
+    pub fn onnx_candidates(self) -> &'static [&'static str] {
+        match self {
+            Variant::Fp32 => &["model.onnx", "onnx/model.onnx"],
+            Variant::Fp16 => &["model.fp16.onnx", "onnx/model_fp16.onnx"],
+            Variant::Int8 => &["model.int8.onnx", "onnx/model_quantized.onnx"],
+        }
+    }
 }
 
-/// The HuggingFace files to fetch for a variant: its ONNX (+ `model.onnx.data` for fp32, which may
-/// be absent for a single-file fp32 export — treated as optional) plus the shared tokenizer/config.
-pub fn variant_files(v: Variant) -> Vec<String> {
-    let mut f = vec![v.onnx_file().to_string()];
+/// The HuggingFace files to fetch once the graph's repo path is known: the graph itself
+/// (+ `model.onnx.data` for a root fp32 export, which may be absent for a single-file one — treated
+/// as optional) plus the shared tokenizer/config, which every publisher keeps at the repo root.
+pub fn variant_files_at(onnx_path: &str, v: Variant) -> Vec<String> {
+    let mut f = vec![onnx_path.to_string()];
     if v == Variant::Fp32 {
-        f.push("model.onnx.data".to_string());
+        // External data sits beside the graph, so it follows the graph's directory.
+        f.push(match onnx_path.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/model.onnx.data"),
+            None => "model.onnx.data".to_string(),
+        });
     }
     f.push("tokenizer.json".to_string());
     f.push("config.json".to_string());
     f
 }
 
-/// Rename `<dir>/model.<v>.onnx` -> `<dir>/model.onnx` so the model dir is canonical and the engine's
-/// `resolve_model_file` loads it unchanged. No-op for [`Variant::Fp32`] (already `model.onnx`).
-pub fn canonicalize_onnx(dir: &Path, v: Variant) -> Result<()> {
-    if v == Variant::Fp32 {
+/// The files for a variant in our own flat layout. Kept for callers and tests that describe the
+/// canonical repo shape; the download path resolves the real location via [`Variant::onnx_candidates`].
+pub fn variant_files(v: Variant) -> Vec<String> {
+    variant_files_at(v.onnx_file(), v)
+}
+
+/// Rename the downloaded graph to `<dir>/model.onnx` so the model dir is canonical and the engine's
+/// `resolve_model_file` loads it unchanged. Files land flattened (see `download_files_tolerant`), so
+/// the source is the basename of whatever repo path was resolved. No-op when it is already right.
+pub fn canonicalize_onnx(dir: &Path, onnx_path: &str) -> Result<()> {
+    let name = basename(onnx_path);
+    if name == "model.onnx" {
         return Ok(());
     }
-    let from = dir.join(v.onnx_file());
+    let from = dir.join(name);
     let to = dir.join("model.onnx");
     std::fs::rename(&from, &to)
         .with_context(|| format!("renaming {} -> {}", from.display(), to.display()))?;
     Ok(())
+}
+
+/// Resolve which of a variant's candidate repo paths actually exists, by asking for headers only.
+/// Returns the first that answers; errors naming every candidate when none does, so a wrong repo id
+/// or a model published under a third layout fails with the list it looked for.
+pub fn resolve_onnx_path(repo: &str, revision: &str, v: Variant) -> Result<&'static str> {
+    let mut tried = Vec::new();
+    for cand in v.onnx_candidates() {
+        let url = hf_resolve_url(repo, revision, cand);
+        match ureq::head(&url).call() {
+            Ok(_) => return Ok(cand),
+            Err(ureq::Error::Status(404, _)) => tried.push(*cand),
+            Err(e) => return Err(anyhow::anyhow!("HEAD {url}: {e}")),
+        }
+    }
+    bail!("no {v:?} graph in {repo}@{revision}; looked for: {}", tried.join(", "))
 }
 
 /// Download one precision `variant` from `repo`@`revision` into `to_dir` and canonicalize the ONNX to
@@ -141,16 +193,15 @@ pub fn download_variant(
     variant: Variant,
     no_progress: bool,
 ) -> Result<Vec<(PathBuf, u64)>> {
-    let files = variant_files(variant);
-    let out = download_files_tolerant(
-        repo,
-        revision,
-        &files,
-        to_dir,
-        &["model.onnx.data"],
-        no_progress,
-    )?;
-    canonicalize_onnx(to_dir, variant)?;
+    let onnx_path = resolve_onnx_path(repo, revision, variant)?;
+    let files = variant_files_at(onnx_path, variant);
+    let optional: Vec<&str> = files
+        .iter()
+        .filter(|f| basename(f) == "model.onnx.data")
+        .map(|f| f.as_str())
+        .collect();
+    let out = download_files_tolerant(repo, revision, &files, to_dir, &optional, no_progress)?;
+    canonicalize_onnx(to_dir, onnx_path)?;
     Ok(out)
 }
 
@@ -232,7 +283,7 @@ mod variant_tests {
     fn canonicalize_renames_fp16_to_model_onnx() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("model.fp16.onnx"), b"x").unwrap();
-        canonicalize_onnx(d.path(), Variant::Fp16).unwrap();
+        canonicalize_onnx(d.path(), Variant::Fp16.onnx_file()).unwrap();
         assert!(d.path().join("model.onnx").is_file());
         assert!(!d.path().join("model.fp16.onnx").exists());
     }
@@ -241,7 +292,59 @@ mod variant_tests {
     fn canonicalize_fp32_is_noop() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("model.onnx"), b"x").unwrap();
-        canonicalize_onnx(d.path(), Variant::Fp32).unwrap();
+        canonicalize_onnx(d.path(), Variant::Fp32.onnx_file()).unwrap();
         assert!(d.path().join("model.onnx").is_file());
+    }
+
+    #[test]
+    fn canonicalize_renames_an_upstream_subdir_export() {
+        // The graph arrives FLATTENED (see `download_files_tolerant`), so what is on disk is the
+        // basename even though the repo path had a directory. An fp32 export under `onnx/` is the
+        // case the old `Variant::Fp32` early-return silently got wrong: it left the dir with no
+        // `model.onnx` at all and the engine then failed to resolve a model.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("model_fp16.onnx"), b"x").unwrap();
+        canonicalize_onnx(d.path(), "onnx/model_fp16.onnx").unwrap();
+        assert!(d.path().join("model.onnx").is_file());
+    }
+
+    #[test]
+    fn basename_strips_repo_directories() {
+        assert_eq!(basename("onnx/model_fp16.onnx"), "model_fp16.onnx");
+        assert_eq!(basename("model.onnx"), "model.onnx");
+    }
+
+    #[test]
+    fn our_flat_layout_is_tried_before_the_upstream_one() {
+        // Order matters: a repo of ours publishes `model.fp16.onnx` at the root, and must not be
+        // resolved to someone else's `onnx/` convention just because both could exist.
+        for v in [Variant::Fp32, Variant::Fp16, Variant::Int8] {
+            let c = v.onnx_candidates();
+            assert_eq!(c[0], v.onnx_file(), "{v:?} must try our own name first");
+            assert!(c.len() > 1 && c[1].starts_with("onnx/"), "{v:?} needs an upstream fallback");
+        }
+    }
+
+    #[test]
+    fn external_data_follows_the_graph_directory() {
+        // `model.onnx.data` sits beside the graph, so for a subdir export it is NOT at the root.
+        // Asking for the root path would 404 and (being optional) be skipped, producing a graph
+        // whose weights are missing.
+        assert!(variant_files_at("onnx/model.onnx", Variant::Fp32)
+            .contains(&"onnx/model.onnx.data".to_string()));
+        assert!(variant_files_at("model.onnx", Variant::Fp32)
+            .contains(&"model.onnx.data".to_string()));
+        // Only fp32 has external data at all.
+        assert!(!variant_files_at("onnx/model_fp16.onnx", Variant::Fp16)
+            .iter()
+            .any(|f| f.ends_with(".data")));
+    }
+
+    #[test]
+    fn variant_files_keeps_the_canonical_flat_shape() {
+        assert_eq!(
+            variant_files(Variant::Fp16),
+            vec!["model.fp16.onnx", "tokenizer.json", "config.json"]
+        );
     }
 }

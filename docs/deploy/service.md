@@ -68,7 +68,7 @@ after `--`:
 
 ```bash
 kbi service install --service-name glossa-scorer -- \
-    --rerank-repo metalmon80/bge-reranker-v2-m3-en-ru-onnx --device cuda --bind 127.0.0.1:8071
+    --rerank-repo sshalimov04/ru-reranker-edge-150m --device cuda --bind 127.0.0.1:8071
 kbi service start  glossa-scorer
 kbi service status glossa-scorer
 ```

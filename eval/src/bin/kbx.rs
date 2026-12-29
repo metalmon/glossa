@@ -449,14 +449,16 @@ enum NliCmd {
         /// Empty ⇒ the standard variant set (see `--fp16`/`--int8`; neither ⇒ fp32).
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Fetch the fp16 variant (`model.fp16.onnx`), saved locally as `model.onnx`. GPU/prod.
+        /// Fetch the fp16 variant, saved locally as `model.onnx`. GPU/prod, and the measured
+        /// best arm: half the size of fp32, twice the speed, and faithful to it.
         #[arg(long)]
         fp16: bool,
-        /// Fetch the int8 variant (`model.int8.onnx`), saved locally as `model.onnx`. CPU.
+        /// Fetch the int8 variant, saved locally as `model.onnx`. CPU rows only — on a GPU fp16
+        /// wins on every axis at once.
         #[arg(long)]
         int8: bool,
         /// Fetch the burn/wgpu engine's weights instead: `model.safetensors` + tokenizer + config
-        /// from the `-burn` repo (f32 only — burn has no fp16/int8 path), for the `vulkan` row.
+        /// (f32 only — burn has no fp16/int8 path), for the `vulkan` row.
         #[arg(long)]
         burn: bool,
         /// Suppress the progress bar (it is already suppressed when stderr is not a terminal).
@@ -663,7 +665,7 @@ enum RerankCmd {
     /// override for third-party models. Mirrors `kbx nli download`.
     Download {
         /// HuggingFace repo id. Omitted ⇒ the default reranker repo
-        /// (`metalmon80/bge-reranker-v2-m3-en-ru-onnx`).
+        /// (`sshalimov04/ru-reranker-edge-150m`).
         #[arg(long)]
         repo: Option<String>,
         /// Git revision / branch / tag.
@@ -760,10 +762,19 @@ enum RerankCmd {
 /// Default HF repos for the two in-process cross-encoder models — used by `download` when `--repo`
 /// is omitted (the convenient path); overridable via `--repo` for third-party models.
 const NLI_DEFAULT_REPO: &str = "metalmon80/rubert-nli-threeway-onnx";
-const RERANK_DEFAULT_REPO: &str = "metalmon80/bge-reranker-v2-m3-en-ru-onnx";
+/// The reranker points at the upstream publisher rather than a re-published copy: its exports live
+/// under `onnx/` with the exporter's own names, which `Variant::onnx_candidates` resolves. Weights
+/// are ModernBERT (150M), distilled from the bge-reranker-v2-m3 this replaced.
+const RERANK_DEFAULT_REPO: &str = "sshalimov04/ru-reranker-edge-150m";
 /// The same two models as safetensors, for the burn/wgpu engine — which reads `.safetensors` and
 /// cannot read ONNX at all. The weights are the upstream ones unchanged (`cointegrated/...` and
 /// `qilowoq/...`), re-published so a deployment pins ONE account.
+///
+/// The reranker row still points at the OLD model on purpose: `burn_engine/reranker_model.rs` is a
+/// hand-written XLM-RoBERTa forward, and the replacement is ModernBERT — a different architecture
+/// it cannot load. Repointing this before that forward is rewritten would hand an operator a model
+/// dir that loads on no engine. It moves in the same change as the forward, together with the CI
+/// parity fixtures in `tests.yml`.
 const NLI_BURN_REPO: &str = "metalmon80/rubert-nli-threeway-burn";
 const RERANK_BURN_REPO: &str = "metalmon80/bge-reranker-v2-m3-en-ru-burn";
 

@@ -1078,7 +1078,7 @@ mod ort_engine {
     /// Process-global load-once cache for rerankers, keyed exactly like `MODEL_CACHE`.
     static RERANK_CACHE: RerankCache = RerankCache::new();
 
-    /// An in-process relevance scorer over an ONNX cross-encoder (e.g. bge-reranker-v2-m3). Unlike
+    /// An in-process relevance scorer over an ONNX cross-encoder (e.g. ru-reranker-edge-150m). Unlike
     /// [`InProcessNli`] it tokenizes (query, passage) PAIRS and reads ONE relevance logit per pair
     /// (higher = more relevant), rather than a 3-way NLI head. Constructed from a local `model_dir`
     /// (`model.onnx` [+ optional `model.onnx_data`] + `tokenizer.json`).

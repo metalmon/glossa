@@ -293,12 +293,12 @@ mod tests {
         std::fs::write(
             g.join("ontology.toml"),
             "[rerank]\nenabled=true\nscorer=\"http\"\nendpoint=\"http://vllm:8000\"\n\
-             backend=\"vllm\"\nmodel=\"BAAI/bge-reranker-v2-m3\"\n",
+             backend=\"vllm\"\nmodel=\"sshalimov04/ru-reranker-edge-150m\"\n",
         )
         .unwrap();
         let c = RerankConfig::resolve(&g);
         assert_eq!(c.backend, "vllm");
-        assert_eq!(c.model.as_deref(), Some("BAAI/bge-reranker-v2-m3"));
+        assert_eq!(c.model.as_deref(), Some("sshalimov04/ru-reranker-edge-150m"));
     }
 
     /// Precedence, and the zero rule at the resolution layer — which is where a zero can actually
