@@ -241,8 +241,8 @@ overrides; precedence env > ontology > default):
 **Wiring the NLI model** — the `kbx nli` group:
 
 ```bash
-kbx nli download --to <dir>                      # fetch fp32 from the default repo
-kbx nli download --fp16 --to <dir>               # or --int8; saved locally as model.onnx
+kbx nli download --to <dir>                      # fetch fp16 (what kbi serves) from the default repo
+kbx nli download --fp32 --to <dir>               # or --int8; saved locally as model.onnx
 kbx nli download --burn --to <dir>               # the burn engine's safetensors instead (f32 only)
 kbx nli set --model-dir <dir> --scorer in_process [--mode nli] [--device cuda]
 kbx nli check [PATH]                              # will the verifier run, or why it fails open to AC?
@@ -251,8 +251,11 @@ kbx nli fit [PATH]                                # measure the batch_tokens bud
 ```
 
 `download` pulls a precision variant from the baked default repo when `--repo` is omitted: no flag ⇒
-fp32, `--fp16` / `--int8` (mutually exclusive) fetch the half- or int8-weight variant. The chosen
-variant is always written locally as the canonical `model.onnx` (fp32 also brings `model.onnx.data`);
+**fp16**, the precision `kbi` itself serves by default, so "download the model" and "what runs in
+production" mean the same file. `--fp32` / `--int8` (mutually exclusive with it and each other) fetch
+the full- or int8-weight variant; fp32 is the parity reference, useful for telling a precision
+problem from a real one. The chosen variant is always written locally as the canonical `model.onnx`
+(fp32 also brings `model.onnx.data`);
 `--repo` / `--file` override for a third-party model. `nli set` writes `[verify.nli]` (`model_dir`,
 `scorer`, optional `entail_index`, `device`, `gpu_id`, `gpu_mem_mb`, `batch_tokens`, and — only if
 given — `[verify] mode`) into `ontology.toml`, preserving the rest of the file. `--device` is a
@@ -261,13 +264,13 @@ reports the compiled engine and whether every precondition is met.
 
 `--burn` swaps both the repo and the file set: the burn engine reads `.safetensors` and cannot read
 ONNX at all, so this fetches `model.safetensors` + `tokenizer.json` + `config.json` from the `-burn`
-repo (the upstream weights unchanged). It refuses to combine with `--fp16`/`--int8` — those are ONNX
-precision variants, and burn has only f32 today.
+repo (the upstream weights unchanged). It refuses to combine with `--fp32`/`--fp16`/`--int8` — those
+are ONNX precision variants, and burn has only f32 today.
 
 **Wiring the reranker** — the `kbx rerank` group mirrors `kbx nli` for the cross-encoder reranker:
 
 ```bash
-kbx rerank download [--fp16|--int8] --to <dir>   # fetch a variant (default repo; fp32 if no flag)
+kbx rerank download [--fp32|--int8] --to <dir>   # fetch a variant (default repo; fp16 if no flag)
 kbx rerank download --burn --to <dir>            # the burn engine's safetensors instead (f32 only)
 kbx rerank set --model-dir <dir> --scorer in_process [--pool-size N] [--device cuda]
 kbx rerank check [PATH]                          # probes what [rerank] configures

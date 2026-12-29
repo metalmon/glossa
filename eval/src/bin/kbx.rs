@@ -447,11 +447,15 @@ enum NliCmd {
         #[arg(long)]
         to: PathBuf,
         /// Explicit file list (third-party models); mutually exclusive with `--fp16`/`--int8`.
-        /// Empty ⇒ the standard variant set (see `--fp16`/`--int8`; neither ⇒ fp32).
+        /// Empty ⇒ the standard variant set (see `--fp32`/`--fp16`/`--int8`; none ⇒ fp16).
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Fetch the fp16 variant, saved locally as `model.onnx`. GPU/prod, and the measured
-        /// best arm: half the size of fp32, twice the speed, and faithful to it.
+        /// Fetch the fp32 variant, saved locally as `model.onnx`. The parity reference — use it to
+        /// tell a precision problem from a real one; prod does not serve it.
+        #[arg(long)]
+        fp32: bool,
+        /// Fetch the fp16 variant, saved locally as `model.onnx`. GPU/prod, and the DEFAULT: the
+        /// measured best arm — half the size of fp32, twice the speed, and faithful to it.
         #[arg(long)]
         fp16: bool,
         /// Fetch the int8 variant, saved locally as `model.onnx`. CPU rows only — on a GPU fp16
@@ -677,10 +681,14 @@ enum RerankCmd {
         #[arg(long)]
         to: PathBuf,
         /// Explicit file list (third-party models); mutually exclusive with `--fp16`/`--int8`.
-        /// Empty ⇒ the standard variant set (neither flag ⇒ fp32).
+        /// Empty ⇒ the standard variant set (no variant flag ⇒ fp16).
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Fetch the fp16 variant (`model.fp16.onnx`), saved locally as `model.onnx`. GPU/prod.
+        /// Fetch the fp32 variant, saved locally as `model.onnx`. The parity reference; prod does
+        /// not serve it.
+        #[arg(long)]
+        fp32: bool,
+        /// Fetch the fp16 variant, saved locally as `model.onnx`. GPU/prod, and the DEFAULT.
         #[arg(long)]
         fp16: bool,
         /// Fetch the int8 variant (`model.int8.onnx`), saved locally as `model.onnx`. CPU.
@@ -779,22 +787,33 @@ const RERANK_DEFAULT_REPO: &str = kb_eval::download::RERANK_REPO;
 const NLI_BURN_REPO: &str = "metalmon80/rubert-nli-threeway-burn";
 const RERANK_BURN_REPO: &str = RERANK_DEFAULT_REPO;
 
-/// Resolve the precision variant from the `download` flags. `--fp16`/`--int8` are mutually
+/// Resolve the precision variant from the `download` flags. `--fp32`/`--fp16`/`--int8` are mutually
 /// exclusive; a variant flag cannot combine with an explicit `--file` list. `None` ⇒ no variant
-/// selected (caller uses the explicit files if any, else fp32).
+/// named, and the caller then takes [`DEFAULT_DOWNLOAD_VARIANT`].
 fn resolve_variant(
+    fp32: bool,
     fp16: bool,
     int8: bool,
     files: &[String],
 ) -> Result<Option<kb_eval::download::Variant>> {
     use kb_eval::download::Variant;
-    if fp16 && int8 {
-        anyhow::bail!("--fp16 and --int8 are mutually exclusive");
+    let named = [("--fp32", fp32), ("--fp16", fp16), ("--int8", int8)]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    if named.len() > 1 {
+        anyhow::bail!("{} are mutually exclusive", named.join(" and "));
     }
-    if !files.is_empty() && (fp16 || int8) {
-        anyhow::bail!("--file cannot be combined with --fp16/--int8 (explicit files vs variant)");
+    if !files.is_empty() && !named.is_empty() {
+        anyhow::bail!(
+            "--file cannot be combined with {} (explicit files vs variant)",
+            named[0]
+        );
     }
-    Ok(if fp16 {
+    Ok(if fp32 {
+        Some(Variant::Fp32)
+    } else if fp16 {
         Some(Variant::Fp16)
     } else if int8 {
         Some(Variant::Int8)
@@ -802,6 +821,12 @@ fn resolve_variant(
         None
     })
 }
+
+/// What `download` fetches when no variant flag is given: the same precision `kbi` serves by
+/// default (`--nli-variant`/`--rerank-variant`, both fp16), so "download the model" and "what runs
+/// in production" mean the same file. It used to be fp32, which measured twice the latency of fp16
+/// for a 0.0023 mean logit difference and twice the size — strictly worse on every axis.
+const DEFAULT_DOWNLOAD_VARIANT: kb_eval::download::Variant = kb_eval::download::Variant::Fp16;
 
 /// The files a burn model directory needs: the safetensors weights plus the tokenizer and config
 /// every engine reads. Named here rather than in `download.rs`'s variant logic because this is not
@@ -830,14 +855,15 @@ fn run_download(
     revision: Option<String>,
     to: PathBuf,
     files: Vec<String>,
+    fp32: bool,
     fp16: bool,
     int8: bool,
     burn: bool,
     no_progress: bool,
 ) -> Result<()> {
-    if burn && (fp16 || int8) {
+    if burn && (fp32 || fp16 || int8) {
         anyhow::bail!(
-            "--burn cannot be combined with --fp16/--int8: those are ONNX precision variants, and              the burn engine reads safetensors (f32 only today)"
+            "--burn cannot be combined with --fp32/--fp16/--int8: those are ONNX precision \n             variants, and the burn engine reads safetensors (f32 only today)"
         );
     }
     // `--burn` swaps BOTH the default repo and the file set; an explicit `--repo` still wins, so a
@@ -860,7 +886,7 @@ fn run_download(
     // branch exactly as before.
     let revision =
         revision.unwrap_or_else(|| kb_eval::download::default_revision(&repo).to_string());
-    let variant = resolve_variant(fp16, int8, &files)?;
+    let variant = resolve_variant(fp32, fp16, int8, &files)?;
     let downloaded = if !files.is_empty() {
         kb_eval::download::download_files(&repo, &revision, &files, &to, no_progress)?
     } else {
@@ -868,7 +894,7 @@ fn run_download(
             &repo,
             &revision,
             &to,
-            variant.unwrap_or(kb_eval::download::Variant::Fp32),
+            variant.unwrap_or(DEFAULT_DOWNLOAD_VARIANT),
             no_progress,
         )?
     };
@@ -1222,6 +1248,7 @@ fn main() -> Result<()> {
                     revision,
                     to,
                     files,
+                    fp32,
                     fp16,
                     int8,
                     burn,
@@ -1234,6 +1261,7 @@ fn main() -> Result<()> {
             revision,
             to,
             files,
+            fp32,
             fp16,
             int8,
             burn,
@@ -1361,6 +1389,7 @@ fn main() -> Result<()> {
                     revision,
                     to,
                     files,
+                    fp32,
                     fp16,
                     int8,
                     burn,
@@ -1373,6 +1402,7 @@ fn main() -> Result<()> {
             revision,
             to,
             files,
+            fp32,
             fp16,
             int8,
             burn,
@@ -3448,19 +3478,55 @@ mod tests {
     }
 
     #[test]
-    fn variant_flags_mutually_exclusive_and_default_fp32() {
+    fn variant_flags_are_mutually_exclusive_and_the_default_is_what_prod_serves() {
         use kb_eval::download::Variant;
-        assert!(resolve_variant(true, true, &[]).is_err()); // --fp16 + --int8
-        assert!(resolve_variant(true, false, &["model.onnx".to_string()]).is_err()); // variant + --file
-        assert!(resolve_variant(false, false, &[]).unwrap().is_none()); // default -> fp32
+        // At most one may be named, in every pairing — not just the two that used to exist.
+        assert!(resolve_variant(true, true, false, &[]).is_err()); // --fp32 + --fp16
+        assert!(resolve_variant(true, false, true, &[]).is_err()); // --fp32 + --int8
+        assert!(resolve_variant(false, true, true, &[]).is_err()); // --fp16 + --int8
+        assert!(resolve_variant(true, true, true, &[]).is_err()); // all three
+        assert!(resolve_variant(false, true, false, &["model.onnx".to_string()]).is_err());
+        // No flag means "whatever prod serves", resolved by the caller.
+        assert!(resolve_variant(false, false, false, &[]).unwrap().is_none());
+        assert_eq!(DEFAULT_DOWNLOAD_VARIANT, Variant::Fp16);
         assert_eq!(
-            resolve_variant(false, true, &[]).unwrap(),
-            Some(Variant::Int8)
+            resolve_variant(true, false, false, &[]).unwrap(),
+            Some(Variant::Fp32)
         );
         assert_eq!(
-            resolve_variant(true, false, &[]).unwrap(),
+            resolve_variant(false, true, false, &[]).unwrap(),
             Some(Variant::Fp16)
         );
+        assert_eq!(
+            resolve_variant(false, false, true, &[]).unwrap(),
+            Some(Variant::Int8)
+        );
+    }
+
+    /// The whole point of the realignment: `download` with no flags and `kbi` with no flags must
+    /// name the same precision, or "download the model" fetches something production never loads.
+    /// Read from clap's declared defaults rather than by parsing a command line, so no required
+    /// argument of `kbi` can turn this into a test that silently checks nothing.
+    #[test]
+    fn the_download_default_matches_the_server_default() {
+        use clap::CommandFactory;
+        let cmd = kb_eval::infer::cli::ServeArgs::command();
+        for flag in ["rerank-variant", "nli-variant"] {
+            let declared = cmd
+                .get_arguments()
+                .find(|a| a.get_id() == flag)
+                .unwrap_or_else(|| panic!("{flag} is gone — this test is now checking nothing"))
+                .get_default_values()
+                .first()
+                .unwrap_or_else(|| panic!("{flag} lost its default"))
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                kb_eval::infer::state::parse_variant(&declared).unwrap(),
+                DEFAULT_DOWNLOAD_VARIANT,
+                "`kbi --{flag}` defaults to {declared}, but `download` would fetch a different one"
+            );
+        }
     }
 
     #[test]
