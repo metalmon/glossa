@@ -298,7 +298,10 @@ mod tests {
         .unwrap();
         let c = RerankConfig::resolve(&g);
         assert_eq!(c.backend, "vllm");
-        assert_eq!(c.model.as_deref(), Some("sshalimov04/ru-reranker-edge-150m"));
+        assert_eq!(
+            c.model.as_deref(),
+            Some("sshalimov04/ru-reranker-edge-150m")
+        );
     }
 
     /// Precedence, and the zero rule at the resolution layer — which is where a zero can actually

@@ -118,8 +118,7 @@ impl<B: Backend> ModernBertAttention<B> {
         let k = rope(k, cos, sin);
         let scores = q.matmul(k.swap_dims(2, 3)) / (hd as f64).sqrt() + add_mask;
         let ctx = softmax(scores, 3).matmul(v); // [b, heads, s, hd]
-        self.wo
-            .forward(ctx.swap_dims(1, 2).reshape([b, s, hidden]))
+        self.wo.forward(ctx.swap_dims(1, 2).reshape([b, s, hidden]))
     }
 }
 
@@ -327,9 +326,11 @@ impl<B: Backend> ModernBertRerankerModel<B> {
         let (lcos, lsin) = rope_tables::<B>(s, hd, self.local_rope_theta, &device);
         let sliding_mask = pad_mask.clone() + window_mask::<B>(s, self.local_window, &device);
 
-        let mut h = self.model.embeddings.norm.forward(
-            self.model.embeddings.tok_embeddings.forward(ids),
-        );
+        let mut h = self
+            .model
+            .embeddings
+            .norm
+            .forward(self.model.embeddings.tok_embeddings.forward(ids));
         for layer in &self.model.layers {
             let (m, cos, sin) = if layer.sliding {
                 (sliding_mask.clone(), lcos.clone(), lsin.clone())
@@ -358,16 +359,16 @@ mod tests {
     /// these tests exercise, not the weights.
     fn tiny() -> ModernBertRerankerConfig {
         ModernBertRerankerConfig::new(
-            64,                        // vocab
-            32,                        // hidden
-            4,                         // heads
-            48,                        // intermediate
-            1e-5,                      // norm_eps
-            1,                         // labels
-            4,                         // local_window -> reach 2
-            160000.0,                  // global theta
-            10000.0,                   // local theta
-            vec![false, true, true],   // layer_types: full, sliding, sliding
+            64,                      // vocab
+            32,                      // hidden
+            4,                       // heads
+            48,                      // intermediate
+            1e-5,                    // norm_eps
+            1,                       // labels
+            4,                       // local_window -> reach 2
+            160000.0,                // global theta
+            10000.0,                 // local theta
+            vec![false, true, true], // layer_types: full, sliding, sliding
         )
     }
 
@@ -438,10 +439,16 @@ mod tests {
         let dev = Default::default();
         let (cos, sin) = rope_tables::<B>(1, 8, 160000.0, &dev);
         let x = Tensor::<B, 4>::from_data(
-            TensorData::new((0..8).map(|i| i as f32 + 1.0).collect::<Vec<_>>(), [1, 1, 1, 8]),
+            TensorData::new(
+                (0..8).map(|i| i as f32 + 1.0).collect::<Vec<_>>(),
+                [1, 1, 1, 8],
+            ),
             &dev,
         );
-        let out = rope(x.clone(), cos, sin).into_data().to_vec::<f32>().unwrap();
+        let out = rope(x.clone(), cos, sin)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
         let want = x.into_data().to_vec::<f32>().unwrap();
         for (a, b) in out.iter().zip(want.iter()) {
             assert!((a - b).abs() < 1e-6, "{a} vs {b}");
@@ -457,7 +464,10 @@ mod tests {
         let (cos, sin) = rope_tables::<B>(5, 8, 10000.0, &dev);
         let n = 5 * 8;
         let x = Tensor::<B, 4>::from_data(
-            TensorData::new((0..n).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>(), [1, 1, 5, 8]),
+            TensorData::new(
+                (0..n).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>(),
+                [1, 1, 5, 8],
+            ),
             &dev,
         );
         let before = x.clone().into_data().to_vec::<f32>().unwrap();

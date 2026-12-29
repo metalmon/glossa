@@ -207,7 +207,10 @@ pub fn resolve_onnx_path(repo: &str, revision: &str, v: Variant) -> Result<&'sta
             Err(e) => return Err(anyhow::anyhow!("HEAD {url}: {e}")),
         }
     }
-    bail!("no {v:?} graph in {repo}@{revision}; looked for: {}", tried.join(", "))
+    bail!(
+        "no {v:?} graph in {repo}@{revision}; looked for: {}",
+        tried.join(", ")
+    )
 }
 
 /// Download one precision `variant` from `repo`@`revision` into `to_dir` and canonicalize the ONNX to
@@ -348,7 +351,10 @@ mod variant_tests {
         for v in [Variant::Fp32, Variant::Fp16, Variant::Int8] {
             let c = v.onnx_candidates();
             assert_eq!(c[0], v.onnx_file(), "{v:?} must try our own name first");
-            assert!(c.len() > 1 && c[1].starts_with("onnx/"), "{v:?} needs an upstream fallback");
+            assert!(
+                c.len() > 1 && c[1].starts_with("onnx/"),
+                "{v:?} needs an upstream fallback"
+            );
         }
     }
 
@@ -359,8 +365,9 @@ mod variant_tests {
         // whose weights are missing.
         assert!(variant_files_at("onnx/model.onnx", Variant::Fp32)
             .contains(&"onnx/model.onnx.data".to_string()));
-        assert!(variant_files_at("model.onnx", Variant::Fp32)
-            .contains(&"model.onnx.data".to_string()));
+        assert!(
+            variant_files_at("model.onnx", Variant::Fp32).contains(&"model.onnx.data".to_string())
+        );
         // Only fp32 has external data at all.
         assert!(!variant_files_at("onnx/model_fp16.onnx", Variant::Fp16)
             .iter()
@@ -376,7 +383,10 @@ mod variant_tests {
         assert_eq!(RERANK_REVISION.len(), 40, "a pin must be a full commit sha");
         assert!(RERANK_REVISION.chars().all(|c| c.is_ascii_hexdigit()));
         // Anything we did not pin keeps the previous behaviour exactly.
-        assert_eq!(default_revision("metalmon80/rubert-nli-threeway-onnx"), "main");
+        assert_eq!(
+            default_revision("metalmon80/rubert-nli-threeway-onnx"),
+            "main"
+        );
         assert_eq!(default_revision("someone/else"), "main");
     }
 

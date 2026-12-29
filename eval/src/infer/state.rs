@@ -39,7 +39,13 @@ pub fn resolve_model_dir(
         // foreground `kbi` shows download progress and a managed service stays quiet.
         // Not "main": a repo we do not publish is pinned to a reviewed commit, so a service start
         // cannot silently pick up weights someone changed upstream.
-        download_variant(repo, crate::download::default_revision(repo), &to, variant, false)?;
+        download_variant(
+            repo,
+            crate::download::default_revision(repo),
+            &to,
+            variant,
+            false,
+        )?;
     }
     Ok(Some(to))
 }
